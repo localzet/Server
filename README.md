@@ -9,6 +9,11 @@ The current stable release is 7.2.3. Its incremental HTTP parser bounds memory u
 to 1,024 parts. Packages from version 4.x have a different public API; see the [compatibility guide](https://server.localzet.com/current/compatibility)
 for the changes and migration notes.
 
+The runtime currently supports HTTP/1.x, WebSocket, TCP and UDP; mutual TLS client-certificate verification is available
+on TLS listeners. HTTP/2, HTTP/3, QUIC and gRPC are not implemented. Selecting `h2` through ALPN does not enable HTTP/2:
+the built-in HTTP and WebSocket codecs close connections when TLS negotiates a protocol they do not support. See the
+[protocol guide](https://server.localzet.com/current/protocols) for the current boundaries and future acceptance criteria.
+
 ## Requirements
 
 - PHP 8.1+
