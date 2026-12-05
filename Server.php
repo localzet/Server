@@ -36,6 +36,7 @@ use localzet\Server\Events\EventInterface;
 use localzet\Server\Events\EventLoopFactory;
 use localzet\Server\Protocols\Frame;
 use localzet\Server\Protocols\Http;
+use localzet\Server\Protocols\Http2;
 use localzet\Server\Protocols\ProtocolInterface;
 use localzet\Server\Protocols\Redis;
 use localzet\Server\Protocols\Text;
@@ -442,9 +443,10 @@ class Server
         if ($socketName !== null) {
             $this->socketName = $socketName;
             $socketContext['socket']['backlog'] ??= self::DEFAULT_BACKLOG;
-            $this->applySslEnvironment($socketContext);
-            $this->socketContext = stream_context_create($socketContext);
             $this->parseSocketName();
+            $this->applySslEnvironment($socketContext);
+            self::configureAlpnOptions($socketContext, $this->protocol === Http2::class);
+            $this->socketContext = stream_context_create($socketContext);
         }
 
         $this->onMessage = static function (): void {
@@ -631,6 +633,11 @@ class Server
         }
 
         $this->parseSocketName();
+        if ($this->transport === 'ssl' && $this->protocol === Http2::class
+            && (!extension_loaded('localzet_http2') || !class_exists(\Localzet\Server\Native\Http2Session::class))) {
+            throw new RuntimeException('The h2:// transport requires the localzet_http2 PHP extension.');
+        }
+        $this->configureSocketAlpn();
         $flags = STREAM_SERVER_BIND;
         if ($this->transport !== 'udp') {
             $flags |= STREAM_SERVER_LISTEN;
@@ -1159,6 +1166,7 @@ class Server
         $protocolMap = [
             'http' => [Http::class, 'tcp'],
             'https' => [Http::class, 'ssl'],
+            'h2' => [Http2::class, 'ssl'],
             'websocket' => [Websocket::class, 'tcp'],
             'ws' => [Websocket::class, 'tcp'],
             'wss' => [Websocket::class, 'ssl'],
@@ -1191,6 +1199,35 @@ class Server
         $this->protocol ??= $class;
         $this->transport = 'tcp';
         $this->localSocket = 'tcp://' . $address;
+    }
+
+    /** Restricts h2 ALPN to listeners explicitly using the HTTP/2 transport. */
+    private static function configureAlpnOptions(array &$context, bool $http2): void
+    {
+        $configured = $context['ssl']['alpn_protocols'] ?? 'http/1.1';
+        $protocols = array_values(array_filter(array_map('trim', explode(',', (string)$configured))));
+
+        if ($http2) {
+            $protocols = ['h2'];
+        } else {
+            $protocols = array_values(array_filter($protocols, static fn (string $protocol): bool => $protocol !== 'h2'));
+            if ($protocols === []) {
+                $protocols = ['http/1.1'];
+            }
+        }
+
+        $context['ssl']['alpn_protocols'] = implode(',', $protocols);
+    }
+
+    private function configureSocketAlpn(): void
+    {
+        if (!is_resource($this->socketContext)) {
+            return;
+        }
+
+        $options = stream_context_get_options($this->socketContext);
+        self::configureAlpnOptions($options, $this->protocol === Http2::class);
+        stream_context_set_option($this->socketContext, 'ssl', 'alpn_protocols', $options['ssl']['alpn_protocols']);
     }
 
     protected function applySslEnvironment(array &$context): void

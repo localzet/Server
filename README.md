@@ -5,14 +5,15 @@
 High-performance event-driven server runtime for PHP with TCP, UDP, HTTP/1.1, WebSocket, timers, long-lived connections
 and multi-process workers.
 
-The current stable release is 7.2.3. Its incremental HTTP parser bounds memory use, and multipart requests are limited
-to 1,024 parts. Packages from version 4.x have a different public API; see the [compatibility guide](https://server.localzet.com/current/compatibility)
-for the changes and migration notes.
+The current stable release is 7.3.0. It adds an opt-in HTTP/2 TLS listener backed by the optional native nghttp2
+extension; existing `https://` and `wss://` listeners keep their HTTP/1.x behavior. The incremental HTTP parser bounds
+memory use, and multipart requests are limited to 1,024 parts. Packages from version 4.x have a different public API;
+see the [compatibility guide](https://server.localzet.com/current/compatibility) for the changes and migration notes.
 
-The runtime currently supports HTTP/1.x, WebSocket, TCP and UDP; mutual TLS client-certificate verification is available
-on TLS listeners. HTTP/2, HTTP/3, QUIC and gRPC are not implemented. Selecting `h2` through ALPN does not enable HTTP/2:
-the built-in HTTP and WebSocket codecs close connections when TLS negotiates a protocol they do not support. See the
-[protocol guide](https://server.localzet.com/current/protocols) for the current boundaries and future acceptance criteria.
+The runtime supports HTTP/1.x, optional HTTP/2, WebSocket, TCP and UDP; mutual TLS client-certificate verification is
+available on TLS listeners. HTTP/2 requires the native extension and a dedicated `h2://` listener; it is not enabled by
+adding `h2` to the ALPN list of an HTTP/1.x listener. HTTP/3, QUIC and gRPC are not implemented. See the
+[protocol guide](https://server.localzet.com/current/protocols) for setup and protocol boundaries.
 
 ## Requirements
 
@@ -69,6 +70,10 @@ script-based PHP smoke/integration tests; PHPUnit is not installed because the c
   service account. Client-certificate validation gates the TLS connection and does not replace application-level
   identity mapping or authorization. The built-in HTTP and WebSocket codecs close a TLS connection when ALPN selects a
   protocol other than `http/1.1`; they never parse another protocol as HTTP/1.x.
+- Optional HTTP/2 is available through the native nghttp2 extension and a dedicated `h2://` TLS listener. HTTP/2 is
+  not enabled on `https://` or `wss://` listeners, even if `h2` appears in `LOCALZET_SSL_ALPN_PROTOCOLS`. Install and
+  test the extension with `sh tests/ext_http2/build-and-test.sh`; see [HTTP/2 extension setup](ext/http2/README.md)
+  for build requirements and the `Http2Request` response API.
 - The gateway is an HTTP/1.x and raw TCP proxy, not a general-purpose API gateway. Route only to trusted upstreams,
   review forwarded-header policy, and size connection/time limits for expected traffic.
 - Pin and test the exact package version used by applications. Do not assume code written for version 4.x works with

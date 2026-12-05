@@ -42,6 +42,26 @@ use localzet\Server\Protocols\Http\Session;
 use localzet\Server\Protocols\Http\Session\FileSessionHandler;
 use localzet\Server\Protocols\Redis;
 use localzet\Server\Protocols\Websocket;
+use localzet\Server\Protocols\ProtocolInterface;
+use localzet\Server\Protocols\ProtocolMessageBatch;
+
+final class BatchSmokeProtocol implements ProtocolInterface
+{
+    public static function input(string $buffer, \localzet\Server\Connection\ConnectionInterface $connection): int
+    {
+        return strlen($buffer);
+    }
+
+    public static function decode(string $buffer, \localzet\Server\Connection\ConnectionInterface $connection): mixed
+    {
+        return new ProtocolMessageBatch(['first', 'second']);
+    }
+
+    public static function encode(mixed $data, \localzet\Server\Connection\ConnectionInterface $connection): string
+    {
+        return (string)$data;
+    }
+}
 
 final class PidFileSmokeServer extends Server
 {
@@ -93,6 +113,40 @@ function connectionPair(): array
     }
     return $pair;
 }
+
+[$batchServer, $batchPeer] = connectionPair();
+$batchConnection = new TcpConnection(new Select(), $batchServer, '127.0.0.1:12345');
+$batchConnection->protocol = BatchSmokeProtocol::class;
+$batchMessages = [];
+$batchConnection->onMessage = static function (TcpConnection $connection, string $message) use (&$batchMessages): void {
+    $batchMessages[] = $message;
+    if ($message === 'first') {
+        $connection->pauseRecv();
+    }
+};
+fwrite($batchPeer, 'batch');
+$batchConnection->baseRead($batchServer);
+ok($batchMessages === ['first'], 'paused protocol batch stops dispatching subsequent messages');
+$batchConnection->resumeRecv();
+ok($batchMessages === ['first', 'second'], 'resuming protocol batch dispatches queued messages');
+$batchConnection->destroy();
+fclose($batchPeer);
+
+[$deferredServer, $deferredPeer] = connectionPair();
+$deferredConnection = new TcpConnection(new Select(), $deferredServer, '127.0.0.1:12345');
+$deferredConnection->protocol = BatchSmokeProtocol::class;
+$deferredMessages = [];
+$deferredConnection->onMessage = static function (TcpConnection $connection, string $message) use (&$deferredMessages): void {
+    $deferredMessages[] = $message;
+    if ($message === 'first') {
+        $connection->context->localzetHttp2DeferredClose = 'close';
+    }
+};
+fwrite($deferredPeer, 'batch');
+$deferredConnection->baseRead($deferredServer);
+ok($deferredMessages === ['first'], 'deferred protocol close stops the remaining batch callbacks');
+$deferredConnection->destroy();
+fclose($deferredPeer);
 
 $pidFixture = sys_get_temp_dir() . '/localzet-pid-smoke-' . bin2hex(random_bytes(8));
 ok(
