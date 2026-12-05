@@ -138,6 +138,14 @@ jobs:
       - name: Validate benchmark harness
         run: php tests/benchmark.php --smoke
 
+  http2-native:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build native extension and verify TLS HTTP/2 integration
+        run: sh tests/ext_http2/build-and-test.sh
+
   dependency-updates:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest

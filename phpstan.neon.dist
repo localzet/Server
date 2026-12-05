@@ -2,6 +2,7 @@ parameters:
     level: 0
     scanFiles:
         - stubs/swow.php
+        - stubs/http2.php
     paths:
         - src
         - Server.php

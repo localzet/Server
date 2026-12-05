@@ -69,6 +69,10 @@ script-based PHP smoke/integration tests; PHPUnit is not installed because the c
   service account. Client-certificate validation gates the TLS connection and does not replace application-level
   identity mapping or authorization. The built-in HTTP and WebSocket codecs close a TLS connection when ALPN selects a
   protocol other than `http/1.1`; they never parse another protocol as HTTP/1.x.
+- Optional HTTP/2 is available through the native nghttp2 extension and a dedicated `h2://` TLS listener. HTTP/2 is
+  not enabled on `https://` or `wss://` listeners, even if `h2` appears in `LOCALZET_SSL_ALPN_PROTOCOLS`. Install and
+  test the extension with `sh tests/ext_http2/build-and-test.sh`; see [HTTP/2 extension setup](ext/http2/README.md)
+  for build requirements and the `Http2Request` response API.
 - The gateway is an HTTP/1.x and raw TCP proxy, not a general-purpose API gateway. Route only to trusted upstreams,
   review forwarded-header policy, and size connection/time limits for expected traffic.
 - Pin and test the exact package version used by applications. Do not assume code written for version 4.x works with

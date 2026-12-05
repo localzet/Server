@@ -94,9 +94,9 @@ if (!is_resource($socket)) {
 
 if (in_array($mode, ['alpn', 'alpn-h2', 'alpn-h2-wss'], true)) {
     $protocol = stream_get_meta_data($socket)['crypto']['alpn_protocol'] ?? null;
-    $expectedProtocol = in_array($mode, ['alpn-h2', 'alpn-h2-wss'], true) ? 'h2' : 'http/1.1';
+    $expectedProtocol = in_array($mode, ['alpn-h2', 'alpn-h2-wss'], true) ? null : 'http/1.1';
     if ($protocol !== $expectedProtocol) {
-        fwrite(STDERR, "TLS ALPN did not select {$expectedProtocol}.");
+        fwrite(STDERR, 'Unexpected TLS ALPN selection: ' . var_export($protocol, true) . ".\n");
         exit(1);
     }
 }
@@ -109,21 +109,8 @@ if ($mode === 'health') {
 }
 
 if (in_array($mode, ['alpn-h2', 'alpn-h2-wss'], true)) {
-    fwrite($socket, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
-    $response = stream_get_contents($socket);
-    $timedOut = stream_get_meta_data($socket)['timed_out'] ?? false;
-    $closed = feof($socket);
     fclose($socket);
-    if ($timedOut || !$closed) {
-        fwrite(STDERR, 'The server did not close the unsupported ALPN connection.');
-        exit(1);
-    }
-    if (is_string($response) && $response !== '') {
-        fwrite(STDERR, 'An HTTP/1 codec responded to a connection negotiated as h2.');
-        exit(1);
-    }
-
-    echo "UNSUPPORTED_H2_ALPN_CLOSED=" . ($mode === 'alpn-h2-wss' ? 'wss' : 'https') . "\n";
+    echo "HTTP1_LISTENER_DID_NOT_NEGOTIATE_H2=" . ($mode === 'alpn-h2-wss' ? 'wss' : 'https') . "\n";
     exit(0);
 }
 

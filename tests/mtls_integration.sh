@@ -234,18 +234,16 @@ assert_server_available
 CONNECT_COUNT="$(wc -l < "$LOCALZET_TEST_MTLS_CONNECTS_FILE")"
 php tests/mtls_client.php alpn-h2 "$PORT" "$TEST_DIR/ca.pem" "$TEST_DIR/client.pem" "$TEST_DIR/client.key"
 assert_on_connect_called_once "$CONNECT_COUNT"
-H2_ALPN_COUNT="$(grep -c '^h2$' "$LOCALZET_TEST_MTLS_ALPN_FILE" || true)"
-if [[ "$H2_ALPN_COUNT" -ne 1 ]]; then
-    echo "Expected one connection to negotiate h2, got $H2_ALPN_COUNT." >&2
+if grep -q '^h2$' "$LOCALZET_TEST_MTLS_ALPN_FILE"; then
+    echo 'The https:// listener unexpectedly advertised HTTP/2.' >&2
     exit 1
 fi
 assert_server_available
 CONNECT_COUNT="$(wc -l < "$LOCALZET_TEST_MTLS_CONNECTS_FILE")"
 php tests/mtls_client.php alpn-h2-wss "$WEBSOCKET_PORT" "$TEST_DIR/ca.pem" "$TEST_DIR/client.pem" "$TEST_DIR/client.key"
 assert_on_connect_called_once "$CONNECT_COUNT"
-H2_ALPN_COUNT="$(grep -c '^h2$' "$LOCALZET_TEST_MTLS_ALPN_FILE" || true)"
-if [[ "$H2_ALPN_COUNT" -ne 2 ]]; then
-    echo "Expected two connections to negotiate h2, got $H2_ALPN_COUNT." >&2
+if grep -q '^h2$' "$LOCALZET_TEST_MTLS_ALPN_FILE"; then
+    echo 'The wss:// listener unexpectedly advertised HTTP/2.' >&2
     exit 1
 fi
 assert_server_available

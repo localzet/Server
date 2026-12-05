@@ -102,6 +102,8 @@ class TcpConnection extends ConnectionInterface implements JsonSerializable
     protected int $status = self::STATUS_ESTABLISHED;
     protected string $recvBuffer = '';
     protected string $sendBuffer = '';
+    /** @var list<mixed> */
+    protected array $pendingProtocolMessages = [];
     protected int $currentPackageLength = 0;
     protected int $endLingerTimerId = 0;
     protected int $idleTimerId = 0;
@@ -237,6 +239,10 @@ class TcpConnection extends ConnectionInterface implements JsonSerializable
     public function send(mixed $data, bool $raw = false): ?bool
     {
         $closeAfterProtocolSend = false;
+        if (($this->context->localzetHttp2DeferredClose ?? null) !== null && !$raw) {
+            self::$statistics['send_fail']++;
+            return false;
+        }
         if (in_array($this->status, [self::STATUS_ENDING, self::STATUS_CLOSING, self::STATUS_CLOSED], true)) {
             self::$statistics['send_fail']++;
             return false;
@@ -336,6 +342,13 @@ class TcpConnection extends ConnectionInterface implements JsonSerializable
         if ($data !== null && $data !== '') {
             $this->send($data, $raw);
         }
+        if ($this->hasPendingHttp2Output()) {
+            $this->context->localzetHttp2DeferredClose = 'close';
+            if (($this->context->localzetHttp2OutputPending ?? false) === true) {
+                $this->scheduleProtocolWrite();
+            }
+            return;
+        }
         $this->status = self::STATUS_CLOSING;
         if ($this->sendBuffer === '') {
             $this->destroy();
@@ -368,9 +381,18 @@ class TcpConnection extends ConnectionInterface implements JsonSerializable
             $this->send($data, $raw);
         }
 
+        if ($this->hasPendingHttp2Output()) {
+            $this->context->localzetHttp2DeferredClose = 'end';
+            if (($this->context->localzetHttp2OutputPending ?? false) === true) {
+                $this->scheduleProtocolWrite();
+            }
+            return;
+        }
+
         $this->status = self::STATUS_ENDING;
         $this->onMessage = static function (): void {
         };
+        $this->pendingProtocolMessages = [];
         $this->recvBuffer = '';
         $this->currentPackageLength = 0;
 
@@ -418,6 +440,7 @@ class TcpConnection extends ConnectionInterface implements JsonSerializable
         }
 
         unset(self::$connections[$this->id]);
+        $this->pendingProtocolMessages = [];
         if ($this->server !== null) {
             unset($this->server->connections[$this->id]);
             $this->server = null;
@@ -457,6 +480,21 @@ class TcpConnection extends ConnectionInterface implements JsonSerializable
         }
         $this->paused = false;
         $this->eventLoop->onReadable($this->socket, $this->baseRead(...));
+        if ($this->pendingProtocolMessages !== []) {
+            $messages = $this->pendingProtocolMessages;
+            $this->pendingProtocolMessages = [];
+            try {
+                $this->dispatchProtocolMessages($messages);
+            } catch (Throwable $e) {
+                self::$statistics['throw_exception']++;
+                Server::log($e);
+                $this->destroy();
+                return;
+            }
+        }
+        if ($this->paused || $this->status !== self::STATUS_ESTABLISHED) {
+            return;
+        }
         if ($this->recvBuffer !== '') {
             $this->processRecvBuffer();
         }
@@ -516,8 +554,17 @@ class TcpConnection extends ConnectionInterface implements JsonSerializable
             return;
         }
 
-        if ($this->sendBuffer === '' || $this->status === self::STATUS_CLOSED) {
+        if ($this->status === self::STATUS_CLOSED) {
             $this->eventLoop->offWritable($socket);
+            return;
+        }
+
+        if ($this->sendBuffer === '' && !$this->flushProtocolOutput()) {
+            $this->eventLoop->offWritable($socket);
+            $this->finishDeferredProtocolClose();
+            return;
+        }
+        if ($this->sendBuffer === '') {
             return;
         }
 
@@ -538,7 +585,9 @@ class TcpConnection extends ConnectionInterface implements JsonSerializable
         }
 
         if ($this->sendBuffer === '') {
-            $this->eventLoop->offWritable($socket);
+            if (($this->context->localzetHttp2OutputPending ?? false) !== true) {
+                $this->eventLoop->offWritable($socket);
+            }
             if ($this->onBufferDrain !== null) {
                 try {
                     ($this->onBufferDrain)($this);
@@ -552,7 +601,66 @@ class TcpConnection extends ConnectionInterface implements JsonSerializable
             } elseif ($this->status === self::STATUS_CLOSING) {
                 $this->destroy();
             }
+            $this->finishDeferredProtocolClose();
         }
+    }
+
+    private function hasPendingHttp2Output(): bool
+    {
+        return ($this->context->localzetHttp2OutputPending ?? false) === true
+            || ($this->context->localzetHttp2ResponsePending ?? false) === true;
+    }
+
+    /** @internal Rechecks a deferred close after the protocol accepts more bytes. */
+    public function completeDeferredProtocolCloseIfDrained(): void
+    {
+        if (($this->context->localzetHttp2DeferredClose ?? null) === null
+            || $this->sendBuffer !== ''
+            || $this->hasPendingHttp2Output()) {
+            return;
+        }
+
+        $mode = $this->context->localzetHttp2DeferredClose;
+        unset($this->context->localzetHttp2DeferredClose);
+        if ($mode === 'close') {
+            $this->status = self::STATUS_CLOSING;
+            $this->destroy();
+            return;
+        }
+
+        $this->status = self::STATUS_ENDING;
+        $this->onMessage = static function (): void {
+        };
+        $this->pendingProtocolMessages = [];
+        $this->recvBuffer = '';
+        $this->currentPackageLength = 0;
+        $this->endMaybeShutdownWrite();
+    }
+
+    private function finishDeferredProtocolClose(): void
+    {
+        $this->completeDeferredProtocolCloseIfDrained();
+    }
+
+    /** @internal Schedule bounded protocol output after the socket becomes writable. */
+    public function scheduleProtocolWrite(): void
+    {
+        if (is_resource($this->socket) && $this->status !== self::STATUS_CLOSED) {
+            $this->eventLoop->onWritable($this->socket, $this->baseWrite(...));
+        }
+    }
+
+    private function flushProtocolOutput(): bool
+    {
+        if (($this->context->localzetHttp2OutputPending ?? false) !== true
+            || $this->protocol === null
+            || !method_exists($this->protocol, 'onWritable')) {
+            return false;
+        }
+
+        ($this->protocol)::onWritable($this);
+        return $this->sendBuffer !== ''
+            || (($this->context->localzetHttp2OutputPending ?? false) === true);
     }
 
     public function getSendBufferQueueSize(): int
@@ -702,15 +810,47 @@ class TcpConnection extends ConnectionInterface implements JsonSerializable
                     ? ($this->protocol)::decode($frame, $this)
                     : $frame;
 
-                self::$statistics['total_request']++;
-                if ($this->onMessage !== null && $message !== null) {
-                    ($this->onMessage)($this, $message);
+                if ($message instanceof \localzet\Server\Protocols\ProtocolMessageBatch) {
+                    $this->dispatchProtocolMessages($message->messages);
+                } else {
+                    self::$statistics['total_request']++;
+                    if ($this->onMessage !== null && $message !== null) {
+                        ($this->onMessage)($this, $message);
+                    }
                 }
             } catch (Throwable $e) {
                 self::$statistics['throw_exception']++;
                 Server::log($e);
                 $this->destroy();
                 return;
+            }
+        }
+    }
+
+    /** @param list<mixed> $messages */
+    private function dispatchProtocolMessages(array $messages): void
+    {
+        if (($this->context->localzetHttp2DeferredClose ?? null) !== null) {
+            return;
+        }
+        foreach ($messages as $index => $message) {
+            if (($this->context->localzetHttp2DeferredClose ?? null) !== null) {
+                return;
+            }
+            if ($this->paused) {
+                $this->pendingProtocolMessages = array_merge(
+                    array_slice($messages, $index),
+                    $this->pendingProtocolMessages,
+                );
+                return;
+            }
+            if (in_array($this->status, [self::STATUS_ENDING, self::STATUS_CLOSING, self::STATUS_CLOSED], true)) {
+                return;
+            }
+
+            self::$statistics['total_request']++;
+            if ($this->onMessage !== null) {
+                ($this->onMessage)($this, $message);
             }
         }
     }
