@@ -51,7 +51,7 @@
 #define H3_QUIC_DATAGRAM_CHUNK 65535
 #define H3_RETRY_TOKEN_TTL_NS (10 * 60 * NGTCP2_SECONDS)
 
-static atomic_int h3_random_failed = ATOMIC_VAR_INIT(0);
+static atomic_int h3_random_failed = 0;
 
 typedef struct _h3_connection h3_connection;
 typedef struct _h3_stream h3_stream;
