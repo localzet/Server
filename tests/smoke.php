@@ -34,6 +34,7 @@ use localzet\Server\Events\Select;
 use localzet\Server\Events\EventLoopFactory;
 use localzet\Server\Protocols\Frame;
 use localzet\Server\Protocols\Http;
+use localzet\Server\Protocols\Http3;
 use localzet\Server\Protocols\Http\Response;
 use localzet\Server\Protocols\Http\Chunk;
 use localzet\Server\Protocols\Http\ServerSentEvents;
@@ -505,6 +506,16 @@ $udpPayload = stream_socket_recvfrom($udpServer, 65535);
 ok($udpPayload === "udp-ping\n", 'Async UDP application protocol scheme');
 $udpClient->close();
 fclose($udpServer);
+
+$http3Server = new Server('h3://127.0.0.1:0');
+ok($http3Server->protocol === Http3::class && $http3Server->transport === 'udp', 'HTTP/3 uses a dedicated UDP listener');
+$http3Server->count = 2;
+try {
+    $http3Server->listen();
+    ok(false, 'HTTP/3 rejects multi-worker listeners without QUIC connection routing');
+} catch (RuntimeException $e) {
+    ok(str_contains($e->getMessage(), 'exactly one worker'), 'HTTP/3 rejects multi-worker listeners without QUIC connection routing');
+}
 
 // WebSocket server handshake.
 $conn->protocol = Websocket::class;

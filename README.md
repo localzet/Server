@@ -10,10 +10,11 @@ extension; existing `https://` and `wss://` listeners keep their HTTP/1.x behavi
 memory use, and multipart requests are limited to 1,024 parts. Packages from version 4.x have a different public API;
 see the [compatibility guide](https://server.localzet.com/current/compatibility) for the changes and migration notes.
 
-The runtime supports HTTP/1.x, optional HTTP/2, WebSocket, TCP and UDP; mutual TLS client-certificate verification is
-available on TLS listeners. HTTP/2 requires the native extension and a dedicated `h2://` listener; it is not enabled by
-adding `h2` to the ALPN list of an HTTP/1.x listener. HTTP/3, QUIC and gRPC are not implemented. See the
-[protocol guide](https://server.localzet.com/current/protocols) for setup and protocol boundaries.
+The runtime supports HTTP/1.x, optional HTTP/2 and HTTP/3, WebSocket, TCP and UDP; mutual TLS client-certificate
+verification is available on TLS listeners. HTTP/2 requires the native extension and a dedicated `h2://` listener;
+HTTP/3 requires its separate native extension and an `h3://` UDP listener. Neither protocol is enabled by adding an
+ALPN value to an HTTP/1.x listener. The HTTP/3 source in this branch is opt-in and has not been included in a stable
+package release. See the [protocol guide](https://server.localzet.com/current/protocols) for setup and boundaries.
 
 ## Requirements
 
@@ -74,6 +75,10 @@ script-based PHP smoke/integration tests; PHPUnit is not installed because the c
   not enabled on `https://` or `wss://` listeners, even if `h2` appears in `LOCALZET_SSL_ALPN_PROTOCOLS`. Install and
   test the extension with `sh tests/ext_http2/build-and-test.sh`; see [HTTP/2 extension setup](ext/http2/README.md)
   for build requirements and the `Http2Request` response API.
+- This source branch also includes opt-in HTTP/3 over QUIC through the native ngtcp2/nghttp3/GnuTLS extension and a
+  dedicated `h3://` UDP listener. It currently requires one worker, buffers complete request and response bodies, and
+  does not support address migration, 0-RTT, gRPC, WebTransport, WebSocket over HTTP/3, or automatic `Alt-Svc`.
+  Build and test it with `sh tests/ext_http3/build-and-test.sh`; see [HTTP/3 extension setup](ext/http3/README.md).
 - The gateway is an HTTP/1.x and raw TCP proxy, not a general-purpose API gateway. Route only to trusted upstreams,
   review forwarded-header policy, and size connection/time limits for expected traffic.
 - Pin and test the exact package version used by applications. Do not assume code written for version 4.x works with

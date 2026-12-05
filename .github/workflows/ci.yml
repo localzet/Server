@@ -151,6 +151,19 @@ jobs:
       - name: Build native extension and verify TLS HTTP/2 integration
         run: sh tests/ext_http2/build-and-test.sh
 
+  http3-native:
+    needs: dependencies
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Download resolved dependencies
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: composer-vendor-revolt-1.1
+      - name: Build native extension and verify HTTP/3 over QUIC
+        run: sh tests/ext_http3/build-and-test.sh
+
   dependency-updates:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest

@@ -37,6 +37,7 @@ use localzet\Server\Events\EventLoopFactory;
 use localzet\Server\Protocols\Frame;
 use localzet\Server\Protocols\Http;
 use localzet\Server\Protocols\Http2;
+use localzet\Server\Protocols\Http3;
 use localzet\Server\Protocols\ProtocolInterface;
 use localzet\Server\Protocols\Redis;
 use localzet\Server\Protocols\Text;
@@ -233,7 +234,7 @@ class Server
     /** Максимальное время TLS handshake. 0 = отключён. */
     public float $tlsHandshakeTimeout = 10.0;
 
-    /** @var array<int,TcpConnection> */
+    /** @var array<int,ConnectionInterface> */
     public array $connections = [];
 
     /** Выполняется при запуске server worker. @var ?callable */
@@ -628,11 +629,26 @@ class Server
             return;
         }
         if (is_resource($this->mainSocket)) {
+            if ($this->protocol === Http3::class && self::$globalEvent !== null) {
+                $sslOptions = is_resource($this->socketContext)
+                    ? (stream_context_get_options($this->socketContext)['ssl'] ?? [])
+                    : [];
+                Http3::initialize($this, $this->mainSocket, $sslOptions);
+            }
             $this->resumeAccept();
             return;
         }
 
         $this->parseSocketName();
+        if ($this->protocol === Http3::class) {
+            if ($this->count !== 1) {
+                throw new RuntimeException('The h3:// transport currently requires exactly one worker per listener.');
+            }
+            Http3::assertAvailable();
+            Http3::validateTlsOptions(
+                is_resource($this->socketContext) ? stream_context_get_options($this->socketContext)['ssl'] ?? [] : []
+            );
+        }
         if ($this->transport === 'ssl' && $this->protocol === Http2::class
             && (!extension_loaded('localzet_http2') || !class_exists(\Localzet\Server\Native\Http2Session::class))) {
             throw new RuntimeException('The h2:// transport requires the localzet_http2 PHP extension.');
@@ -662,12 +678,21 @@ class Server
         }
 
         stream_set_blocking($this->mainSocket, false);
+        if ($this->protocol === Http3::class && self::$globalEvent !== null) {
+            $sslOptions = is_resource($this->socketContext)
+                ? (stream_context_get_options($this->socketContext)['ssl'] ?? [])
+                : [];
+            Http3::initialize($this, $this->mainSocket, $sslOptions);
+        }
         $this->pauseAccept = false;
         $this->resumeAccept();
     }
 
     public function unlisten(): void
     {
+        if ($this->protocol === Http3::class) {
+            Http3::shutdown($this);
+        }
         if (!is_resource($this->mainSocket)) {
             return;
         }
@@ -766,6 +791,13 @@ class Server
     /** @internal */
     public function acceptUdpConnection($socket): bool
     {
+        if ($this->protocol === Http3::class) {
+            $sslOptions = is_resource($this->socketContext)
+                ? (stream_context_get_options($this->socketContext)['ssl'] ?? [])
+                : [];
+            return Http3::acceptDatagram($this, $socket, $sslOptions);
+        }
+
         $remote = '';
         $buffer = @stream_socket_recvfrom($socket, 65535, 0, $remote);
         if ($buffer === false || $remote === '') {
@@ -939,7 +971,11 @@ class Server
 
         foreach (self::currentProcessServers() as $server) {
             $server->stopping = true;
-            $server->unlisten();
+            if ($server->protocol === Http3::class) {
+                $server->pauseAccept();
+            } else {
+                $server->unlisten();
+            }
             foreach ($server->connections as $connection) {
                 if (!self::$gracefulStop) {
                     $connection->destroy();
@@ -1044,6 +1080,9 @@ class Server
                 } catch (Throwable $e) {
                     self::log($e);
                 }
+            }
+            if ($server->protocol === Http3::class) {
+                $server->unlisten();
             }
             self::emitLifecycleEvent('Server::Stop', $server);
         }
@@ -1167,6 +1206,7 @@ class Server
             'http' => [Http::class, 'tcp'],
             'https' => [Http::class, 'ssl'],
             'h2' => [Http2::class, 'ssl'],
+            'h3' => [Http3::class, 'udp'],
             'websocket' => [Websocket::class, 'tcp'],
             'ws' => [Websocket::class, 'tcp'],
             'wss' => [Websocket::class, 'ssl'],

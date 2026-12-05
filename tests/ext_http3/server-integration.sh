@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# Copyright © 2016-2026 Localzet Group. All rights reserved.
+# SPDX-License-Identifier: AGPL-3.0-or-later
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+cd "$ROOT"
+EXTENSION="${1:?Pass the built extension path}"
+TEST_DIR="$(mktemp -d "${TMPDIR:-/tmp}/localzet-http3.XXXXXX")"
+SERVER_PID=''
+cleanup() {
+    local result=$?
+    php -d"extension=$EXTENSION" tests/ext_http3/live_server.php stop >/dev/null 2>&1 || true
+    if [[ -n "$SERVER_PID" ]] && kill -0 "$SERVER_PID" >/dev/null 2>&1; then
+        kill "$SERVER_PID" >/dev/null 2>&1 || true
+        wait "$SERVER_PID" >/dev/null 2>&1 || true
+    fi
+    if [[ "$result" -ne 0 ]]; then
+        [[ ! -f "$TEST_DIR/server-output.log" ]] || cat "$TEST_DIR/server-output.log" >&2
+        [[ ! -f "$TEST_DIR/server.log" ]] || cat "$TEST_DIR/server.log" >&2
+        [[ ! -f "$TEST_DIR/curl.log" ]] || cat "$TEST_DIR/curl.log" >&2
+    fi
+    rm -rf "$TEST_DIR"
+    return "$result"
+}
+trap cleanup EXIT
+
+curl --version | grep -qw HTTP3 || { echo 'curl lacks HTTP/3 support.' >&2; exit 1; }
+echo 'HTTP3_CURL_SUPPORT=ok'
+
+php -d"extension=$EXTENSION" -r 'require "vendor/autoload.php"; $s=new localzet\Server("h3://127.0.0.1:0"); $s->count=2; try{$s->listen();}catch(RuntimeException $e){if(str_contains($e->getMessage(),"exactly one worker"))exit(0);throw $e;} fwrite(STDERR,"h3 listener accepted multiple workers.\n"); exit(1);'
+echo 'HTTP3_MULTI_WORKER_REJECTED=ok'
+php -d"extension=$EXTENSION" -r 'require "vendor/autoload.php"; $s=new localzet\Server("h3://127.0.0.1:0"); try{$s->listen();}catch(InvalidArgumentException $e){if(str_contains($e->getMessage(),"local_cert"))exit(0);throw $e;} fwrite(STDERR,"h3 listener accepted missing TLS certificate.\n"); exit(1);'
+echo 'HTTP3_CERTIFICATE_REQUIRED=ok'
+
+PORT="$(php -r '$s=stream_socket_server("udp://127.0.0.1:0",$e,$m,STREAM_SERVER_BIND); if(!$s)exit(1); echo substr(strrchr(stream_socket_get_name($s,false),":"),1); fclose($s);')"
+export LOCALZET_TEST_HTTP3_PORT="$PORT"
+export LOCALZET_TEST_HTTP3_PID_FILE="$TEST_DIR/server.pid"
+export LOCALZET_TEST_HTTP3_STATUS_FILE="$TEST_DIR/server.status"
+export LOCALZET_TEST_HTTP3_LOG_FILE="$TEST_DIR/server.log"
+export LOCALZET_TEST_HTTP3_NEGATIVE_FILE="$TEST_DIR/rejected-responses.log"
+export LOCALZET_TEST_HTTP3_HANDSHAKE_FILE="$TEST_DIR/handshakes.log"
+export LOCALZET_TEST_HTTP3_AUTHORITY_FILE="$TEST_DIR/invalid-authorities.log"
+php -r '$k=openssl_pkey_new(["private_key_type"=>OPENSSL_KEYTYPE_RSA,"private_key_bits"=>2048]); $r=openssl_csr_new(["commonName"=>"localhost"],$k); $c=openssl_csr_sign($r,null,$k,1); if(!$k||!$r||!$c||!openssl_x509_export_to_file($c,$argv[1])||!openssl_pkey_export_to_file($k,$argv[2])){fwrite(STDERR,"Unable to create temporary TLS certificate.\n");exit(1);}' "$TEST_DIR/server.pem" "$TEST_DIR/server.key"
+export LOCALZET_TEST_HTTP3_CERT="$TEST_DIR/server.pem"
+export LOCALZET_TEST_HTTP3_KEY="$TEST_DIR/server.key"
+php -d"extension=$EXTENSION" tests/ext_http3/native-smoke.php "$TEST_DIR/server.pem" "$TEST_DIR/server.key"
+
+php -d"extension=$EXTENSION" tests/ext_http3/live_server.php start >"$TEST_DIR/server-output.log" 2>&1 &
+SERVER_PID=$!
+READY=0
+for _ in $(seq 1 100); do
+    if [[ -s "$LOCALZET_TEST_HTTP3_STATUS_FILE" ]] && kill -0 "$SERVER_PID" >/dev/null 2>&1; then READY=1; break; fi
+    if ! kill -0 "$SERVER_PID" >/dev/null 2>&1; then cat "$TEST_DIR/server-output.log" >&2; exit 1; fi
+    sleep 0.05
+done
+if [[ "$READY" -ne 1 ]]; then cat "$TEST_DIR/server-output.log" >&2; echo 'HTTP/3 server did not become ready.' >&2; exit 1; fi
+
+php -r '$s=stream_socket_client("udp://127.0.0.1:".(int)$argv[1],$e,$m,1); if(!$s)exit(1); foreach(["x",str_repeat("\0",1200),str_repeat("\xff",65535)] as $packet){fwrite($s,$packet); usleep(10000);} fclose($s);' "$PORT"
+kill -0 "$SERVER_PID" || { echo 'HTTP/3 server exited after malformed UDP datagrams.' >&2; exit 1; }
+echo 'HTTP3_MALFORMED_DATAGRAMS_DROPPED=ok'
+
+curl --http3-only --insecure --connect-timeout 2 --max-time 3 --silent --show-error \
+    --header 'Host: example.com/path' --output /dev/null \
+    "https://127.0.0.1:$PORT/invalid-authority" >/dev/null 2>&1 || true
+for _ in $(seq 1 40); do
+    [[ -s "$LOCALZET_TEST_HTTP3_HANDSHAKE_FILE" ]] && break
+    sleep 0.05
+done
+[[ -s "$LOCALZET_TEST_HTTP3_HANDSHAKE_FILE" ]] || {
+    echo 'The malformed-authority test did not complete a QUIC handshake.' >&2
+    exit 1
+}
+if [[ -f "$LOCALZET_TEST_HTTP3_AUTHORITY_FILE" ]]; then
+    echo 'HTTP/3 dispatched a request with an invalid :authority.' >&2
+    exit 1
+fi
+echo 'HTTP3_INVALID_AUTHORITY_REJECTED=ok'
+
+for path in /invalid-response-header /invalid-content-length; do
+    curl --http3-only --insecure --connect-timeout 2 --max-time 3 --silent --show-error \
+        --output /dev/null "https://127.0.0.1:$PORT$path" >/dev/null 2>&1 || true
+    for _ in $(seq 1 40); do
+        grep -Fqx "$path=0" "$LOCALZET_TEST_HTTP3_NEGATIVE_FILE" 2>/dev/null && break
+        sleep 0.05
+    done
+    grep -Fqx "$path=0" "$LOCALZET_TEST_HTTP3_NEGATIVE_FILE" || {
+        echo "HTTP/3 accepted invalid response for $path." >&2
+        exit 1
+    }
+done
+echo 'HTTP3_INVALID_RESPONSE_HEADERS_AND_LENGTH_REJECTED=ok'
+
+RESULT="$(curl --http3-only --insecure --connect-timeout 2 --max-time 10 --silent --show-error --data-binary 'request-body' --output "$TEST_DIR/response.body" --write-out '%{http_version} %{http_code}' "https://127.0.0.1:$PORT/integration" 2>"$TEST_DIR/curl.log")"
+[[ "$RESULT" == '3 200' ]] || { echo "Expected HTTP/3 status 200; curl reported: $RESULT" >&2; exit 1; }
+[[ "$(cat "$TEST_DIR/response.body")" == 'POST:/integration:request-body' ]] || { echo 'Unexpected HTTP/3 response body.' >&2; exit 1; }
+echo 'HTTP3_UDP_TLS13_ROUND_TRIP=ok'

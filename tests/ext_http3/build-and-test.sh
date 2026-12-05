@@ -1,0 +1,30 @@
+#!/usr/bin/env sh
+# Copyright © 2016-2026 Localzet Group. All rights reserved.
+# SPDX-License-Identifier: AGPL-3.0-or-later
+set -eu
+
+repo_root="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
+php_image="${HTTP3_TEST_IMAGE:-php:8.5-cli@sha256:e33c9c494e41d56e18c4e9609b98dbdeac68682916cd7d2917582492a6e15618}"
+
+docker run --rm \
+  -v "$repo_root:/workspace" \
+  -w /workspace \
+  "$php_image" \
+  sh -ec '
+    cleanup() {
+      cd /workspace/ext/http3 && phpize --clean >/dev/null 2>&1 || true
+      rm -rf /workspace/ext/http3/modules /workspace/ext/http3/.libs /workspace/ext/http3/autom4te.cache
+      rm -f /workspace/ext/http3/config.h.in~ /workspace/ext/http3/configure~ /workspace/ext/http3/http3_endpoint.dep /workspace/ext/http3/http3_endpoint.lo /workspace/ext/http3/localzet_http3.la /workspace/ext/http3/Makefile /workspace/ext/http3/config.h /workspace/ext/http3/config.log /workspace/ext/http3/config.status /workspace/ext/http3/libtool /workspace/ext/http3/run-tests.php
+    }
+    trap cleanup EXIT
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq
+    apt-get install -y --no-install-recommends $PHPIZE_DEPS pkg-config curl libngtcp2-dev libngtcp2-crypto-gnutls-dev libnghttp3-dev libgnutls28-dev
+    cd /workspace/ext/http3
+    phpize
+    ./configure --enable-localzet-http3
+    make -j2
+    cd /workspace
+    php -dextension=/workspace/ext/http3/modules/localzet_http3.so --ri localzet_http3 >/dev/null
+    bash tests/ext_http3/server-integration.sh /workspace/ext/http3/modules/localzet_http3.so
+  '
