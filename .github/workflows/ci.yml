@@ -166,6 +166,29 @@ jobs:
           HTTP3_TEST_UBSAN: '1'
         run: sh tests/ext_http3/build-and-test.sh
 
+  http3-frame-fuzz:
+    needs: dependencies
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install AFL++ and nghttp3 development files
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes afl++ autoconf automake build-essential git libclang-rt-dev libtool libtool-bin pkg-config
+      - name: Fuzz HTTP/3 frame and QPACK parsing
+        env:
+          HTTP3_FUZZ_SECONDS: '60'
+          HTTP3_FUZZ_ARTIFACT_DIR: ${{ runner.temp }}/http3-nghttp3-fuzz
+        run: sh tests/ext_http3/fuzz-nghttp3.sh
+      - name: Save HTTP/3 fuzz artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: http3-nghttp3-fuzz-failure
+          path: ${{ runner.temp }}/http3-nghttp3-fuzz
+          if-no-files-found: ignore
+
   http3-php-abi:
     needs: dependencies
     runs-on: ubuntu-26.04
