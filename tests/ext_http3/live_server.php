@@ -29,7 +29,7 @@ $server = new Server('h3://127.0.0.1:' . (int)getenv('LOCALZET_TEST_HTTP3_PORT')
 $server->name = 'integration-http3';
 $server->count = 1;
 $server->onConnect = static function (Http3Connection $connection): void {
-    @file_put_contents(
+    file_put_contents(
         (string)getenv('LOCALZET_TEST_HTTP3_HANDSHAKE_FILE'),
         "connected\n",
         FILE_APPEND | LOCK_EX,
@@ -41,7 +41,7 @@ $server->onMessage = static function (Http3Connection $connection, Http3Request 
         return;
     }
     if ($request->path === '/invalid-authority') {
-        @file_put_contents(
+        file_put_contents(
             (string)getenv('LOCALZET_TEST_HTTP3_AUTHORITY_FILE'),
             $request->authority . "\n",
             FILE_APPEND | LOCK_EX,
@@ -51,7 +51,7 @@ $server->onMessage = static function (Http3Connection $connection, Http3Request 
     }
     if ($request->path === '/invalid-response-header') {
         $accepted = $request->respond(200, ['x-invalid' => "bad\r\nvalue"], '');
-        @file_put_contents(
+        file_put_contents(
             (string)getenv('LOCALZET_TEST_HTTP3_NEGATIVE_FILE'),
             '/invalid-response-header=' . (int)$accepted . "\n",
             FILE_APPEND | LOCK_EX,
@@ -60,7 +60,7 @@ $server->onMessage = static function (Http3Connection $connection, Http3Request 
     }
     if ($request->path === '/invalid-content-length') {
         $accepted = $request->respond(200, ['content-length' => '2'], 'x');
-        @file_put_contents(
+        file_put_contents(
             (string)getenv('LOCALZET_TEST_HTTP3_NEGATIVE_FILE'),
             '/invalid-content-length=' . (int)$accepted . "\n",
             FILE_APPEND | LOCK_EX,

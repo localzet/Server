@@ -20,7 +20,7 @@ final class Http3Endpoint
     {
     }
 
-    public function receive(string $datagram, string $remoteAddress): void
+    public function receive(string $datagram, string $remoteAddress, string $localAddress): void
     {
     }
 

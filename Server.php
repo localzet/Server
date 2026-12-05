@@ -234,7 +234,7 @@ class Server
     /** Максимальное время TLS handshake. 0 = отключён. */
     public float $tlsHandshakeTimeout = 10.0;
 
-    /** @var array<int,ConnectionInterface> */
+    /** @var array<int,TcpConnection|\localzet\Server\Connection\Http3Connection> */
     public array $connections = [];
 
     /** Выполняется при запуске server worker. @var ?callable */

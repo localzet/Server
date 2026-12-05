@@ -14,6 +14,7 @@ namespace localzet\Server\Protocols;
 
 final class Http3Response
 {
+    /** Create a buffered response payload for an HTTP/3 stream. */
     public function __construct(
         public readonly int $streamId,
         public readonly int $status,

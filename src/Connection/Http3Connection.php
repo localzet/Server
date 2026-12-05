@@ -27,6 +27,7 @@ final class Http3Connection extends ConnectionInterface implements JsonSerializa
     public stdClass $context;
     private bool $closed = false;
 
+    /** Create a connection wrapper for a native QUIC connection. */
     public function __construct(
         private readonly int $connectionId,
         private readonly string $remoteAddress,
@@ -45,6 +46,7 @@ final class Http3Connection extends ConnectionInterface implements JsonSerializa
         $server->connections[$this->id] = $this;
     }
 
+    /** Submit a buffered HTTP/3 response. */
     public function send(mixed $sendBuffer, bool $raw = false): bool|null
     {
         if ($this->closed || !$sendBuffer instanceof Http3Response || $raw) {
@@ -60,6 +62,7 @@ final class Http3Connection extends ConnectionInterface implements JsonSerializa
         }
     }
 
+    /** Close the QUIC connection and release its PHP-side state. */
     public function close(mixed $data = null, bool $raw = false): void
     {
         if ($this->closed) {
@@ -77,11 +80,13 @@ final class Http3Connection extends ConnectionInterface implements JsonSerializa
         }
     }
 
+    /** Immediately close the QUIC connection. */
     public function destroy(): void
     {
         $this->close();
     }
 
+    /** Mark the connection closed after a native endpoint event. */
     public function nativeClosed(): void
     {
         $this->finishClose();
@@ -108,46 +113,55 @@ final class Http3Connection extends ConnectionInterface implements JsonSerializa
         $this->server = null;
     }
 
+    /** Return the remote IP address without its port. */
     public function getRemoteIp(): string
     {
         return self::splitAddress($this->remoteAddress)[0];
     }
 
+    /** Return the remote UDP port. */
     public function getRemotePort(): int
     {
         return self::splitAddress($this->remoteAddress)[1];
     }
 
+    /** Return the peer address as reported by the UDP transport. */
     public function getRemoteAddress(): string
     {
         return $this->remoteAddress;
     }
 
+    /** Return the local IP address without its port. */
     public function getLocalIp(): string
     {
         return self::splitAddress($this->localAddress)[0];
     }
 
+    /** Return the local UDP port. */
     public function getLocalPort(): int
     {
         return self::splitAddress($this->localAddress)[1];
     }
 
+    /** Return the local listener address. */
     public function getLocalAddress(): string
     {
         return $this->localAddress;
     }
 
+    /** Check whether the peer address is IPv4. */
     public function isIpV4(): bool
     {
         return filter_var($this->getRemoteIp(), FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false;
     }
 
+    /** Check whether the peer address is IPv6. */
     public function isIpV6(): bool
     {
         return filter_var($this->getRemoteIp(), FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false;
     }
 
+    /** Serialize connection identity and lifecycle state. */
     public function jsonSerialize(): array
     {
         return [

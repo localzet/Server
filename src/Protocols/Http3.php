@@ -21,7 +21,7 @@ use Localzet\Server\Native\Http3Endpoint;
 use RuntimeException;
 use Throwable;
 
-/** HTTP/3 datagram and endpoint lifecycle adapter. */
+/** Coordinates HTTP/3 datagrams, endpoint events, and listener lifecycle. */
 final class Http3
 {
     private const MAX_DATAGRAM_BYTES = 65535;
@@ -30,6 +30,7 @@ final class Http3
     /** @var array<int,array{endpoint:Http3Endpoint,socket:resource,local_address:string,timer:int,queue:list<array{address:string,datagram:string}>,queue_bytes:int,writable:bool}> */
     private static array $states = [];
 
+    /** Ensure the optional native HTTP/3 extension is available. */
     public static function assertAvailable(): void
     {
         if (!extension_loaded('localzet_http3') || !class_exists(Http3Endpoint::class)) {
@@ -37,6 +38,7 @@ final class Http3
         }
     }
 
+    /** Validate the TLS files required by an HTTP/3 listener. */
     public static function validateTlsOptions(array $options): void
     {
         $certificate = $options['local_cert'] ?? null;
@@ -52,6 +54,7 @@ final class Http3
         }
     }
 
+    /** Create the native endpoint and initialize per-listener state. */
     public static function initialize(Server $server, $socket, array $sslOptions): void
     {
         self::assertAvailable();
@@ -110,7 +113,8 @@ final class Http3
             $separator = strrpos($address, ':');
             $host = $separator === false ? '' : substr($address, 0, $separator);
         }
-        $packed = $host === '' ? false : @inet_pton($host);
+        $isIpAddress = filter_var($host, FILTER_VALIDATE_IP) !== false;
+        $packed = $isIpAddress ? inet_pton($host) : false;
         if (!is_string($packed) || $packed === str_repeat("\0", strlen($packed))) {
             throw new InvalidArgumentException(
                 'The h3:// listener requires a specific local IP address; wildcard and scoped IPv6 listeners are not supported.',
@@ -119,11 +123,21 @@ final class Http3
         return $address;
     }
 
+    /** Receive, process, and respond to one ready UDP datagram. */
     public static function acceptDatagram(Server $server, $socket, array $sslOptions): bool
     {
         $remote = '';
-        $datagram = @stream_socket_recvfrom($socket, self::MAX_DATAGRAM_BYTES, 0, $remote);
+        $warning = null;
+        $datagram = self::captureStreamWarning(
+            static function () use ($socket, &$remote) {
+                return stream_socket_recvfrom($socket, self::MAX_DATAGRAM_BYTES, 0, $remote);
+            },
+            $warning,
+        );
         if (!is_string($datagram) || $datagram === '' || $remote === '') {
+            if ($warning !== null && !self::isWouldBlock($warning)) {
+                throw new RuntimeException('Unable to receive an HTTP/3 datagram: ' . $warning);
+            }
             return false;
         }
 
@@ -150,6 +164,7 @@ final class Http3
         return true;
     }
 
+    /** Submit a buffered HTTP response to its native QUIC stream. */
     public static function submitResponse(?Server $server, int $connectionId, Http3Response $response): void
     {
         if ($server === null || !isset(self::$states[spl_object_id($server)])) {
@@ -167,6 +182,7 @@ final class Http3
         self::scheduleTimeout($server);
     }
 
+    /** Close the native QUIC connection when it is still active. */
     public static function closeConnection(?Server $server, int $connectionId): void
     {
         if ($server === null || !isset(self::$states[spl_object_id($server)])) {
@@ -177,6 +193,7 @@ final class Http3
         self::flushOutput($server);
     }
 
+    /** Release endpoint timers, writable watchers, and live connections. */
     public static function shutdown(Server $server): void
     {
         $id = spl_object_id($server);
@@ -231,7 +248,10 @@ final class Http3
             }
 
             if ($type === 'closed') {
-                ($server->connections[$connectionId] ?? null)?->nativeClosed();
+                $connection = $server->connections[$connectionId] ?? null;
+                if ($connection instanceof Http3Connection) {
+                    $connection->nativeClosed();
+                }
                 continue;
             }
 
@@ -279,10 +299,17 @@ final class Http3
         }
         while ($state['queue'] !== []) {
             $packet = $state['queue'][0];
-            $sent = @stream_socket_sendto($socket, $packet['datagram'], 0, $packet['address']);
-            if ($sent !== strlen($packet['datagram'])) {
+            $warning = null;
+            $sent = self::captureStreamWarning(
+                static fn() => stream_socket_sendto($socket, $packet['datagram'], 0, $packet['address']),
+                $warning,
+            );
+            if ($sent === false && ($warning === null || self::isWouldBlock($warning))) {
                 self::watchWritable($server, $socket, $state);
                 return;
+            }
+            if (!is_int($sent) || $sent !== strlen($packet['datagram'])) {
+                throw new RuntimeException('Unable to send an HTTP/3 datagram: ' . ($warning ?? 'partial datagram write.'));
             }
             ConnectionInterface::$statistics['bytes_written'] += $sent;
             array_shift($state['queue']);
@@ -308,10 +335,17 @@ final class Http3
 
         while ($state['queue'] !== []) {
             $packet = $state['queue'][0];
-            $sent = @stream_socket_sendto($socket, $packet['datagram'], 0, $packet['address']);
-            if ($sent !== strlen($packet['datagram'])) {
+            $warning = null;
+            $sent = self::captureStreamWarning(
+                static fn() => stream_socket_sendto($socket, $packet['datagram'], 0, $packet['address']),
+                $warning,
+            );
+            if ($sent === false && ($warning === null || self::isWouldBlock($warning))) {
                 self::watchWritable($server, $socket, $state);
                 return;
+            }
+            if (!is_int($sent) || $sent !== strlen($packet['datagram'])) {
+                throw new RuntimeException('Unable to send an HTTP/3 datagram: ' . ($warning ?? 'partial datagram write.'));
             }
             ConnectionInterface::$statistics['bytes_written'] += $sent;
             array_shift($state['queue']);
@@ -325,9 +359,47 @@ final class Http3
             return;
         }
         $state['writable'] = true;
-        Server::$globalEvent->onWritable($socket, static function () use ($server, $socket): void {
+        Server::$globalEvent->onWritable($socket, static function () use ($server): void {
             self::flushOutput($server);
         });
+    }
+
+    /** Execute a stream operation and retain its warning for explicit handling. */
+    private static function captureStreamWarning(callable $operation, ?string &$warning): mixed
+    {
+        $warning = null;
+        set_error_handler(static function (int $severity, string $message) use (&$warning): bool {
+            if ($severity !== E_WARNING) {
+                return false;
+            }
+            $warning = $message;
+            return true;
+        });
+        try {
+            return $operation();
+        } finally {
+            restore_error_handler();
+        }
+    }
+
+    /** Check whether a non-blocking stream operation only needs another readiness notification. */
+    private static function isWouldBlock(string $warning): bool
+    {
+        $warning = strtolower($warning);
+        foreach ([
+            'temporarily unavailable',
+            'resource temporarily unavailable',
+            'operation would block',
+            'would block',
+            'try again',
+            'eagain',
+            'ewouldblock',
+        ] as $pattern) {
+            if (str_contains($warning, $pattern)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static function scheduleTimeout(Server $server): void
