@@ -30,7 +30,11 @@ final class Http3
     /** @var array<int,array{endpoint:Http3Endpoint,socket:resource,local_address:string,timer:int,queue:list<array{address:string,datagram:string}>,queue_bytes:int,writable:bool}> */
     private static array $states = [];
 
-    /** Ensure the optional native HTTP/3 extension is available. */
+    /**
+     * Ensure the optional native HTTP/3 extension is available.
+     *
+     * @return void
+     */
     public static function assertAvailable(): void
     {
         if (!extension_loaded('localzet_http3') || !class_exists(Http3Endpoint::class)) {
@@ -38,7 +42,12 @@ final class Http3
         }
     }
 
-    /** Validate the TLS files required by an HTTP/3 listener. */
+    /**
+     * Validate the TLS files required by an HTTP/3 listener.
+     *
+     * @param array<string,mixed> $options Stream context SSL options.
+     * @return void
+     */
     public static function validateTlsOptions(array $options): void
     {
         $certificate = $options['local_cert'] ?? null;
@@ -54,7 +63,14 @@ final class Http3
         }
     }
 
-    /** Create the native endpoint and initialize per-listener state. */
+    /**
+     * Create the native endpoint and initialize per-listener state.
+     *
+     * @param Server $server Listener that owns the endpoint.
+     * @param resource $socket Bound UDP listener socket.
+     * @param array<string,mixed> $sslOptions Stream context SSL options.
+     * @return void
+     */
     public static function initialize(Server $server, $socket, array $sslOptions): void
     {
         self::assertAvailable();
@@ -100,6 +116,12 @@ final class Http3
         self::scheduleTimeout($server);
     }
 
+    /**
+     * Resolve and validate the listener's concrete local IP address.
+     *
+     * @param resource $socket Bound UDP listener socket.
+     * @return string Local address including its port.
+     */
     private static function localAddress($socket): string
     {
         $address = stream_socket_get_name($socket, false);
@@ -123,7 +145,14 @@ final class Http3
         return $address;
     }
 
-    /** Receive, process, and respond to one ready UDP datagram. */
+    /**
+     * Receive, process, and respond to one ready UDP datagram.
+     *
+     * @param Server $server Listener that owns the endpoint.
+     * @param resource $socket Bound UDP listener socket.
+     * @param array<string,mixed> $sslOptions Stream context SSL options.
+     * @return bool Whether a datagram was processed.
+     */
     public static function acceptDatagram(Server $server, $socket, array $sslOptions): bool
     {
         $remote = '';
@@ -164,7 +193,14 @@ final class Http3
         return true;
     }
 
-    /** Submit a buffered HTTP response to its native QUIC stream. */
+    /**
+     * Submit a buffered HTTP response to its native QUIC stream.
+     *
+     * @param Server|null $server Listener that owns the endpoint.
+     * @param int $connectionId Native QUIC connection identifier.
+     * @param Http3Response $response Complete buffered response.
+     * @return void
+     */
     public static function submitResponse(?Server $server, int $connectionId, Http3Response $response): void
     {
         if ($server === null || !isset(self::$states[spl_object_id($server)])) {
@@ -182,7 +218,13 @@ final class Http3
         self::scheduleTimeout($server);
     }
 
-    /** Close the native QUIC connection when it is still active. */
+    /**
+     * Close the native QUIC connection when it is still active.
+     *
+     * @param Server|null $server Listener that owns the endpoint.
+     * @param int $connectionId Native QUIC connection identifier.
+     * @return void
+     */
     public static function closeConnection(?Server $server, int $connectionId): void
     {
         if ($server === null || !isset(self::$states[spl_object_id($server)])) {
@@ -193,7 +235,12 @@ final class Http3
         self::flushOutput($server);
     }
 
-    /** Release endpoint timers, writable watchers, and live connections. */
+    /**
+     * Release endpoint timers, writable watchers, and live connections.
+     *
+     * @param Server $server Listener whose endpoint is being stopped.
+     * @return void
+     */
     public static function shutdown(Server $server): void
     {
         $id = spl_object_id($server);
@@ -222,6 +269,12 @@ final class Http3
         unset(self::$states[$id]);
     }
 
+    /**
+     * Dispatch native endpoint events to the server callbacks.
+     *
+     * @param Server $server Listener that owns the endpoint.
+     * @return void
+     */
     private static function processEvents(Server $server): void
     {
         $state = & self::$states[spl_object_id($server)];
@@ -275,6 +328,14 @@ final class Http3
         }
     }
 
+    /**
+     * Create and register a PHP connection wrapper for a native event.
+     *
+     * @param Server $server Listener that owns the endpoint.
+     * @param array<string,mixed> $event Native connection event.
+     * @param int $connectionId Native QUIC connection identifier.
+     * @return Http3Connection Registered connection wrapper.
+     */
     private static function connection(Server $server, array $event, int $connectionId): Http3Connection
     {
         $connection = new Http3Connection(
@@ -287,6 +348,12 @@ final class Http3
         return $connection;
     }
 
+    /**
+     * Send queued datagrams and retain unsent packets until the socket is writable.
+     *
+     * @param Server $server Listener that owns the endpoint.
+     * @return void
+     */
     private static function flushOutput(Server $server): void
     {
         if (!isset(self::$states[spl_object_id($server)])) {
@@ -353,6 +420,14 @@ final class Http3
         }
     }
 
+    /**
+     * Register one writable callback for a listener with pending output.
+     *
+     * @param Server $server Listener that owns the endpoint.
+     * @param resource $socket Bound UDP listener socket.
+     * @param array{endpoint:Http3Endpoint,socket:resource,local_address:string,timer:int,queue:list<array{address:string,datagram:string}>,queue_bytes:int,writable:bool} $state Mutable endpoint state.
+     * @return void
+     */
     private static function watchWritable(Server $server, $socket, array &$state): void
     {
         if ($state['writable'] || Server::$globalEvent === null) {
@@ -364,7 +439,13 @@ final class Http3
         });
     }
 
-    /** Execute a stream operation and retain its warning for explicit handling. */
+    /**
+     * Execute a stream operation and retain its warning for explicit handling.
+     *
+     * @param callable():mixed $operation Stream operation to invoke.
+     * @param string|null $warning Captured PHP warning, if one was raised.
+     * @return mixed Operation result.
+     */
     private static function captureStreamWarning(callable $operation, ?string &$warning): mixed
     {
         $warning = null;
@@ -382,7 +463,12 @@ final class Http3
         }
     }
 
-    /** Check whether a non-blocking stream operation only needs another readiness notification. */
+    /**
+     * Check whether a non-blocking stream operation only needs another readiness notification.
+     *
+     * @param string $warning Captured warning text.
+     * @return bool Whether the operation should be retried after readiness notification.
+     */
     private static function isWouldBlock(string $warning): bool
     {
         $warning = strtolower($warning);
@@ -402,6 +488,12 @@ final class Http3
         return false;
     }
 
+    /**
+     * Schedule the next native QUIC timeout with the event loop timer.
+     *
+     * @param Server $server Listener that owns the endpoint.
+     * @return void
+     */
     private static function scheduleTimeout(Server $server): void
     {
         if (!isset(self::$states[spl_object_id($server)])) {

@@ -27,7 +27,15 @@ final class Http3Connection extends ConnectionInterface implements JsonSerializa
     public stdClass $context;
     private bool $closed = false;
 
-    /** Create a connection wrapper for a native QUIC connection. */
+    /**
+     * Create a connection wrapper for a native QUIC connection.
+     *
+     * @param int $connectionId Native QUIC connection identifier.
+     * @param string $remoteAddress Peer address including its UDP port.
+     * @param string $localAddress Listener address including its UDP port.
+     * @param Server $server Listener that owns this connection.
+     * @return void
+     */
     public function __construct(
         private readonly int $connectionId,
         private readonly string $remoteAddress,
@@ -46,7 +54,13 @@ final class Http3Connection extends ConnectionInterface implements JsonSerializa
         $server->connections[$this->id] = $this;
     }
 
-    /** Submit a buffered HTTP/3 response. */
+    /**
+     * Submit a buffered HTTP/3 response.
+     *
+     * @param mixed $sendBuffer Response object to send.
+     * @param bool $raw Raw byte mode is unsupported by HTTP/3.
+     * @return bool|null Whether the response was accepted.
+     */
     public function send(mixed $sendBuffer, bool $raw = false): bool|null
     {
         if ($this->closed || !$sendBuffer instanceof Http3Response || $raw) {
@@ -62,7 +76,13 @@ final class Http3Connection extends ConnectionInterface implements JsonSerializa
         }
     }
 
-    /** Close the QUIC connection and release its PHP-side state. */
+    /**
+     * Close the QUIC connection and release its PHP-side state.
+     *
+     * @param mixed $data Optional final response.
+     * @param bool $raw Raw byte mode is unsupported by HTTP/3.
+     * @return void
+     */
     public function close(mixed $data = null, bool $raw = false): void
     {
         if ($this->closed) {
@@ -80,18 +100,31 @@ final class Http3Connection extends ConnectionInterface implements JsonSerializa
         }
     }
 
-    /** Immediately close the QUIC connection. */
+    /**
+     * Immediately close the QUIC connection.
+     *
+     * @return void
+     */
     public function destroy(): void
     {
         $this->close();
     }
 
-    /** Mark the connection closed after a native endpoint event. */
+    /**
+     * Mark the connection closed after a native endpoint event.
+     *
+     * @return void
+     */
     public function nativeClosed(): void
     {
         $this->finishClose();
     }
 
+    /**
+     * Remove the connection and notify its close callback exactly once.
+     *
+     * @return void
+     */
     private function finishClose(): void
     {
         if ($this->closed) {
@@ -113,55 +146,91 @@ final class Http3Connection extends ConnectionInterface implements JsonSerializa
         $this->server = null;
     }
 
-    /** Return the remote IP address without its port. */
+    /**
+     * Return the remote IP address without its port.
+     *
+     * @return string Remote IP address.
+     */
     public function getRemoteIp(): string
     {
         return self::splitAddress($this->remoteAddress)[0];
     }
 
-    /** Return the remote UDP port. */
+    /**
+     * Return the remote UDP port.
+     *
+     * @return int Remote UDP port.
+     */
     public function getRemotePort(): int
     {
         return self::splitAddress($this->remoteAddress)[1];
     }
 
-    /** Return the peer address as reported by the UDP transport. */
+    /**
+     * Return the peer address as reported by the UDP transport.
+     *
+     * @return string Peer address including its UDP port.
+     */
     public function getRemoteAddress(): string
     {
         return $this->remoteAddress;
     }
 
-    /** Return the local IP address without its port. */
+    /**
+     * Return the local IP address without its port.
+     *
+     * @return string Local IP address.
+     */
     public function getLocalIp(): string
     {
         return self::splitAddress($this->localAddress)[0];
     }
 
-    /** Return the local UDP port. */
+    /**
+     * Return the local UDP port.
+     *
+     * @return int Local UDP port.
+     */
     public function getLocalPort(): int
     {
         return self::splitAddress($this->localAddress)[1];
     }
 
-    /** Return the local listener address. */
+    /**
+     * Return the local listener address.
+     *
+     * @return string Local address including its UDP port.
+     */
     public function getLocalAddress(): string
     {
         return $this->localAddress;
     }
 
-    /** Check whether the peer address is IPv4. */
+    /**
+     * Check whether the peer address is IPv4.
+     *
+     * @return bool Whether the peer address is IPv4.
+     */
     public function isIpV4(): bool
     {
         return filter_var($this->getRemoteIp(), FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false;
     }
 
-    /** Check whether the peer address is IPv6. */
+    /**
+     * Check whether the peer address is IPv6.
+     *
+     * @return bool Whether the peer address is IPv6.
+     */
     public function isIpV6(): bool
     {
         return filter_var($this->getRemoteIp(), FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false;
     }
 
-    /** Serialize connection identity and lifecycle state. */
+    /**
+     * Serialize connection identity and lifecycle state.
+     *
+     * @return array<string,int|string> Public connection status fields.
+     */
     public function jsonSerialize(): array
     {
         return [
@@ -177,6 +246,12 @@ final class Http3Connection extends ConnectionInterface implements JsonSerializa
         ];
     }
 
+    /**
+     * Separate an IPv4 or bracketed IPv6 address from its port.
+     *
+     * @param string $address Socket address to split.
+     * @return array{string,int} IP address and port.
+     */
     private static function splitAddress(string $address): array
     {
         if (str_starts_with($address, '[')) {
@@ -191,6 +266,13 @@ final class Http3Connection extends ConnectionInterface implements JsonSerializa
             : [substr($address, 0, $separator), (int)substr($address, $separator + 1)];
     }
 
+    /**
+     * Notify the configured error callback or write the error to the server log.
+     *
+     * @param int $code Connection error code.
+     * @param string $message Error description.
+     * @return void
+     */
     private function emitError(int $code, string $message): void
     {
         self::$statistics['send_fail']++;

@@ -16,7 +16,20 @@ use localzet\Server\Connection\Http3Connection;
 
 final class Http3Request
 {
-    /** Create a request from one completely framed HTTP/3 stream. */
+    /**
+     * Create a request from one completely framed HTTP/3 stream.
+     *
+     * @param Http3Connection $connection Connection that received the request.
+     * @param int $streamId HTTP/3 stream identifier.
+     * @param string $method Request method.
+     * @param string $scheme Request URI scheme.
+     * @param string $authority Request authority value.
+     * @param string $path Request path and query.
+     * @param array<string,string|list<string>> $headers Request headers.
+     * @param array<string,string|list<string>> $trailers Request trailers.
+     * @param string $body Fully buffered request body.
+     * @return void
+     */
     public function __construct(
         private readonly Http3Connection $connection,
         public readonly int $streamId,
@@ -30,7 +43,14 @@ final class Http3Request
     ) {
     }
 
-    /** Send a complete response for this request stream. */
+    /**
+     * Send a complete response for this request stream.
+     *
+     * @param int $status HTTP response status.
+     * @param array<string,string|list<string>> $headers Response headers.
+     * @param string $body Fully buffered response body.
+     * @return bool Whether the response was accepted.
+     */
     public function respond(int $status, array $headers = [], string $body = ''): bool
     {
         return $this->connection->send(new Http3Response($this->streamId, $status, $headers, $body)) ?? false;
