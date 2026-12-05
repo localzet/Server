@@ -94,6 +94,30 @@ if ($invalidRetryEndpoint->nextTimeout() !== null || $invalidRetryEndpoint->drai
 }
 echo "HTTP3_INVALID_RETRY_TOKEN_REJECTED=ok\n";
 
+$boundedOutputEndpoint = new Http3Endpoint([
+    'certificate' => $certificate,
+    'private_key' => $privateKey,
+    'max_connections' => 64,
+    'max_half_open_connections' => 64,
+    'max_output_bytes' => 1200,
+]);
+for ($index = 0; $index < 32; $index++) {
+    $boundedOutputEndpoint->receive(
+        $initialPacket,
+        '127.0.0.1:' . (30000 + $index),
+        "127.0.0.1:$localPort",
+    );
+}
+$boundedOutput = $boundedOutputEndpoint->drainOutput();
+$boundedOutputBytes = array_sum(array_map(
+    static fn (array $item): int => strlen($item['datagram']),
+    $boundedOutput,
+));
+if ($boundedOutputBytes === 0 || $boundedOutputBytes > 1200 || count($boundedOutput) >= 32) {
+    throw new RuntimeException('The QUIC Retry output queue did not stay within its configured bound.');
+}
+echo 'HTTP3_OUTPUT_QUEUE_LIMIT=ok packets=' . count($boundedOutput) . " bytes=$boundedOutputBytes\n";
+
 $endpoint = new Http3Endpoint([
     'certificate' => $certificate,
     'private_key' => $privateKey,
