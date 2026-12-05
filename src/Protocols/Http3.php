@@ -301,7 +301,7 @@ final class Http3
             $packet = $state['queue'][0];
             $warning = null;
             $sent = self::captureStreamWarning(
-                static fn() => stream_socket_sendto($socket, $packet['datagram'], 0, $packet['address']),
+                static fn () => stream_socket_sendto($socket, $packet['datagram'], 0, $packet['address']),
                 $warning,
             );
             if ($sent === false && ($warning === null || self::isWouldBlock($warning))) {
@@ -337,7 +337,7 @@ final class Http3
             $packet = $state['queue'][0];
             $warning = null;
             $sent = self::captureStreamWarning(
-                static fn() => stream_socket_sendto($socket, $packet['datagram'], 0, $packet['address']),
+                static fn () => stream_socket_sendto($socket, $packet['datagram'], 0, $packet['address']),
                 $warning,
             );
             if ($sent === false && ($warning === null || self::isWouldBlock($warning))) {
