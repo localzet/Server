@@ -8,6 +8,7 @@ EXTENSION="${1:?Pass the built extension path}"
 TEST_DIR="$(mktemp -d "${TMPDIR:-/tmp}/localzet-http3.XXXXXX")"
 SERVER_PID=''
 PROXY_PID=''
+SLOW_CURL_PID=''
 cleanup() {
     local result=$?
     php -d"extension=$EXTENSION" tests/ext_http3/live_server.php stop >/dev/null 2>&1 || true
@@ -18,6 +19,10 @@ cleanup() {
     if [[ -n "$PROXY_PID" ]] && kill -0 "$PROXY_PID" >/dev/null 2>&1; then
         kill "$PROXY_PID" >/dev/null 2>&1 || true
         wait "$PROXY_PID" >/dev/null 2>&1 || true
+    fi
+    if [[ -n "$SLOW_CURL_PID" ]] && kill -0 "$SLOW_CURL_PID" >/dev/null 2>&1; then
+        kill "$SLOW_CURL_PID" >/dev/null 2>&1 || true
+        wait "$SLOW_CURL_PID" >/dev/null 2>&1 || true
     fi
     if [[ "$result" -ne 0 ]]; then
         [[ ! -f "$TEST_DIR/server-output.log" ]] || cat "$TEST_DIR/server-output.log" >&2
@@ -104,6 +109,27 @@ RESULT="$(curl --http3-only --insecure --connect-timeout 2 --max-time 10 --silen
 [[ "$RESULT" == '3 200' ]] || { echo "Expected HTTP/3 status 200; curl reported: $RESULT" >&2; exit 1; }
 [[ "$(cat "$TEST_DIR/response.body")" == 'POST:/integration:request-body' ]] || { echo 'Unexpected HTTP/3 response body.' >&2; exit 1; }
 echo 'HTTP3_UDP_TLS13_ROUND_TRIP=ok'
+
+curl --http3-only --insecure --connect-timeout 2 --max-time 20 --limit-rate 256K \
+    --silent --show-error --output "$TEST_DIR/slow-response.body" \
+    "https://127.0.0.1:$PORT/slow-response" >"$TEST_DIR/slow-curl.log" 2>&1 &
+SLOW_CURL_PID=$!
+for _ in $(seq 1 200); do
+    [[ -f "$TEST_DIR/slow-response.body" ]] && [[ "$(wc -c <"$TEST_DIR/slow-response.body")" -ge 65536 ]] && break
+    kill -0 "$SLOW_CURL_PID" >/dev/null 2>&1 || { cat "$TEST_DIR/slow-curl.log" >&2; exit 1; }
+    sleep 0.05
+done
+[[ -f "$TEST_DIR/slow-response.body" ]] && [[ "$(wc -c <"$TEST_DIR/slow-response.body")" -ge 65536 ]] \
+    || { echo 'Slow HTTP/3 response did not begin streaming.' >&2; exit 1; }
+FAST_RESULT="$(curl --http3-only --insecure --connect-timeout 2 --max-time 5 --silent --show-error \
+    --data-binary 'during-slow-response' --output "$TEST_DIR/parallel-response.body" \
+    --write-out '%{http_version} %{http_code}' "https://127.0.0.1:$PORT/during-slow-response")"
+wait "$SLOW_CURL_PID" || { cat "$TEST_DIR/slow-curl.log" >&2; exit 1; }
+SLOW_CURL_PID=''
+[[ "$FAST_RESULT" == '3 200' ]] || { echo "HTTP/3 request stalled behind slow response: $FAST_RESULT" >&2; exit 1; }
+[[ "$(wc -c <"$TEST_DIR/slow-response.body")" -eq 1048576 ]] || { echo 'Slow HTTP/3 response was truncated.' >&2; exit 1; }
+[[ "$(cat "$TEST_DIR/parallel-response.body")" == 'POST:/during-slow-response:during-slow-response' ]] || { echo 'Concurrent HTTP/3 response was corrupted.' >&2; exit 1; }
+echo 'HTTP3_SLOW_READER_CONCURRENT_REQUEST=ok'
 
 php tests/ext_http3/udp_proxy.php 0 "$PORT" "$TEST_DIR/udp-proxy.ready" drop-first "$TEST_DIR/client-initial.datagram" "$TEST_DIR/client-retry-initial.datagram" "$TEST_DIR/client-cids.tsv" >"$TEST_DIR/udp-proxy.log" 2>&1 &
 PROXY_PID=$!

@@ -918,6 +918,21 @@ static int h3_recv_stream_data(ngtcp2_conn *conn, uint32_t flags, int64_t stream
     return 0;
 }
 
+static int h3_extend_max_stream_data(ngtcp2_conn *conn, int64_t stream_id,
+                                     uint64_t max_data, void *user_data,
+                                     void *stream_user_data)
+{
+    h3_connection *connection = (h3_connection *)user_data;
+    (void)conn;
+    (void)max_data;
+    (void)stream_user_data;
+    if (connection->http != NULL
+        && nghttp3_conn_unblock_stream(connection->http, stream_id) != 0) {
+        return NGTCP2_ERR_CALLBACK_FAILURE;
+    }
+    return 0;
+}
+
 static nghttp3_ssize h3_read_response_body(nghttp3_conn *http, int64_t stream_id,
                                           nghttp3_vec *vec, size_t veccnt, uint32_t *pflags,
                                           void *conn_user_data, void *stream_user_data)
@@ -1096,6 +1111,7 @@ static int h3_create_connection(h3_endpoint *endpoint, const ngtcp2_pkt_hd *hd,
     callbacks.recv_crypto_data = h3_recv_crypto;
     callbacks.handshake_completed = h3_handshake_completed;
     callbacks.recv_stream_data = h3_recv_stream_data;
+    callbacks.extend_max_stream_data = h3_extend_max_stream_data;
     callbacks.encrypt = ngtcp2_crypto_encrypt_cb;
     callbacks.decrypt = ngtcp2_crypto_decrypt_cb;
     callbacks.hp_mask = ngtcp2_crypto_hp_mask_cb;

@@ -36,6 +36,10 @@ $server->onConnect = static function (Http3Connection $connection): void {
     );
 };
 $server->onMessage = static function (Http3Connection $connection, Http3Request $request): void {
+    if ($request->path === '/slow-response') {
+        $request->respond(200, ['content-type' => 'application/octet-stream'], str_repeat('x', 1024 * 1024));
+        return;
+    }
     if ($request->path === '/invalid-authority') {
         @file_put_contents(
             (string)getenv('LOCALZET_TEST_HTTP3_AUTHORITY_FILE'),
