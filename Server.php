@@ -632,30 +632,34 @@ class Server
             return;
         }
         if (is_resource($this->mainSocket)) {
-            if ($this->usesHttp3Endpoint() && $this->isHttp3Worker() && self::$globalEvent !== null) {
-                $sslOptions = is_resource($this->socketContext)
-                    ? (stream_context_get_options($this->socketContext)['ssl'] ?? [])
-                    : [];
-                Http3::initialize($this, $this->http3Socket ?? $this->mainSocket, $sslOptions);
-            }
+            $this->initializeHttp3Endpoint();
             $this->resumeAccept();
             return;
         }
 
         $this->parseSocketName();
+        $this->validateListenerConfiguration();
+        $this->configureSocketAlpn();
+        $this->bindMainSocket();
+        $this->bindOptionalHttp3Socket();
+        stream_set_blocking($this->mainSocket, false);
+        $this->initializeHttp3Endpoint();
+        $this->pauseAccept = false;
+        $this->resumeAccept();
+    }
+
+    /** Validate optional protocol transports before opening the listener. */
+    private function validateListenerConfiguration(): void
+    {
         if ($this->protocol === Http3::class) {
             Http3::assertAvailable();
-            Http3::validateTlsOptions(
-                is_resource($this->socketContext) ? stream_context_get_options($this->socketContext)['ssl'] ?? [] : []
-            );
+            Http3::validateTlsOptions($this->sslOptions());
         }
         if ($this->transport === 'ssl' && $this->protocol === Http2::class
             && (!extension_loaded('localzet_http2') || !class_exists(\Localzet\Server\Native\Http2Session::class))) {
             throw new RuntimeException('The h2:// transport requires the localzet_http2 PHP extension.');
         }
-        $sslOptions = is_resource($this->socketContext)
-            ? (stream_context_get_options($this->socketContext)['ssl'] ?? [])
-            : [];
+        $sslOptions = $this->sslOptions();
         if ($this->shouldBindHttp3Socket()) {
             Http3::assertAvailable();
             Http3::validateTlsOptions($sslOptions);
@@ -665,7 +669,11 @@ class Server
             && !empty($sslOptions['SNI_server_certs'])) {
             self::log('HTTP/3 is disabled for this HTTPS listener because the native endpoint does not support ssl.SNI_server_certs.');
         }
-        $this->configureSocketAlpn();
+    }
+
+    /** Bind the listener's primary TCP or UDP socket. */
+    private function bindMainSocket(): void
+    {
         $flags = STREAM_SERVER_BIND;
         if ($this->transport !== 'udp') {
             $flags |= STREAM_SERVER_LISTEN;
@@ -688,7 +696,11 @@ class Server
         if (!is_resource($this->mainSocket)) {
             throw new RuntimeException("Unable to listen on {$this->socketName}: [{$errno}] {$errstr}");
         }
+    }
 
+    /** Bind the optional QUIC socket and release TCP if the paired bind fails. */
+    private function bindOptionalHttp3Socket(): void
+    {
         if ($this->shouldBindHttp3Socket()) {
             try {
                 $this->bindHttp3Socket();
@@ -698,16 +710,25 @@ class Server
                 throw $e;
             }
         }
+    }
 
-        stream_set_blocking($this->mainSocket, false);
+    /** Initialize the HTTP/3 endpoint in the worker that owns QUIC state. */
+    private function initializeHttp3Endpoint(): void
+    {
         if ($this->usesHttp3Endpoint() && $this->isHttp3Worker() && self::$globalEvent !== null) {
-            $sslOptions = is_resource($this->socketContext)
-                ? (stream_context_get_options($this->socketContext)['ssl'] ?? [])
-                : [];
-            Http3::initialize($this, $this->http3Socket ?? $this->mainSocket, $sslOptions);
+            Http3::initialize($this, $this->http3Socket ?? $this->mainSocket, $this->sslOptions());
         }
-        $this->pauseAccept = false;
-        $this->resumeAccept();
+    }
+
+    /** @return array<string,mixed> */
+    private function sslOptions(): array
+    {
+        if (!is_resource($this->socketContext)) {
+            return [];
+        }
+
+        $options = stream_context_get_options($this->socketContext)['ssl'] ?? [];
+        return is_array($options) ? $options : [];
     }
 
     public function unlisten(): void
@@ -836,7 +857,7 @@ class Server
         }
     }
 
-    /** @internal */
+    /** @internal Accept one HTTP/3 datagram on the worker that owns QUIC state. */
     public function acceptHttp3Datagram($socket): void
     {
         if (!$this->isHttp3Worker()) {
@@ -1045,56 +1066,86 @@ class Server
             return;
         }
         self::$status = self::STATUS_SHUTDOWN;
-        if ($log !== '' && $log !== null && $log !== false) {
-            self::log($log instanceof Throwable ? $log : (string)$log);
-        }
+        self::logShutdownReason($log);
 
         foreach (self::currentProcessServers() as $server) {
-            $server->stopping = true;
-            if ($server->protocol === Http3::class) {
-                $server->pauseAccept();
-            } else {
-                $server->unlisten();
-            }
-            foreach ($server->connections as $connection) {
-                if (!self::$gracefulStop) {
-                    $connection->destroy();
-                    continue;
-                }
-
-                if ($server->isDispatching($connection)) {
-                    // Не закрываем socket из async signal handler посреди user code.
-                    // dispatchMessage() завершит его после возврата callback.
-                    self::$gracefulCloseAfterDispatch ??= new \WeakMap();
-                    self::$gracefulCloseAfterDispatch[$connection] = true;
-                    continue;
-                }
-
-                self::gracefullyCloseConnection($connection);
-            }
+            self::stopServer($server);
         }
 
         if (self::$gracefulStop && self::hasOpenConnections()) {
-            // Даём активным send buffers завершиться, но не зависаем бесконечно.
-            $deadline = microtime(true) + self::$stopTimeout;
-            Timer::add(0.05, static function () use ($deadline, $code): void {
-                if (!self::hasOpenConnections()) {
-                    self::finalizeProcessStop($code);
-                    return;
-                }
-                if (microtime(true) >= $deadline) {
-                    foreach (self::currentProcessServers() as $server) {
-                        foreach ($server->connections as $connection) {
-                            $connection->destroy();
-                        }
-                    }
-                    self::finalizeProcessStop($code);
-                }
-            });
+            self::scheduleGracefulStopTimeout($code);
             return;
         }
 
         self::finalizeProcessStop($code);
+    }
+
+    /** Write an optional shutdown reason to the configured server log. */
+    private static function logShutdownReason(mixed $log): void
+    {
+        if ($log !== '' && $log !== null && $log !== false) {
+            self::log($log instanceof Throwable ? $log : (string)$log);
+        }
+    }
+
+    /** Stop listeners and connections owned by one server in this process. */
+    private static function stopServer(self $server): void
+    {
+        $server->stopping = true;
+        if ($server->protocol === Http3::class) {
+            $server->pauseAccept();
+        } else {
+            $server->unlisten();
+        }
+
+        foreach ($server->connections as $connection) {
+            self::stopConnection($server, $connection);
+        }
+    }
+
+    /** Apply immediate or graceful shutdown handling to one connection. */
+    private static function stopConnection(self $server, ConnectionInterface $connection): void
+    {
+        if (!self::$gracefulStop) {
+            $connection->destroy();
+            return;
+        }
+
+        if ($server->isDispatching($connection)) {
+            // Defer socket close until user code returns from an async signal handler.
+            self::$gracefulCloseAfterDispatch ??= new \WeakMap();
+            self::$gracefulCloseAfterDispatch[$connection] = true;
+            return;
+        }
+
+        self::gracefullyCloseConnection($connection);
+    }
+
+    /** Schedule final shutdown after active connections drain or the deadline passes. */
+    private static function scheduleGracefulStopTimeout(int $code): void
+    {
+        // Let active send buffers drain, but never wait indefinitely.
+        $deadline = microtime(true) + self::$stopTimeout;
+        Timer::add(0.05, static function () use ($deadline, $code): void {
+            if (!self::hasOpenConnections()) {
+                self::finalizeProcessStop($code);
+                return;
+            }
+            if (microtime(true) >= $deadline) {
+                self::destroyOpenConnections();
+                self::finalizeProcessStop($code);
+            }
+        });
+    }
+
+    /** Force-close every connection still owned by this process. */
+    private static function destroyOpenConnections(): void
+    {
+        foreach (self::currentProcessServers() as $server) {
+            foreach ($server->connections as $connection) {
+                $connection->destroy();
+            }
+        }
     }
 
     /** Stops this process and asks its master to stop the full server group. */
@@ -1321,6 +1372,7 @@ class Server
         $this->localSocket = 'tcp://' . $address;
     }
 
+    /** Whether this HTTPS listener can enable its optional QUIC socket. */
     private function shouldBindHttp3Socket(): bool
     {
         if ($this->socketScheme !== 'https' || $this->protocol !== Http::class
@@ -1339,12 +1391,14 @@ class Server
         return $this->protocol === Http3::class || is_resource($this->http3Socket);
     }
 
+    /** Whether the current process owns this listener's QUIC state. */
     private function isHttp3Worker(): bool
     {
         return self::$activeWorkerServerId === null
             || (self::$activeWorkerServerId === $this->serverObjectId && $this->id === 0);
     }
 
+    /** Bind UDP to the address and port already assigned to the HTTPS TCP socket. */
     private function bindHttp3Socket(): void
     {
         $address = stream_socket_get_name($this->mainSocket, false);

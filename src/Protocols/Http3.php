@@ -377,23 +377,8 @@ final class Http3
         if (!is_resource($socket)) {
             return;
         }
-        while ($state['queue'] !== []) {
-            $packet = $state['queue'][0];
-            $warning = null;
-            $sent = self::captureStreamWarning(
-                static fn () => stream_socket_sendto($socket, $packet['datagram'], 0, $packet['address']),
-                $warning,
-            );
-            if ($sent === false && ($warning === null || self::isWouldBlock($warning))) {
-                self::watchWritable($server, $socket, $state);
-                return;
-            }
-            if (!is_int($sent) || $sent !== strlen($packet['datagram'])) {
-                throw new RuntimeException('Unable to send an HTTP/3 datagram: ' . ($warning ?? 'partial datagram write.'));
-            }
-            ConnectionInterface::$statistics['bytes_written'] += $sent;
-            array_shift($state['queue']);
-            $state['queue_bytes'] -= $sent;
+        if (!self::sendQueuedDatagrams($server, $socket, $state)) {
+            return;
         }
 
         if ($state['writable']) {
@@ -413,6 +398,19 @@ final class Http3
         $state['queue'] = $packets;
         $state['queue_bytes'] = $batchBytes;
 
+        self::sendQueuedDatagrams($server, $socket, $state);
+    }
+
+    /**
+     * Send queued UDP packets until the socket would block.
+     *
+     * @param Server $server Listener that owns the endpoint.
+     * @param resource $socket Bound UDP listener socket.
+     * @param array{endpoint:Http3Endpoint,socket:resource,local_address:string,timer:int,queue:list<array{address:string,datagram:string}>,queue_bytes:int,writable:bool} $state Mutable endpoint state.
+     * @return bool Whether the entire queue was sent.
+     */
+    private static function sendQueuedDatagrams(Server $server, $socket, array &$state): bool
+    {
         while ($state['queue'] !== []) {
             $packet = $state['queue'][0];
             $warning = null;
@@ -422,7 +420,7 @@ final class Http3
             );
             if ($sent === false && ($warning === null || self::isWouldBlock($warning))) {
                 self::watchWritable($server, $socket, $state);
-                return;
+                return false;
             }
             if (!is_int($sent) || $sent !== strlen($packet['datagram'])) {
                 throw new RuntimeException('Unable to send an HTTP/3 datagram: ' . ($warning ?? 'partial datagram write.'));
@@ -431,6 +429,8 @@ final class Http3
             array_shift($state['queue']);
             $state['queue_bytes'] -= $sent;
         }
+
+        return true;
     }
 
     /**
