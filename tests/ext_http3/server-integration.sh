@@ -131,6 +131,22 @@ SLOW_CURL_PID=''
 [[ "$(cat "$TEST_DIR/parallel-response.body")" == 'POST:/during-slow-response:during-slow-response' ]] || { echo 'Concurrent HTTP/3 response was corrupted.' >&2; exit 1; }
 echo 'HTTP3_SLOW_READER_CONCURRENT_REQUEST=ok'
 
+for round in $(seq 1 10); do
+    load_args=()
+    for request in $(seq 1 64); do
+        load_args+=(--output /dev/null "https://127.0.0.1:$PORT/load/$round/$request")
+    done
+    curl --http3-only --insecure --parallel --parallel-immediate --parallel-max 16 \
+        --connect-timeout 2 --max-time 20 --fail --silent --show-error \
+        --output /dev/null --write-out '%{http_version} %{http_code}\n' \
+        "${load_args[@]}" >"$TEST_DIR/load-round-$round.log"
+    [[ "$(wc -l <"$TEST_DIR/load-round-$round.log")" -eq 64 ]] \
+        || { echo "HTTP/3 load round $round returned an incomplete result set." >&2; exit 1; }
+    [[ "$(sort -u "$TEST_DIR/load-round-$round.log")" == '3 200' ]] \
+        || { echo "HTTP/3 load round $round returned a non-HTTP/3 or non-200 response:" >&2; sort -u "$TEST_DIR/load-round-$round.log" >&2; exit 1; }
+done
+echo 'HTTP3_PARALLEL_LOAD_BURST=ok requests=640 concurrency=16'
+
 php tests/ext_http3/udp_proxy.php 0 "$PORT" "$TEST_DIR/udp-proxy.ready" drop-first "$TEST_DIR/client-initial.datagram" "$TEST_DIR/client-retry-initial.datagram" "$TEST_DIR/client-cids.tsv" >"$TEST_DIR/udp-proxy.log" 2>&1 &
 PROXY_PID=$!
 for _ in $(seq 1 100); do
