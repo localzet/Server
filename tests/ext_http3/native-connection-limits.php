@@ -35,7 +35,13 @@ $mutationEndpoint = new Http3Endpoint([
 $mutationCount = min(64, strlen($initialPacket));
 for ($offset = 0; $offset < $mutationCount; $offset++) {
     $mutatedPacket = $initialPacket;
-    $mutatedPacket[$offset] = chr(ord($mutatedPacket[$offset]) ^ (1 << ($offset % 8)));
+    $mutationPosition = intdiv(
+        $offset * (strlen($initialPacket) - 1),
+        max(1, $mutationCount - 1),
+    );
+    $mutatedPacket[$mutationPosition] = chr(
+        ord($mutatedPacket[$mutationPosition]) ^ (1 << ($offset % 8)),
+    );
     $mutationEndpoint->receive(
         $mutatedPacket,
         '127.0.0.1:' . (20000 + $offset),

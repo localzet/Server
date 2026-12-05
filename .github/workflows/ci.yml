@@ -162,6 +162,8 @@ jobs:
         with:
           name: composer-vendor-revolt-1.1
       - name: Build native extension and verify HTTP/3 over QUIC
+        env:
+          HTTP3_TEST_UBSAN: '1'
         run: sh tests/ext_http3/build-and-test.sh
 
   dependency-updates:

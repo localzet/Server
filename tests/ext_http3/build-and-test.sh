@@ -7,6 +7,7 @@ repo_root="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 php_image="${HTTP3_TEST_IMAGE:-php:8.5-cli@sha256:e33c9c494e41d56e18c4e9609b98dbdeac68682916cd7d2917582492a6e15618}"
 
 docker run --rm \
+  -e HTTP3_TEST_UBSAN="${HTTP3_TEST_UBSAN:-0}" \
   -v "$repo_root:/workspace" \
   -w /workspace \
   "$php_image" \
@@ -18,6 +19,11 @@ docker run --rm \
     }
     trap cleanup EXIT
     export DEBIAN_FRONTEND=noninteractive
+    if [ "$HTTP3_TEST_UBSAN" = "1" ]; then
+      export CFLAGS="-O2 -g -fsanitize=undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
+      export LDFLAGS="-fsanitize=undefined"
+      export UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1"
+    fi
     apt-get update -qq
     apt-get install -y --no-install-recommends $PHPIZE_DEPS pkg-config curl libngtcp2-dev libngtcp2-crypto-gnutls-dev libnghttp3-dev libgnutls28-dev
     cd /workspace/ext/http3
