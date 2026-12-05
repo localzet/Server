@@ -7,6 +7,7 @@ cd "$ROOT"
 EXTENSION="${1:?Pass the built extension path}"
 TEST_DIR="$(mktemp -d "${TMPDIR:-/tmp}/localzet-http3.XXXXXX")"
 SERVER_PID=''
+PROXY_PID=''
 cleanup() {
     local result=$?
     php -d"extension=$EXTENSION" tests/ext_http3/live_server.php stop >/dev/null 2>&1 || true
@@ -14,10 +15,18 @@ cleanup() {
         kill "$SERVER_PID" >/dev/null 2>&1 || true
         wait "$SERVER_PID" >/dev/null 2>&1 || true
     fi
+    if [[ -n "$PROXY_PID" ]] && kill -0 "$PROXY_PID" >/dev/null 2>&1; then
+        kill "$PROXY_PID" >/dev/null 2>&1 || true
+        wait "$PROXY_PID" >/dev/null 2>&1 || true
+    fi
     if [[ "$result" -ne 0 ]]; then
         [[ ! -f "$TEST_DIR/server-output.log" ]] || cat "$TEST_DIR/server-output.log" >&2
         [[ ! -f "$TEST_DIR/server.log" ]] || cat "$TEST_DIR/server.log" >&2
         [[ ! -f "$TEST_DIR/curl.log" ]] || cat "$TEST_DIR/curl.log" >&2
+        [[ ! -f "$TEST_DIR/loss-curl.log" ]] || cat "$TEST_DIR/loss-curl.log" >&2
+        [[ ! -f "$TEST_DIR/reorder-curl.log" ]] || cat "$TEST_DIR/reorder-curl.log" >&2
+        [[ ! -f "$TEST_DIR/udp-proxy.log" ]] || cat "$TEST_DIR/udp-proxy.log" >&2
+        [[ ! -f "$TEST_DIR/udp-proxy-reorder.log" ]] || cat "$TEST_DIR/udp-proxy-reorder.log" >&2
     fi
     rm -rf "$TEST_DIR"
     return "$result"
@@ -55,7 +64,7 @@ for _ in $(seq 1 100); do
 done
 if [[ "$READY" -ne 1 ]]; then cat "$TEST_DIR/server-output.log" >&2; echo 'HTTP/3 server did not become ready.' >&2; exit 1; fi
 
-php -r '$s=stream_socket_client("udp://127.0.0.1:".(int)$argv[1],$e,$m,1); if(!$s)exit(1); foreach(["x",str_repeat("\0",1200),str_repeat("\xff",65535)] as $packet){fwrite($s,$packet); usleep(10000);} fclose($s);' "$PORT"
+php -r '$s=stream_socket_client("udp://127.0.0.1:".(int)$argv[1],$e,$m,1); if(!$s)exit(1); foreach(["x",str_repeat("\0",1200),str_repeat("\xff",65535)] as $packet){@fwrite($s,$packet); usleep(10000);} fclose($s);' "$PORT"
 kill -0 "$SERVER_PID" || { echo 'HTTP/3 server exited after malformed UDP datagrams.' >&2; exit 1; }
 echo 'HTTP3_MALFORMED_DATAGRAMS_DROPPED=ok'
 
@@ -94,3 +103,40 @@ RESULT="$(curl --http3-only --insecure --connect-timeout 2 --max-time 10 --silen
 [[ "$RESULT" == '3 200' ]] || { echo "Expected HTTP/3 status 200; curl reported: $RESULT" >&2; exit 1; }
 [[ "$(cat "$TEST_DIR/response.body")" == 'POST:/integration:request-body' ]] || { echo 'Unexpected HTTP/3 response body.' >&2; exit 1; }
 echo 'HTTP3_UDP_TLS13_ROUND_TRIP=ok'
+
+php tests/ext_http3/udp_proxy.php 0 "$PORT" "$TEST_DIR/udp-proxy.ready" drop-first "$TEST_DIR/client-initial.datagram" >"$TEST_DIR/udp-proxy.log" 2>&1 &
+PROXY_PID=$!
+for _ in $(seq 1 100); do
+    [[ -s "$TEST_DIR/udp-proxy.ready" ]] && break
+    if ! kill -0 "$PROXY_PID" >/dev/null 2>&1; then cat "$TEST_DIR/udp-proxy.log" >&2; exit 1; fi
+    sleep 0.01
+done
+[[ -s "$TEST_DIR/udp-proxy.ready" ]] || { echo 'UDP loss proxy did not become ready.' >&2; exit 1; }
+PROXY_PORT="$(cat "$TEST_DIR/udp-proxy.ready")"
+LOSS_PROXY_PORT="$PROXY_PORT"
+RESULT="$(curl --http3-only --insecure --connect-timeout 5 --max-time 12 --silent --show-error --data-binary 'loss-recovery' --output "$TEST_DIR/loss-response.body" --write-out '%{http_version} %{http_code}' "https://127.0.0.1:$PROXY_PORT/loss-recovery" 2>"$TEST_DIR/loss-curl.log")"
+[[ "$RESULT" == '3 200' ]] || { echo "Expected HTTP/3 recovery after a dropped initial datagram; curl reported: $RESULT" >&2; exit 1; }
+[[ "$(cat "$TEST_DIR/loss-response.body")" == 'POST:/loss-recovery:loss-recovery' ]] || { echo 'Unexpected HTTP/3 response after datagram loss.' >&2; exit 1; }
+grep -Fqx 'DROPPED_FIRST_CLIENT_DATAGRAM' "$TEST_DIR/udp-proxy.log" || { echo 'UDP loss proxy did not drop the initial client datagram.' >&2; exit 1; }
+echo 'HTTP3_INITIAL_DATAGRAM_LOSS_RECOVERED=ok'
+
+kill "$PROXY_PID" >/dev/null 2>&1 || true
+wait "$PROXY_PID" >/dev/null 2>&1 || true
+PROXY_PID=''
+php -d"extension=$EXTENSION" tests/ext_http3/native-connection-limits.php \
+    "$TEST_DIR/server.pem" "$TEST_DIR/server.key" "$TEST_DIR/client-initial.datagram" "$LOSS_PROXY_PORT" "$PORT"
+
+php tests/ext_http3/udp_proxy.php 0 "$PORT" "$TEST_DIR/udp-proxy-reorder.ready" reorder-first-retry >"$TEST_DIR/udp-proxy-reorder.log" 2>&1 &
+PROXY_PID=$!
+for _ in $(seq 1 100); do
+    [[ -s "$TEST_DIR/udp-proxy-reorder.ready" ]] && break
+    if ! kill -0 "$PROXY_PID" >/dev/null 2>&1; then cat "$TEST_DIR/udp-proxy-reorder.log" >&2; exit 1; fi
+    sleep 0.01
+done
+[[ -s "$TEST_DIR/udp-proxy-reorder.ready" ]] || { echo 'UDP reorder proxy did not become ready.' >&2; exit 1; }
+PROXY_PORT="$(cat "$TEST_DIR/udp-proxy-reorder.ready")"
+RESULT="$(curl --http3-only --insecure --connect-timeout 5 --max-time 12 --silent --show-error --data-binary 'reordered-packets' --output "$TEST_DIR/reorder-response.body" --write-out '%{http_version} %{http_code}' "https://127.0.0.1:$PROXY_PORT/reorder" 2>"$TEST_DIR/reorder-curl.log")"
+[[ "$RESULT" == '3 200' ]] || { echo "Expected HTTP/3 recovery after reordered datagrams; curl reported: $RESULT" >&2; exit 1; }
+[[ "$(cat "$TEST_DIR/reorder-response.body")" == 'POST:/reorder:reordered-packets' ]] || { echo 'Unexpected HTTP/3 response after datagram reordering.' >&2; exit 1; }
+grep -Fqx 'REORDERED_NEXT_CLIENT_DATAGRAM_BEFORE_INITIAL' "$TEST_DIR/udp-proxy-reorder.log" || { echo 'UDP reorder proxy did not deliver the next client datagram before the held initial datagram.' >&2; exit 1; }
+echo 'HTTP3_REORDERED_INITIAL_RECOVERED=ok'

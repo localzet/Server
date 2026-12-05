@@ -72,4 +72,4 @@ The QUIC library enforces packet anti-amplification before address validation. H
 
 ## Verification
 
-The native build and a local curl HTTP/3 POST round trip were verified in Debian trixie using TLS 1.3 and ALPN `h3`. The repository's `tests/ext_http3/build-and-test.sh` exercises the build, listener guards, TLS configuration, and HTTP/3 request/response path. This is interoperability evidence for the tested client and environment, not a broad platform, loss-recovery, fuzzing, load, or production-readiness claim.
+The native build and a local curl HTTP/3 POST round trip were verified in Debian trixie using TLS 1.3 and ALPN `h3`. The repository's `tests/ext_http3/build-and-test.sh` exercises the build, listener guards, TLS configuration, one dropped and one reordered client datagram, half-open idle-timeout cleanup, the pre-validation 3x anti-amplification bound, and an HTTP/3 request/response path. This is interoperability evidence for selected cases in one client and environment, not broad loss recovery, platform compatibility, fuzzing, load, or production-readiness evidence.
