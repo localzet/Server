@@ -27,6 +27,7 @@ cleanup() {
         [[ ! -f "$TEST_DIR/reorder-curl.log" ]] || cat "$TEST_DIR/reorder-curl.log" >&2
         [[ ! -f "$TEST_DIR/udp-proxy.log" ]] || cat "$TEST_DIR/udp-proxy.log" >&2
         [[ ! -f "$TEST_DIR/udp-proxy-reorder.log" ]] || cat "$TEST_DIR/udp-proxy-reorder.log" >&2
+        [[ ! -f "$TEST_DIR/udp-proxy-corrupt.log" ]] || cat "$TEST_DIR/udp-proxy-corrupt.log" >&2
     fi
     rm -rf "$TEST_DIR"
     return "$result"
@@ -104,7 +105,7 @@ RESULT="$(curl --http3-only --insecure --connect-timeout 2 --max-time 10 --silen
 [[ "$(cat "$TEST_DIR/response.body")" == 'POST:/integration:request-body' ]] || { echo 'Unexpected HTTP/3 response body.' >&2; exit 1; }
 echo 'HTTP3_UDP_TLS13_ROUND_TRIP=ok'
 
-php tests/ext_http3/udp_proxy.php 0 "$PORT" "$TEST_DIR/udp-proxy.ready" drop-first "$TEST_DIR/client-initial.datagram" >"$TEST_DIR/udp-proxy.log" 2>&1 &
+php tests/ext_http3/udp_proxy.php 0 "$PORT" "$TEST_DIR/udp-proxy.ready" drop-first "$TEST_DIR/client-initial.datagram" "$TEST_DIR/client-retry-initial.datagram" "$TEST_DIR/client-cids.tsv" >"$TEST_DIR/udp-proxy.log" 2>&1 &
 PROXY_PID=$!
 for _ in $(seq 1 100); do
     [[ -s "$TEST_DIR/udp-proxy.ready" ]] && break
@@ -118,13 +119,18 @@ RESULT="$(curl --http3-only --insecure --connect-timeout 5 --max-time 12 --silen
 [[ "$RESULT" == '3 200' ]] || { echo "Expected HTTP/3 recovery after a dropped initial datagram; curl reported: $RESULT" >&2; exit 1; }
 [[ "$(cat "$TEST_DIR/loss-response.body")" == 'POST:/loss-recovery:loss-recovery' ]] || { echo 'Unexpected HTTP/3 response after datagram loss.' >&2; exit 1; }
 grep -Fqx 'DROPPED_FIRST_CLIENT_DATAGRAM' "$TEST_DIR/udp-proxy.log" || { echo 'UDP loss proxy did not drop the initial client datagram.' >&2; exit 1; }
+grep -Fqx 'RETRY_WITHIN_AMPLIFICATION_LIMIT' "$TEST_DIR/udp-proxy.log" || { echo 'HTTP/3 Retry was not observed within the packet amplification limit.' >&2; exit 1; }
+! grep -Eq '^RETRY_(AMPLIFICATION_LIMIT_VIOLATED|TRIGGER_UNMATCHED)$' "$TEST_DIR/udp-proxy.log" || { echo 'HTTP/3 Retry could not be matched to its triggering Initial or exceeded its size limit.' >&2; exit 1; }
+php -r '$byPeer=[]; foreach(file($argv[1], FILE_IGNORE_NEW_LINES) as $line){$parts=explode("\t",$line,2); if(count($parts)===2)$byPeer[$parts[0]][$parts[1]]=true;} foreach($byPeer as $cids){if(count($cids)>=3){echo "HTTP3_ACTIVE_CID_ROUTING=ok\n";exit(0);}} fwrite(STDERR,"HTTP/3 traffic did not use three distinct destination CIDs on one UDP path.\n"); exit(1);' "$TEST_DIR/client-cids.tsv"
 echo 'HTTP3_INITIAL_DATAGRAM_LOSS_RECOVERED=ok'
+echo 'HTTP3_RETRY_TOKEN_AND_AMPLIFICATION_LIMIT=ok'
+php tests/ext_http3/retry-address-binding.php "$TEST_DIR/client-retry-initial.datagram" "127.0.0.1:$PORT"
 
 kill "$PROXY_PID" >/dev/null 2>&1 || true
 wait "$PROXY_PID" >/dev/null 2>&1 || true
 PROXY_PID=''
 php -d"extension=$EXTENSION" tests/ext_http3/native-connection-limits.php \
-    "$TEST_DIR/server.pem" "$TEST_DIR/server.key" "$TEST_DIR/client-initial.datagram" "$LOSS_PROXY_PORT" "$PORT"
+    "$TEST_DIR/server.pem" "$TEST_DIR/server.key" "$TEST_DIR/client-initial.datagram" "$LOSS_PROXY_PORT" "$PORT" "$TEST_DIR/client-retry-initial.datagram"
 
 php tests/ext_http3/udp_proxy.php 0 "$PORT" "$TEST_DIR/udp-proxy-reorder.ready" reorder-first-retry >"$TEST_DIR/udp-proxy-reorder.log" 2>&1 &
 PROXY_PID=$!
@@ -139,4 +145,24 @@ RESULT="$(curl --http3-only --insecure --connect-timeout 5 --max-time 12 --silen
 [[ "$RESULT" == '3 200' ]] || { echo "Expected HTTP/3 recovery after reordered datagrams; curl reported: $RESULT" >&2; exit 1; }
 [[ "$(cat "$TEST_DIR/reorder-response.body")" == 'POST:/reorder:reordered-packets' ]] || { echo 'Unexpected HTTP/3 response after datagram reordering.' >&2; exit 1; }
 grep -Fqx 'REORDERED_NEXT_CLIENT_DATAGRAM_BEFORE_INITIAL' "$TEST_DIR/udp-proxy-reorder.log" || { echo 'UDP reorder proxy did not deliver the next client datagram before the held initial datagram.' >&2; exit 1; }
+grep -Fqx 'RETRY_WITHIN_AMPLIFICATION_LIMIT' "$TEST_DIR/udp-proxy-reorder.log" || { echo 'Reordered Initial did not exercise Retry within its amplification limit.' >&2; exit 1; }
+! grep -Eq '^RETRY_(AMPLIFICATION_LIMIT_VIOLATED|TRIGGER_UNMATCHED)$' "$TEST_DIR/udp-proxy-reorder.log" || { echo 'Reordered Retry could not be matched to its triggering Initial or exceeded its size limit.' >&2; exit 1; }
 echo 'HTTP3_REORDERED_INITIAL_RECOVERED=ok'
+
+kill "$PROXY_PID" >/dev/null 2>&1 || true
+wait "$PROXY_PID" >/dev/null 2>&1 || true
+PROXY_PID=''
+php tests/ext_http3/udp_proxy.php 0 "$PORT" "$TEST_DIR/udp-proxy-corrupt.ready" corrupt-first >"$TEST_DIR/udp-proxy-corrupt.log" 2>&1 &
+PROXY_PID=$!
+for _ in $(seq 1 100); do
+    [[ -s "$TEST_DIR/udp-proxy-corrupt.ready" ]] && break
+    if ! kill -0 "$PROXY_PID" >/dev/null 2>&1; then cat "$TEST_DIR/udp-proxy-corrupt.log" >&2; exit 1; fi
+    sleep 0.01
+done
+[[ -s "$TEST_DIR/udp-proxy-corrupt.ready" ]] || { echo 'UDP corruption proxy did not become ready.' >&2; exit 1; }
+PROXY_PORT="$(cat "$TEST_DIR/udp-proxy-corrupt.ready")"
+RESULT="$(curl --http3-only --insecure --connect-timeout 5 --max-time 12 --silent --show-error --data-binary 'corrupt-recovery' --output "$TEST_DIR/corrupt-response.body" --write-out '%{http_version} %{http_code}' "https://127.0.0.1:$PROXY_PORT/corrupt-recovery" 2>"$TEST_DIR/corrupt-curl.log")"
+[[ "$RESULT" == '3 200' ]] || { echo "Expected HTTP/3 recovery after a corrupted Initial datagram; curl reported: $RESULT" >&2; exit 1; }
+[[ "$(cat "$TEST_DIR/corrupt-response.body")" == 'POST:/corrupt-recovery:corrupt-recovery' ]] || { echo 'Unexpected HTTP/3 response after Initial corruption.' >&2; exit 1; }
+grep -Fqx 'CORRUPTED_FIRST_CLIENT_DATAGRAM' "$TEST_DIR/udp-proxy-corrupt.log" || { echo 'UDP corruption proxy did not corrupt the first datagram.' >&2; exit 1; }
+echo 'HTTP3_CORRUPTED_INITIAL_RECOVERED=ok'

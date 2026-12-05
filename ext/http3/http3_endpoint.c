@@ -46,8 +46,10 @@
 #define H3_MAX_OUTPUT_BYTES (1024U * 1024U)
 #define H3_MAX_DATAGRAM_BYTES 65535
 #define H3_MAX_TOTAL_BUFFER_BYTES (128U * 1024U * 1024U)
+#define H3_MIN_INITIAL_DATAGRAM_BYTES 1200U
 #define H3_QUIC_MAX_CID 18
 #define H3_QUIC_DATAGRAM_CHUNK 65535
+#define H3_RETRY_TOKEN_TTL_NS (10 * 60 * NGTCP2_SECONDS)
 
 static atomic_int h3_random_failed = ATOMIC_VAR_INIT(0);
 
@@ -122,6 +124,7 @@ struct _h3_connection {
     size_t streams_seen;
     h3_stream *streams;
     uint64_t created_at_ns;
+    zend_bool initial_keys_installed;
     zend_bool connected;
     zend_bool closing;
 };
@@ -147,6 +150,7 @@ typedef struct _h3_endpoint {
     h3_event *event_head;
     h3_event *event_tail;
     uint8_t reset_secret[32];
+    uint8_t retry_secret[32];
     uint64_t next_connection_id;
     zend_bool initialized;
     zend_object std;
@@ -260,38 +264,48 @@ static void h3_event_enqueue(h3_endpoint *endpoint, const char *type,
     endpoint->event_tail = event;
 }
 
-static void h3_output_enqueue(h3_connection *connection, const uint8_t *data, size_t len)
+static int h3_output_enqueue_datagram(h3_endpoint *endpoint, uint64_t connection_id,
+                                      const struct sockaddr_storage *remote,
+                                      const uint8_t *data, size_t len)
 {
-    h3_endpoint *endpoint = connection->endpoint;
     h3_output *output;
     size_t addr_len;
     if (len == 0 || len > H3_MAX_DATAGRAM_BYTES || len > endpoint->max_output_bytes
-        || connection->output_bytes > endpoint->max_output_bytes - len
         || endpoint->output_bytes > endpoint->max_output_bytes - len) {
-        connection->closing = 1;
-        return;
+        return -1;
     }
     output = emalloc(sizeof(*output));
     output->datagram = emalloc(len);
     memcpy(output->datagram, data, len);
     output->datagram_len = len;
-    output->connection_id = connection->id;
+    output->connection_id = connection_id;
     output->address = emalloc(INET6_ADDRSTRLEN + 10);
-    addr_len = h3_format_address(&connection->remote, output->address, INET6_ADDRSTRLEN + 10);
+    addr_len = h3_format_address(remote, output->address, INET6_ADDRSTRLEN + 10);
     if (addr_len == 0) {
         efree(output->address);
         efree(output->datagram);
         efree(output);
-        connection->closing = 1;
-        return;
+        return -1;
     }
     output->address_len = addr_len;
     output->next = NULL;
     if (endpoint->output_tail != NULL) endpoint->output_tail->next = output;
     else endpoint->output_head = output;
     endpoint->output_tail = output;
-    connection->output_bytes += len;
     endpoint->output_bytes += len;
+    return 0;
+}
+
+static void h3_output_enqueue(h3_connection *connection, const uint8_t *data, size_t len)
+{
+    h3_endpoint *endpoint = connection->endpoint;
+    if (len > endpoint->max_output_bytes
+        || connection->output_bytes > endpoint->max_output_bytes - len
+        || h3_output_enqueue_datagram(endpoint, connection->id, &connection->remote, data, len) != 0) {
+        connection->closing = 1;
+        return;
+    }
+    connection->output_bytes += len;
 }
 
 static void h3_emit_packets(h3_connection *connection)
@@ -300,6 +314,7 @@ static void h3_emit_packets(h3_connection *connection)
     ngtcp2_pkt_info pi;
     ngtcp2_path path;
     unsigned int emitted;
+    if (!connection->initial_keys_installed) return;
     memset(&path, 0, sizeof(path));
     path.local.addr = (struct sockaddr *)&connection->local;
     path.local.addrlen = connection->local_len;
@@ -364,6 +379,7 @@ static void h3_emit_close_packet(h3_connection *connection)
     ngtcp2_path path;
     ngtcp2_ccerr error;
     ngtcp2_ssize n;
+    if (!connection->initial_keys_installed) return;
     memset(&path, 0, sizeof(path));
     path.local.addr = (struct sockaddr *)&connection->local;
     path.local.addrlen = connection->local_len;
@@ -810,8 +826,9 @@ static int h3_remove_cid(ngtcp2_conn *conn, const ngtcp2_cid *cid, void *user_da
 
 static int h3_recv_client_initial(ngtcp2_conn *conn, const ngtcp2_cid *dcid, void *user_data)
 {
-    (void)user_data;
-    return ngtcp2_crypto_recv_client_initial_cb(conn, dcid, NULL);
+    int rv = ngtcp2_crypto_recv_client_initial_cb(conn, dcid, NULL);
+    if (rv == 0 && user_data != NULL) ((h3_connection *)user_data)->initial_keys_installed = 1;
+    return rv;
 }
 
 static int h3_recv_crypto(ngtcp2_conn *conn, ngtcp2_encryption_level level, uint64_t offset,
@@ -959,12 +976,21 @@ static int h3_setup_http(h3_connection *connection)
 
 static h3_connection *h3_find_connection(h3_endpoint *endpoint,
                                          const struct sockaddr_storage *remote,
-                                         socklen_t remote_len)
+                                         socklen_t remote_len,
+                                         const uint8_t *dcid, size_t dcid_len)
 {
     h3_connection *connection;
     for (connection = endpoint->connections; connection != NULL; connection = connection->next) {
         if (connection->remote_len == remote_len
-            && memcmp(&connection->remote, remote, remote_len) == 0) return connection;
+            && memcmp(&connection->remote, remote, remote_len) == 0) {
+            size_t i;
+            if (connection->initial_dcid.datalen == dcid_len
+                && memcmp(connection->initial_dcid.data, dcid, dcid_len) == 0) return connection;
+            for (i = 0; i < connection->cid_count; i++) {
+                if (connection->cids[i].datalen == dcid_len
+                    && memcmp(connection->cids[i].data, dcid, dcid_len) == 0) return connection;
+            }
+        }
     }
     return NULL;
 }
@@ -985,9 +1011,50 @@ static void h3_close_connection(h3_endpoint *endpoint, h3_connection *connection
     }
 }
 
+static void h3_discard_connection(h3_endpoint *endpoint, h3_connection *connection)
+{
+    h3_connection **link;
+    for (link = &endpoint->connections; *link != NULL; link = &(*link)->next) {
+        if (*link == connection) {
+            *link = connection->next;
+            endpoint->connection_count--;
+            if (!connection->connected && endpoint->half_open_count > 0) endpoint->half_open_count--;
+            h3_connection_destroy(connection);
+            return;
+        }
+    }
+}
+
+static int h3_emit_retry(h3_endpoint *endpoint, const ngtcp2_pkt_hd *hd,
+                         const struct sockaddr_storage *remote, socklen_t remote_len,
+                         size_t received_len)
+{
+    uint8_t token[NGTCP2_CRYPTO_MAX_RETRY_TOKENLEN];
+    uint8_t packet[NGTCP2_MAX_UDP_PAYLOAD_SIZE];
+    ngtcp2_cid retry_scid;
+    ngtcp2_ssize token_len;
+    ngtcp2_ssize packet_len;
+    memset(&retry_scid, 0, sizeof(retry_scid));
+    retry_scid.datalen = H3_QUIC_MAX_CID;
+    if (gnutls_rnd(GNUTLS_RND_RANDOM, retry_scid.data, retry_scid.datalen) != 0) {
+        atomic_store(&h3_random_failed, 1);
+        return -1;
+    }
+    token_len = ngtcp2_crypto_generate_retry_token(token, endpoint->retry_secret,
+        sizeof(endpoint->retry_secret), hd->version,
+        (const ngtcp2_sockaddr *)remote, remote_len, &retry_scid, &hd->dcid, h3_now_ns());
+    if (token_len < 0) return -1;
+    packet_len = ngtcp2_crypto_write_retry(packet, sizeof(packet), hd->version,
+        &hd->scid, &retry_scid, &hd->dcid, token, (size_t)token_len);
+    if (packet_len <= 0 || (size_t)packet_len >= received_len
+        || (size_t)packet_len > received_len * 3) return -1;
+    return h3_output_enqueue_datagram(endpoint, 0, remote, packet, (size_t)packet_len);
+}
+
 static int h3_create_connection(h3_endpoint *endpoint, const ngtcp2_pkt_hd *hd,
                                 const struct sockaddr_storage *remote, socklen_t remote_len,
                                 const struct sockaddr_storage *local, socklen_t local_len,
+                                const ngtcp2_cid *original_dcid, zend_bool retried,
                                 h3_connection **result)
 {
     h3_connection *connection;
@@ -1042,9 +1109,18 @@ static int h3_create_connection(h3_endpoint *endpoint, const ngtcp2_pkt_hd *hd,
     ngtcp2_settings_default(&settings);
     settings.initial_ts = connection->created_at_ns;
     settings.max_tx_udp_payload_size = H3_MAX_DATAGRAM_BYTES;
+    if (retried) {
+        settings.token = hd->token;
+        settings.tokenlen = hd->tokenlen;
+        settings.token_type = NGTCP2_TOKEN_TYPE_RETRY;
+    }
     ngtcp2_transport_params_default(&params);
-    params.original_dcid = hd->dcid;
+    params.original_dcid = *original_dcid;
     params.original_dcid_present = 1;
+    if (retried) {
+        params.retry_scid = hd->dcid;
+        params.retry_scid_present = 1;
+    }
     params.initial_max_data = endpoint->max_buffer_bytes;
     params.initial_max_stream_data_bidi_local = endpoint->max_body_bytes;
     params.initial_max_stream_data_bidi_remote = endpoint->max_body_bytes;
@@ -1162,6 +1238,7 @@ static void h3_endpoint_free_object(zend_object *obj)
         endpoint->credentials = NULL;
     }
     memset(endpoint->reset_secret, 0, sizeof(endpoint->reset_secret));
+    memset(endpoint->retry_secret, 0, sizeof(endpoint->retry_secret));
     zend_object_std_dtor(&endpoint->std);
 }
 
@@ -1242,9 +1319,13 @@ PHP_METHOD(Http3Endpoint, receive)
     socklen_t remote_len, local_len;
     h3_connection *connection;
     ngtcp2_pkt_hd hd;
+    ngtcp2_version_cid version_cid;
     ngtcp2_pkt_info pi;
     ngtcp2_path path;
+    ngtcp2_cid original_dcid;
     int rv;
+    zend_bool created = 0;
+    zend_bool retried = 0;
     ZEND_PARSE_PARAMETERS_START(3, 3)
         Z_PARAM_STR(datagram)
         Z_PARAM_STR(remote_text)
@@ -1265,12 +1346,27 @@ PHP_METHOD(Http3Endpoint, receive)
         zend_value_error("HTTP/3 datagram or endpoint address is invalid.");
         RETURN_THROWS();
     }
-    connection = h3_find_connection(endpoint, &remote, remote_len);
+    rv = ngtcp2_pkt_decode_version_cid(&version_cid,
+        (const uint8_t *)ZSTR_VAL(datagram), ZSTR_LEN(datagram), H3_QUIC_MAX_CID);
+    if (rv != 0 || version_cid.dcidlen == 0) RETURN_NULL();
+    connection = h3_find_connection(endpoint, &remote, remote_len,
+                                     version_cid.dcid, version_cid.dcidlen);
     if (connection == NULL) {
         rv = ngtcp2_accept(&hd, (const uint8_t *)ZSTR_VAL(datagram), ZSTR_LEN(datagram));
-        if (rv != 0 || hd.type != NGTCP2_PKT_INITIAL) RETURN_NULL();
-        if (h3_create_connection(endpoint, &hd, &remote, remote_len, &local, local_len, &connection) != 0)
+        if (rv != 0 || hd.type != NGTCP2_PKT_INITIAL
+            || ZSTR_LEN(datagram) < H3_MIN_INITIAL_DATAGRAM_BYTES) RETURN_NULL();
+        original_dcid = hd.dcid;
+        if (hd.tokenlen != 0) {
+            if (ngtcp2_crypto_verify_retry_token(&original_dcid, hd.token, hd.tokenlen,
+                    endpoint->retry_secret, sizeof(endpoint->retry_secret), hd.version,
+                    (const ngtcp2_sockaddr *)&remote, remote_len, &hd.dcid,
+                    H3_RETRY_TOKEN_TTL_NS, h3_now_ns()) != 0) RETURN_NULL();
+            retried = 1;
+        }
+        if (h3_create_connection(endpoint, &hd, &remote, remote_len, &local, local_len,
+                                 &original_dcid, retried, &connection) != 0)
             RETURN_NULL();
+        created = 1;
     } else if (connection->local_len != local_len
                || memcmp(&connection->local, &local, local_len) != 0) {
         h3_close_connection(endpoint, connection, "local_path_changed");
@@ -1284,6 +1380,22 @@ PHP_METHOD(Http3Endpoint, receive)
     memset(&pi, 0, sizeof(pi));
     rv = ngtcp2_conn_read_pkt(connection->quic, &path, &pi,
                               (const uint8_t *)ZSTR_VAL(datagram), ZSTR_LEN(datagram), h3_now_ns());
+    if (rv == NGTCP2_ERR_RETRY) {
+        if (ngtcp2_accept(&hd, (const uint8_t *)ZSTR_VAL(datagram), ZSTR_LEN(datagram)) == 0
+            && hd.type == NGTCP2_PKT_INITIAL && hd.tokenlen == 0) {
+            h3_emit_retry(endpoint, &hd, &remote, remote_len, ZSTR_LEN(datagram));
+        }
+        h3_discard_connection(endpoint, connection);
+        RETURN_NULL();
+    }
+    if (rv == NGTCP2_ERR_DROP_CONN || (rv == NGTCP2_ERR_DISCARD_PKT && created)) {
+        h3_discard_connection(endpoint, connection);
+        RETURN_NULL();
+    }
+    if (created && rv != 0) {
+        h3_discard_connection(endpoint, connection);
+        RETURN_NULL();
+    }
     if (rv != 0 && rv != NGTCP2_ERR_DISCARD_PKT) {
         if (rv == NGTCP2_ERR_DRAINING || ngtcp2_err_is_fatal(rv)) {
         connection->closing = 1;
@@ -1672,6 +1784,10 @@ PHP_METHOD(Http3Endpoint, __construct)
 
     if (gnutls_rnd(GNUTLS_RND_RANDOM, endpoint->reset_secret, sizeof(endpoint->reset_secret)) != 0) {
         zend_throw_exception(spl_ce_RuntimeException, "Unable to initialize HTTP/3 reset-token secret.", 0);
+        goto failed;
+    }
+    if (gnutls_rnd(GNUTLS_RND_RANDOM, endpoint->retry_secret, sizeof(endpoint->retry_secret)) != 0) {
+        zend_throw_exception(spl_ce_RuntimeException, "Unable to initialize HTTP/3 retry-token secret.", 0);
         goto failed;
     }
 

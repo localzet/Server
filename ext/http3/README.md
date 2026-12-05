@@ -59,7 +59,7 @@ All limits are finite and can be overridden using positive integer options (exce
 | `idle_timeout_ms` | 30,000 | 24 hours |
 | `max_output_bytes` | 1 MiB | 1 MiB aggregate pending endpoint output |
 
-The QUIC library enforces packet anti-amplification before address validation. Half-open and total connection counts cap endpoint state. HTTP/3 QPACK dynamic table capacity and blocked streams are set to zero. Invalid or oversized protocol input is rejected without letting a parse error escape as a PHP exception from the native callback.
+The QUIC library enforces packet anti-amplification before address validation. If ngtcp2 requests address validation, the endpoint sends a stateless Retry with a token bound to the peer address and valid for 10 minutes. A fresh random endpoint secret signs these tokens and is cleared when the endpoint is destroyed. Incoming packets are associated with a connection by destination Connection ID and peer address. Half-open and total connection counts cap endpoint state. HTTP/3 QPACK dynamic table capacity and blocked streams are set to zero. Invalid or oversized protocol input is rejected without letting a parse error escape as a PHP exception from the native callback.
 
 ## Supported scope and limits
 
@@ -72,4 +72,4 @@ The QUIC library enforces packet anti-amplification before address validation. H
 
 ## Verification
 
-The native build and a local curl HTTP/3 POST round trip were verified in Debian trixie using TLS 1.3 and ALPN `h3`. The repository's `tests/ext_http3/build-and-test.sh` exercises the build, listener guards, TLS configuration, one dropped and one reordered client datagram, half-open idle-timeout cleanup, the pre-validation 3x anti-amplification bound, and an HTTP/3 request/response path. This is interoperability evidence for selected cases in one client and environment, not broad loss recovery, platform compatibility, fuzzing, load, or production-readiness evidence.
+The native build and a local curl HTTP/3 POST round trip were verified in Debian trixie using TLS 1.3 and ALPN `h3`. The repository's `tests/ext_http3/build-and-test.sh` exercises the build, listener guards, TLS configuration, one dropped, one reordered, and one corrupted client datagram, observable Retry-token recovery, rejection of a token from another endpoint and from a different UDP address, three destination CIDs on one peer tuple followed by a successful response, the 1200-byte Initial minimum, 64 deterministic single-bit mutations plus a truncated Initial packet, half-open idle-timeout cleanup, Retry response sizing against the triggering Initial, and the pre-validation 3x anti-amplification bound. This is interoperability and mutation-smoke evidence for selected cases in one client and environment, not broad loss recovery, coverage-guided fuzzing, platform compatibility, load, or production-readiness evidence.
