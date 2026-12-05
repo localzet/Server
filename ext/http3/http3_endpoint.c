@@ -330,7 +330,8 @@ static void h3_emit_packets(h3_connection *connection)
             nghttp3_ssize count = nghttp3_conn_writev_stream(connection->http, &stream_id,
                                                               &fin, h3_vec, 16);
             ngtcp2_ssize accepted = -1;
-            uint32_t flags = NGTCP2_WRITE_STREAM_FLAG_MORE;
+            /* Do not keep ngtcp2's packet encoder pending across event-loop reads. */
+            uint32_t flags = NGTCP2_WRITE_STREAM_FLAG_NONE;
             size_t i;
             if (count < 0) { connection->closing = 1; break; }
             for (i = 0; i < (size_t)count; i++) {
@@ -346,14 +347,6 @@ static void h3_emit_packets(h3_connection *connection)
             }
             if (n == NGTCP2_ERR_STREAM_SHUT_WR) {
                 nghttp3_conn_shutdown_stream_write(connection->http, stream_id);
-                continue;
-            }
-            if (n == NGTCP2_ERR_WRITE_MORE) {
-                if (accepted >= 0 && nghttp3_conn_add_write_offset(connection->http, stream_id,
-                                                                    (size_t)accepted) != 0) {
-                    connection->closing = 1;
-                    break;
-                }
                 continue;
             }
             if (n < 0) { connection->closing = 1; break; }
