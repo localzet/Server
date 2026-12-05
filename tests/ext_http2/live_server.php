@@ -31,7 +31,7 @@ Server::$pidFile = (string)getenv('LOCALZET_TEST_HTTP2_PID_FILE');
 Server::$statusFile = (string)getenv('LOCALZET_TEST_HTTP2_STATUS_FILE');
 Server::$logFile = (string)getenv('LOCALZET_TEST_HTTP2_LOG_FILE');
 
-$server = new Server('h2://127.0.0.1:' . (int)getenv('LOCALZET_TEST_HTTP2_PORT'));
+$server = new Server('https://127.0.0.1:' . (int)getenv('LOCALZET_TEST_HTTP2_PORT'));
 $server->name = 'integration-http2';
 $server->count = 1;
 $server->onMessage = static function (TcpConnection $connection, Http2Request $request): void {

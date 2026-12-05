@@ -38,7 +38,7 @@ final class Http3
     public static function assertAvailable(): void
     {
         if (!extension_loaded('localzet_http3') || !class_exists(Http3Endpoint::class)) {
-            throw new RuntimeException('The h3:// transport requires the optional localzet_http3 PHP extension.');
+            throw new RuntimeException('HTTPS HTTP/3 requires the optional localzet_http3 PHP extension.');
         }
     }
 
@@ -53,13 +53,13 @@ final class Http3
         $certificate = $options['local_cert'] ?? null;
         $privateKey = $options['local_pk'] ?? $certificate;
         if (!is_string($certificate) || $certificate === '' || !is_file($certificate) || !is_readable($certificate)) {
-            throw new InvalidArgumentException('The h3:// transport requires a readable PEM ssl.local_cert file.');
+            throw new InvalidArgumentException('HTTPS HTTP/3 requires a readable PEM ssl.local_cert file.');
         }
         if (!is_string($privateKey) || $privateKey === '' || !is_file($privateKey) || !is_readable($privateKey)) {
-            throw new InvalidArgumentException('The h3:// transport requires a readable PEM ssl.local_pk file.');
+            throw new InvalidArgumentException('HTTPS HTTP/3 requires a readable PEM ssl.local_pk file.');
         }
         if (isset($options['passphrase']) && !is_string($options['passphrase'])) {
-            throw new InvalidArgumentException('The h3:// TLS private-key passphrase must be a string.');
+            throw new InvalidArgumentException('The HTTPS HTTP/3 private-key passphrase must be a string.');
         }
     }
 
@@ -98,7 +98,7 @@ final class Http3
         ];
         if (isset($sslOptions['passphrase']) && $sslOptions['passphrase'] !== '') {
             if (!is_string($sslOptions['passphrase'])) {
-                throw new InvalidArgumentException('The h3:// TLS private-key passphrase must be a string.');
+                throw new InvalidArgumentException('The HTTPS HTTP/3 private-key passphrase must be a string.');
             }
             $options['private_key_password'] = $sslOptions['passphrase'];
         }
@@ -126,7 +126,7 @@ final class Http3
     {
         $address = stream_socket_get_name($socket, false);
         if (!is_string($address) || $address === '') {
-            throw new RuntimeException('Unable to determine the local address for the h3:// listener.');
+            throw new RuntimeException('Unable to determine the local address for the HTTPS HTTP/3 socket.');
         }
         if (str_starts_with($address, '[')) {
             $close = strpos($address, ']');
@@ -135,14 +135,22 @@ final class Http3
             $separator = strrpos($address, ':');
             $host = $separator === false ? '' : substr($address, 0, $separator);
         }
-        $isIpAddress = filter_var($host, FILTER_VALIDATE_IP) !== false;
-        $packed = $isIpAddress ? inet_pton($host) : false;
-        if (!is_string($packed) || $packed === str_repeat("\0", strlen($packed))) {
+        if (filter_var($host, FILTER_VALIDATE_IP) === false) {
             throw new InvalidArgumentException(
-                'The h3:// listener requires a specific local IP address; wildcard and scoped IPv6 listeners are not supported.',
+                'The HTTPS listener requires a numeric local address for its HTTP/3 UDP socket.',
             );
         }
         return $address;
+    }
+
+    private static function hasHeader(array $headers, string $name): bool
+    {
+        foreach (array_keys($headers) as $header) {
+            if (strcasecmp((string)$header, $name) === 0) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -207,11 +215,16 @@ final class Http3
             throw new RuntimeException('The HTTP/3 endpoint is closed.');
         }
         $state = & self::$states[spl_object_id($server)];
+        $headers = $response->headers;
+        $altSvc = $server->getHttp3AltSvcHeader();
+        if ($altSvc !== null && !self::hasHeader($headers, 'alt-svc')) {
+            $headers['alt-svc'] = $altSvc;
+        }
         $state['endpoint']->submitResponse(
             $connectionId,
             $response->streamId,
             $response->status,
-            $response->headers,
+            $headers,
             $response->body,
         );
         self::flushOutput($server);

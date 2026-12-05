@@ -3,7 +3,7 @@
 
 # Native HTTP/2 session binding
 
-This directory contains an optional PHP extension that wraps one nghttp2 server session. The Server adapter uses it for the opt-in `h2://` TLS listener; the extension alone does not open sockets, perform TLS, select ALPN, or run the Server event loop.
+This directory contains an optional PHP extension that wraps one nghttp2 server session. The Server adapter uses it to negotiate HTTP/2 on the unified `https://` listener and to accept h2c prior knowledge on `http://`; the extension alone does not open sockets, perform TLS, select ALPN, or run the Server event loop.
 
 ## Requirements and build
 
@@ -26,7 +26,7 @@ Protocol and live TLS server integration tests use a disposable official PHP con
 sh tests/ext_http2/build-and-test.sh
 ```
 
-The script compiles the extension, verifies fragmented and multiplexed protocol traffic, starts a TLS `h2://` Server
+The script compiles the extension, verifies fragmented and multiplexed protocol traffic, starts a TLS `https://` Server
 listener, negotiates ALPN `h2`, and checks multiplexed responses including delayed out-of-order replies and 512 KiB
 responses that call `close()` or `end()`. It removes generated PHP build files on exit.
 
@@ -59,9 +59,10 @@ Limits must be finite. Defaults are shown above. `max_streams` cannot exceed 10,
 ## Server integration boundary
 
 The Server adapter owns TLS and ALPN, per-connection sessions, callback dispatch, and bounded output draining. Use
-`h2://host:port` to opt in. Each callback receives an `Http2Request`; call `respond($status, $headers, $body)` to reply
-on that request's stream, including when a response is delayed. `https://` and `wss://` remain HTTP/1.1 listeners and
-do not advertise `h2`.
+`https://host:port` to negotiate HTTP/2 through ALPN. A plain `http://host:port` listener accepts h2c prior knowledge
+when this extension is loaded; HTTP/1.1 remains available on the same plain listener. The legacy `h2://` scheme remains
+supported for compatibility. Each HTTP/2 callback receives an `Http2Request`; call `respond($status, $headers, $body)`
+to reply on that request's stream, including when a response is delayed. HTTPS can negotiate HTTP/1.1 as a fallback.
 
 The binding buffers a complete request and response body. It does not expose streaming bodies, CONNECT tunneling, gRPC,
 HTTP/2 WebSocket, server push, or graceful GOAWAY orchestration. Review deployment limits and run the live integration

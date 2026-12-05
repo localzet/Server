@@ -410,9 +410,12 @@ class Server
     protected static ?array $reloadCurrent = null;
 
     protected string $socketName = '';
+    protected string $socketScheme = '';
     protected ?string $localSocket = null;
     /** @var resource|null */
     protected $mainSocket = null;
+    /** @var resource|null */
+    protected $http3Socket = null;
     /** @var resource|null */
     protected $socketContext = null;
     public stdClass $context;
@@ -446,7 +449,7 @@ class Server
             $socketContext['socket']['backlog'] ??= self::DEFAULT_BACKLOG;
             $this->parseSocketName();
             $this->applySslEnvironment($socketContext);
-            self::configureAlpnOptions($socketContext, $this->protocol === Http2::class);
+            self::configureAlpnOptions($socketContext, $this->protocol === Http2::class, $this->socketScheme === 'https');
             $this->socketContext = stream_context_create($socketContext);
         }
 
@@ -629,11 +632,11 @@ class Server
             return;
         }
         if (is_resource($this->mainSocket)) {
-            if ($this->protocol === Http3::class && self::$globalEvent !== null) {
+            if ($this->usesHttp3Endpoint() && $this->isHttp3Worker() && self::$globalEvent !== null) {
                 $sslOptions = is_resource($this->socketContext)
                     ? (stream_context_get_options($this->socketContext)['ssl'] ?? [])
                     : [];
-                Http3::initialize($this, $this->mainSocket, $sslOptions);
+                Http3::initialize($this, $this->http3Socket ?? $this->mainSocket, $sslOptions);
             }
             $this->resumeAccept();
             return;
@@ -641,9 +644,6 @@ class Server
 
         $this->parseSocketName();
         if ($this->protocol === Http3::class) {
-            if ($this->count !== 1) {
-                throw new RuntimeException('The h3:// transport currently requires exactly one worker per listener.');
-            }
             Http3::assertAvailable();
             Http3::validateTlsOptions(
                 is_resource($this->socketContext) ? stream_context_get_options($this->socketContext)['ssl'] ?? [] : []
@@ -652,6 +652,18 @@ class Server
         if ($this->transport === 'ssl' && $this->protocol === Http2::class
             && (!extension_loaded('localzet_http2') || !class_exists(\Localzet\Server\Native\Http2Session::class))) {
             throw new RuntimeException('The h2:// transport requires the localzet_http2 PHP extension.');
+        }
+        $sslOptions = is_resource($this->socketContext)
+            ? (stream_context_get_options($this->socketContext)['ssl'] ?? [])
+            : [];
+        if ($this->shouldBindHttp3Socket()) {
+            Http3::assertAvailable();
+            Http3::validateTlsOptions($sslOptions);
+        } elseif ($this->socketScheme === 'https'
+            && $this->protocol === Http::class
+            && extension_loaded('localzet_http3')
+            && !empty($sslOptions['SNI_server_certs'])) {
+            self::log('HTTP/3 is disabled for this HTTPS listener because the native endpoint does not support ssl.SNI_server_certs.');
         }
         $this->configureSocketAlpn();
         $flags = STREAM_SERVER_BIND;
@@ -677,12 +689,22 @@ class Server
             throw new RuntimeException("Unable to listen on {$this->socketName}: [{$errno}] {$errstr}");
         }
 
+        if ($this->shouldBindHttp3Socket()) {
+            try {
+                $this->bindHttp3Socket();
+            } catch (Throwable $e) {
+                @fclose($this->mainSocket);
+                $this->mainSocket = null;
+                throw $e;
+            }
+        }
+
         stream_set_blocking($this->mainSocket, false);
-        if ($this->protocol === Http3::class && self::$globalEvent !== null) {
+        if ($this->usesHttp3Endpoint() && $this->isHttp3Worker() && self::$globalEvent !== null) {
             $sslOptions = is_resource($this->socketContext)
                 ? (stream_context_get_options($this->socketContext)['ssl'] ?? [])
                 : [];
-            Http3::initialize($this, $this->mainSocket, $sslOptions);
+            Http3::initialize($this, $this->http3Socket ?? $this->mainSocket, $sslOptions);
         }
         $this->pauseAccept = false;
         $this->resumeAccept();
@@ -690,8 +712,13 @@ class Server
 
     public function unlisten(): void
     {
-        if ($this->protocol === Http3::class) {
+        if ($this->usesHttp3Endpoint()) {
             Http3::shutdown($this);
+        }
+        if (is_resource($this->http3Socket)) {
+            self::$globalEvent?->offReadable($this->http3Socket);
+            @fclose($this->http3Socket);
+            $this->http3Socket = null;
         }
         if (!is_resource($this->mainSocket)) {
             return;
@@ -709,6 +736,9 @@ class Server
         }
         $this->pauseAccept = true;
         self::$globalEvent?->offReadable($this->mainSocket);
+        if (is_resource($this->http3Socket) && $this->isHttp3Worker()) {
+            self::$globalEvent?->offReadable($this->http3Socket);
+        }
     }
 
     public function resumeAccept(): void
@@ -721,6 +751,9 @@ class Server
             self::$globalEvent->onReadable($this->mainSocket, $this->acceptUdpConnection(...));
         } else {
             self::$globalEvent->onReadable($this->mainSocket, $this->acceptTcpConnection(...));
+        }
+        if (is_resource($this->http3Socket) && $this->isHttp3Worker()) {
+            self::$globalEvent->onReadable($this->http3Socket, $this->acceptHttp3Datagram(...));
         }
     }
 
@@ -764,9 +797,7 @@ class Server
         $connection->onClose = $this->onClose;
 
         if ($this->transport === 'ssl') {
-            if ($this->onConnect !== null) {
-                $connection->setSslHandshakeCompleteCallback($this->dispatchConnect(...));
-            }
+            $connection->setSslHandshakeCompleteCallback($this->completeTlsHandshake(...));
             $connection->enableSsl();
             return;
         }
@@ -786,6 +817,35 @@ class Server
             self::log($e);
             $connection->destroy();
         }
+    }
+
+    private function completeTlsHandshake(TcpConnection $connection): void
+    {
+        $negotiated = $connection->getTlsNegotiatedProtocol();
+        if ($this->socketScheme === 'https' && $this->protocol === Http::class && $negotiated === 'h2') {
+            if (!extension_loaded('localzet_http2')
+                || !class_exists(\Localzet\Server\Native\Http2Session::class)) {
+                $connection->destroy();
+                return;
+            }
+            $connection->protocol = Http2::class;
+        }
+
+        if ($this->onConnect !== null) {
+            $this->dispatchConnect($connection);
+        }
+    }
+
+    /** @internal */
+    public function acceptHttp3Datagram($socket): void
+    {
+        if (!$this->isHttp3Worker()) {
+            return;
+        }
+        $sslOptions = is_resource($this->socketContext)
+            ? (stream_context_get_options($this->socketContext)['ssl'] ?? [])
+            : [];
+        Http3::acceptDatagram($this, $socket, $sslOptions);
     }
 
     /** @internal */
@@ -882,6 +942,26 @@ class Server
     public function getSocketName(): string
     {
         return $this->socketName;
+    }
+
+    /** Returns the automatic HTTP/3 Alt-Svc value for this HTTPS listener. */
+    public function getHttp3AltSvcHeader(): ?string
+    {
+        if ($this->socketScheme !== 'https' || !is_resource($this->http3Socket)) {
+            return null;
+        }
+
+        $address = stream_socket_get_name($this->http3Socket, false);
+        if (!is_string($address) || $address === '') {
+            return null;
+        }
+        $separator = strrpos($address, ':');
+        $port = $separator === false ? '' : substr($address, $separator + 1);
+        if ($port === '' || !ctype_digit($port)) {
+            return null;
+        }
+
+        return 'h3=":' . $port . '"; ma=86400';
     }
 
     /**
@@ -1201,12 +1281,12 @@ class Server
             throw new \InvalidArgumentException('Socket name must include a scheme, e.g. tcp://0.0.0.0:8080.');
         }
         $scheme = strtolower($scheme);
+        $this->socketScheme = $scheme;
 
         $protocolMap = [
             'http' => [Http::class, 'tcp'],
             'https' => [Http::class, 'ssl'],
             'h2' => [Http2::class, 'ssl'],
-            'h3' => [Http3::class, 'udp'],
             'websocket' => [Websocket::class, 'tcp'],
             'ws' => [Websocket::class, 'tcp'],
             'wss' => [Websocket::class, 'ssl'],
@@ -1241,16 +1321,69 @@ class Server
         $this->localSocket = 'tcp://' . $address;
     }
 
-    /** Restricts h2 ALPN to listeners explicitly using the HTTP/2 transport. */
-    private static function configureAlpnOptions(array &$context, bool $http2): void
+    private function shouldBindHttp3Socket(): bool
     {
-        $configured = $context['ssl']['alpn_protocols'] ?? 'http/1.1';
-        $protocols = array_values(array_filter(array_map('trim', explode(',', (string)$configured))));
+        if ($this->socketScheme !== 'https' || $this->protocol !== Http::class
+            || !extension_loaded('localzet_http3')
+            || !class_exists(\Localzet\Server\Native\Http3Endpoint::class)) {
+            return false;
+        }
+        $sslOptions = is_resource($this->socketContext)
+            ? (stream_context_get_options($this->socketContext)['ssl'] ?? [])
+            : [];
+        return empty($sslOptions['SNI_server_certs']);
+    }
+
+    private function usesHttp3Endpoint(): bool
+    {
+        return $this->protocol === Http3::class || is_resource($this->http3Socket);
+    }
+
+    private function isHttp3Worker(): bool
+    {
+        return self::$activeWorkerServerId === null
+            || (self::$activeWorkerServerId === $this->serverObjectId && $this->id === 0);
+    }
+
+    private function bindHttp3Socket(): void
+    {
+        $address = stream_socket_get_name($this->mainSocket, false);
+        if (!is_string($address) || $address === '') {
+            throw new RuntimeException('Unable to determine the bound HTTPS address for the HTTP/3 socket.');
+        }
+
+        $errno = 0;
+        $errstr = '';
+        $socket = @stream_socket_server(
+            'udp://' . $address,
+            $errno,
+            $errstr,
+            STREAM_SERVER_BIND,
+            stream_context_create(['socket' => []]),
+        );
+        if (!is_resource($socket)) {
+            throw new RuntimeException("Unable to bind the HTTP/3 UDP socket for {$this->socketName}: [{$errno}] {$errstr}");
+        }
+        stream_set_blocking($socket, false);
+        $this->http3Socket = $socket;
+    }
+
+    /** Selects ALPN defaults from the configured HTTP listener and available native transports. */
+    private static function configureAlpnOptions(array &$context, bool $http2, bool $https = false): void
+    {
+        $configured = $context['ssl']['alpn_protocols'] ?? null;
 
         if ($http2) {
             $protocols = ['h2'];
+        } elseif ($configured === null && $https) {
+            $protocols = extension_loaded('localzet_http2') && class_exists(\Localzet\Server\Native\Http2Session::class)
+                ? ['h2', 'http/1.1']
+                : ['http/1.1'];
         } else {
-            $protocols = array_values(array_filter($protocols, static fn (string $protocol): bool => $protocol !== 'h2'));
+            $protocols = array_values(array_filter(array_map('trim', explode(',', (string)($configured ?? 'http/1.1')))));
+            if (!extension_loaded('localzet_http2') || !class_exists(\Localzet\Server\Native\Http2Session::class)) {
+                $protocols = array_values(array_filter($protocols, static fn (string $protocol): bool => $protocol !== 'h2'));
+            }
             if ($protocols === []) {
                 $protocols = ['http/1.1'];
             }
@@ -1266,7 +1399,7 @@ class Server
         }
 
         $options = stream_context_get_options($this->socketContext);
-        self::configureAlpnOptions($options, $this->protocol === Http2::class);
+        self::configureAlpnOptions($options, $this->protocol === Http2::class, $this->socketScheme === 'https');
         stream_context_set_option($this->socketContext, 'ssl', 'alpn_protocols', $options['ssl']['alpn_protocols']);
     }
 
@@ -1680,7 +1813,7 @@ class Server
         if ($this->socketName === '') {
             return 'nosocket:' . $index;
         }
-        return hash('sha256', $this->transport . '|' . $this->socketName);
+        return hash('sha256', $this->transport . '|' . $this->socketName . '|' . (int)$this->shouldBindHttp3Socket());
     }
 
     /**
@@ -1759,6 +1892,9 @@ class Server
                     return;
                 }
                 $resources['listener:' . $index] = $server->mainSocket;
+                if (is_resource($server->http3Socket)) {
+                    $resources['listener:http3:' . $index] = $server->http3Socket;
+                }
             }
         }
 
@@ -1881,6 +2017,14 @@ class Server
                 }
                 stream_set_blocking($listener, false);
                 $server->mainSocket = $listener;
+                if ($server->shouldBindHttp3Socket()) {
+                    $http3Listener = $resources['listener:http3:' . $index] ?? null;
+                    if (!is_resource($http3Listener)) {
+                        throw new RuntimeException("Hot-upgrade HTTP/3 listener #{$index} was not received.");
+                    }
+                    stream_set_blocking($http3Listener, false);
+                    $server->http3Socket = $http3Listener;
+                }
                 $server->pauseAccept = true;
             }
 
@@ -1979,6 +2123,7 @@ class Server
         foreach (self::$servers as $server) {
             self::$pidMap[$server->serverObjectId] = [];
             $server->mainSocket = null;
+            $server->http3Socket = null;
             $server->pauseAccept = true;
             $server->listen();
         }

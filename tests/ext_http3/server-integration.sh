@@ -5,13 +5,19 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
 EXTENSION="${1:?Pass the built extension path}"
+HTTP2_EXTENSION="${2:-}"
+PHP_EXTENSIONS=(-d"extension=$EXTENSION")
+if [[ -n "$HTTP2_EXTENSION" ]]; then
+    PHP_EXTENSIONS=(-d"extension=$HTTP2_EXTENSION" -d"extension=$EXTENSION")
+fi
+php_with_extensions() { php "${PHP_EXTENSIONS[@]}" "$@"; }
 TEST_DIR="$(mktemp -d "${TMPDIR:-/tmp}/localzet-http3.XXXXXX")"
 SERVER_PID=''
 PROXY_PID=''
 SLOW_CURL_PID=''
 cleanup() {
     local result=$?
-    php -d"extension=$EXTENSION" tests/ext_http3/live_server.php stop >/dev/null 2>&1 || true
+    php_with_extensions tests/ext_http3/live_server.php stop >/dev/null 2>&1 || true
     if [[ -n "$SERVER_PID" ]] && kill -0 "$SERVER_PID" >/dev/null 2>&1; then
         kill "$SERVER_PID" >/dev/null 2>&1 || true
         wait "$SERVER_PID" >/dev/null 2>&1 || true
@@ -27,6 +33,7 @@ cleanup() {
     if [[ "$result" -ne 0 ]]; then
         [[ ! -f "$TEST_DIR/server-output.log" ]] || cat "$TEST_DIR/server-output.log" >&2
         [[ ! -f "$TEST_DIR/server.log" ]] || cat "$TEST_DIR/server.log" >&2
+        [[ ! -f "$TEST_DIR/http2-client.log" ]] || cat "$TEST_DIR/http2-client.log" >&2
         [[ ! -f "$TEST_DIR/curl.log" ]] || cat "$TEST_DIR/curl.log" >&2
         [[ ! -f "$TEST_DIR/loss-curl.log" ]] || cat "$TEST_DIR/loss-curl.log" >&2
         [[ ! -f "$TEST_DIR/reorder-curl.log" ]] || cat "$TEST_DIR/reorder-curl.log" >&2
@@ -42,13 +49,10 @@ trap cleanup EXIT
 curl --version | grep -qw HTTP3 || { echo 'curl lacks HTTP/3 support.' >&2; exit 1; }
 echo 'HTTP3_CURL_SUPPORT=ok'
 
-php -d"extension=$EXTENSION" -r 'require "vendor/autoload.php"; $s=new localzet\Server("h3://127.0.0.1:0"); $s->count=2; try{$s->listen();}catch(RuntimeException $e){if(str_contains($e->getMessage(),"exactly one worker"))exit(0);throw $e;} fwrite(STDERR,"h3 listener accepted multiple workers.\n"); exit(1);'
-echo 'HTTP3_MULTI_WORKER_REJECTED=ok'
-php -d"extension=$EXTENSION" -r 'require "vendor/autoload.php"; $s=new localzet\Server("h3://127.0.0.1:0"); try{$s->listen();}catch(InvalidArgumentException $e){if(str_contains($e->getMessage(),"local_cert"))exit(0);throw $e;} fwrite(STDERR,"h3 listener accepted missing TLS certificate.\n"); exit(1);'
-echo 'HTTP3_CERTIFICATE_REQUIRED=ok'
-
 PORT="$(php -r '$s=stream_socket_server("udp://127.0.0.1:0",$e,$m,STREAM_SERVER_BIND); if(!$s)exit(1); echo substr(strrchr(stream_socket_get_name($s,false),":"),1); fclose($s);')"
+HTTP_PORT="$(php -r '$s=stream_socket_server("tcp://127.0.0.1:0",$e,$m,STREAM_SERVER_BIND|STREAM_SERVER_LISTEN); if(!$s)exit(1); echo substr(strrchr(stream_socket_get_name($s,false),":"),1); fclose($s);')"
 export LOCALZET_TEST_HTTP3_PORT="$PORT"
+export LOCALZET_TEST_HTTP_PORT="$HTTP_PORT"
 export LOCALZET_TEST_HTTP3_PID_FILE="$TEST_DIR/server.pid"
 export LOCALZET_TEST_HTTP3_STATUS_FILE="$TEST_DIR/server.status"
 export LOCALZET_TEST_HTTP3_LOG_FILE="$TEST_DIR/server.log"
@@ -58,9 +62,13 @@ export LOCALZET_TEST_HTTP3_AUTHORITY_FILE="$TEST_DIR/invalid-authorities.log"
 php -r '$k=openssl_pkey_new(["private_key_type"=>OPENSSL_KEYTYPE_RSA,"private_key_bits"=>2048]); $r=openssl_csr_new(["commonName"=>"localhost"],$k); $c=openssl_csr_sign($r,null,$k,1); if(!$k||!$r||!$c||!openssl_x509_export_to_file($c,$argv[1])||!openssl_pkey_export_to_file($k,$argv[2])){fwrite(STDERR,"Unable to create temporary TLS certificate.\n");exit(1);}' "$TEST_DIR/server.pem" "$TEST_DIR/server.key"
 export LOCALZET_TEST_HTTP3_CERT="$TEST_DIR/server.pem"
 export LOCALZET_TEST_HTTP3_KEY="$TEST_DIR/server.key"
-php -d"extension=$EXTENSION" tests/ext_http3/native-smoke.php "$TEST_DIR/server.pem" "$TEST_DIR/server.key"
+php_with_extensions -r 'require "vendor/autoload.php"; try{$s=new localzet\Server("https://127.0.0.1:0");$s->listen();}catch(InvalidArgumentException $e){if(str_contains($e->getMessage(),"local_cert"))exit(0);throw $e;} fwrite(STDERR,"HTTPS listener accepted missing TLS certificate.\n"); exit(1);'
+echo 'HTTP3_CERTIFICATE_REQUIRED=ok'
+php_with_extensions -r 'require "vendor/autoload.php"; $s=new localzet\Server("https://127.0.0.1:0",["ssl"=>["local_cert"=>getenv("LOCALZET_TEST_HTTP3_CERT"),"local_pk"=>getenv("LOCALZET_TEST_HTTP3_KEY")]]); $s->count=2; $s->listen(); if($s->getHttp3AltSvcHeader()===null)exit(1); $s->unlisten();'
+echo 'HTTP3_SHARED_HTTPS_LISTENER_AND_MULTIWORKER=ok'
+php_with_extensions tests/ext_http3/native-smoke.php "$TEST_DIR/server.pem" "$TEST_DIR/server.key"
 
-php -d"extension=$EXTENSION" tests/ext_http3/live_server.php start >"$TEST_DIR/server-output.log" 2>&1 &
+php_with_extensions tests/ext_http3/live_server.php start >"$TEST_DIR/server-output.log" 2>&1 &
 SERVER_PID=$!
 READY=0
 for _ in $(seq 1 100); do
@@ -69,6 +77,26 @@ for _ in $(seq 1 100); do
     sleep 0.05
 done
 if [[ "$READY" -ne 1 ]]; then cat "$TEST_DIR/server-output.log" >&2; echo 'HTTP/3 server did not become ready.' >&2; exit 1; fi
+
+curl --http1.1 --insecure --silent --show-error --dump-header "$TEST_DIR/http1.headers" \
+    --output "$TEST_DIR/http1.body" "https://127.0.0.1:$PORT/http1"
+[[ "$(cat "$TEST_DIR/http1.body")" == 'HTTP/1.1:/http1' ]]
+grep -Fqi "alt-svc: h3=\":$PORT\"; ma=86400" "$TEST_DIR/http1.headers"
+echo 'HTTP1_HTTPS_FALLBACK_AND_HTTP3_ADVERTISEMENT=ok'
+
+nghttp -y -nv "https://127.0.0.1:$PORT/http2" >"$TEST_DIR/http2-client.log" 2>&1
+grep -q 'recv.*:status: 200' "$TEST_DIR/http2-client.log"
+grep -Fq "alt-svc: h3=\":$PORT\"; ma=86400" "$TEST_DIR/http2-client.log"
+curl --http2 --insecure --silent --show-error --output "$TEST_DIR/http2.body" "https://127.0.0.1:$PORT/http2"
+[[ "$(cat "$TEST_DIR/http2.body")" == 'HTTP/2:/http2' ]]
+echo 'HTTP2_HTTPS_ALPN_AND_HTTP3_ADVERTISEMENT=ok'
+
+curl --silent --show-error --output "$TEST_DIR/http-plain.body" "http://127.0.0.1:$HTTP_PORT/plain"
+[[ "$(cat "$TEST_DIR/http-plain.body")" == 'HTTP/1.1:/plain' ]]
+curl --http2-prior-knowledge --silent --show-error --output "$TEST_DIR/h2c.body" \
+    "http://127.0.0.1:$HTTP_PORT/h2c"
+[[ "$(cat "$TEST_DIR/h2c.body")" == 'HTTP/2:/h2c' ]]
+echo 'HTTP_PLAINTEXT_HTTP1_AND_H2C=ok'
 
 php -r '$s=stream_socket_client("udp://127.0.0.1:".(int)$argv[1],$e,$m,1); if(!$s)exit(1); foreach(["x",str_repeat("\0",1200),str_repeat("\xff",65535)] as $packet){@fwrite($s,$packet); usleep(10000);} fclose($s);' "$PORT"
 kill -0 "$SERVER_PID" || { echo 'HTTP/3 server exited after malformed UDP datagrams.' >&2; exit 1; }

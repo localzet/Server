@@ -57,7 +57,7 @@ try {
 echo "HTTP3_NATIVE_LIMITS_AND_MALFORMED_INPUT=ok\n";
 
 Server::getEventLoop();
-$wildcardServer = new Server('h3://0.0.0.0:0', [
+$wildcardServer = new Server('https://0.0.0.0:0', [
     'ssl' => [
         'local_cert' => $certificate,
         'local_pk' => $privateKey,
@@ -65,18 +65,21 @@ $wildcardServer = new Server('h3://0.0.0.0:0', [
 ]);
 try {
     $wildcardServer->listen();
-    throw new RuntimeException('The h3:// listener accepted an unspecified local address.');
-} catch (InvalidArgumentException $exception) {
-    if (!str_contains($exception->getMessage(), 'specific local IP address')) {
-        throw $exception;
+    $httpsAddress = (string)stream_socket_get_name($wildcardServer->getMainSocket(), false);
+    $altSvc = $wildcardServer->getHttp3AltSvcHeader();
+    $httpsPort = substr($httpsAddress, strrpos($httpsAddress, ':') + 1);
+    if ($altSvc !== 'h3=":' . $httpsPort . '"; ma=86400') {
+        throw new RuntimeException('The HTTPS/TCP and HTTP/3/UDP listeners did not share one port.');
     }
+} catch (InvalidArgumentException $exception) {
+    throw new RuntimeException('The unified HTTPS listener rejected a wildcard bind.', 0, $exception);
 } finally {
     $wildcardServer->unlisten();
 }
 
-echo "HTTP3_WILDCARD_LISTENER_REJECTED=ok\n";
+echo "HTTP3_HTTPS_AND_WILDCARD_LISTENER=ok\n";
 
-$relistenServer = new Server('h3://127.0.0.1:0', [
+$relistenServer = new Server('https://127.0.0.1:0', [
     'ssl' => [
         'local_cert' => $certificate,
         'local_pk' => $privateKey,
@@ -87,17 +90,17 @@ $serverId = spl_object_id($relistenServer);
 $relistenServer->listen();
 $firstEndpoint = $statesProperty->getValue()[$serverId]['endpoint'] ?? null;
 if (!$firstEndpoint instanceof Http3Endpoint) {
-    throw new RuntimeException('The first h3:// listen did not initialize its endpoint.');
+    throw new RuntimeException('The first HTTPS listen did not initialize its HTTP/3 endpoint.');
 }
 $staleConnection = new Http3Connection(1, '127.0.0.1:12345', '127.0.0.1:4433', $relistenServer);
 $relistenServer->unlisten();
 if (isset($statesProperty->getValue()[$serverId]) || isset($relistenServer->connections[$staleConnection->id])) {
-    throw new RuntimeException('The h3:// unlisten left endpoint or connection state behind.');
+    throw new RuntimeException('The HTTPS unlisten left endpoint or connection state behind.');
 }
 $relistenServer->listen();
 $secondEndpoint = $statesProperty->getValue()[$serverId]['endpoint'] ?? null;
 if (!$secondEndpoint instanceof Http3Endpoint || $secondEndpoint === $firstEndpoint) {
-    throw new RuntimeException('The h3:// relisten did not create a fresh endpoint.');
+    throw new RuntimeException('The HTTPS relisten did not create a fresh HTTP/3 endpoint.');
 }
 $relistenServer->unlisten();
 
