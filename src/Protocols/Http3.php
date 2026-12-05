@@ -129,7 +129,7 @@ final class Http3
 
         try {
             self::initialize($server, $socket, $sslOptions);
-            $state =& self::$states[spl_object_id($server)];
+            $state = & self::$states[spl_object_id($server)];
             $state['endpoint']->receive($datagram, $remote, $state['local_address']);
             ConnectionInterface::$statistics['bytes_read'] += strlen($datagram);
             self::processEvents($server);
@@ -155,7 +155,7 @@ final class Http3
         if ($server === null || !isset(self::$states[spl_object_id($server)])) {
             throw new RuntimeException('The HTTP/3 endpoint is closed.');
         }
-        $state =& self::$states[spl_object_id($server)];
+        $state = & self::$states[spl_object_id($server)];
         $state['endpoint']->submitResponse(
             $connectionId,
             $response->streamId,
@@ -172,7 +172,7 @@ final class Http3
         if ($server === null || !isset(self::$states[spl_object_id($server)])) {
             return;
         }
-        $state =& self::$states[spl_object_id($server)];
+        $state = & self::$states[spl_object_id($server)];
         $state['endpoint']->closeConnection($connectionId);
         self::flushOutput($server);
     }
@@ -207,7 +207,7 @@ final class Http3
 
     private static function processEvents(Server $server): void
     {
-        $state =& self::$states[spl_object_id($server)];
+        $state = & self::$states[spl_object_id($server)];
         foreach ($state['endpoint']->pollEvents() as $event) {
             $type = $event['type'] ?? '';
             $connectionId = (int)($event['connection_id'] ?? 0);
@@ -272,7 +272,7 @@ final class Http3
         if (!isset(self::$states[spl_object_id($server)])) {
             return;
         }
-        $state =& self::$states[spl_object_id($server)];
+        $state = & self::$states[spl_object_id($server)];
         $socket = $state['socket'];
         if (!is_resource($socket)) {
             return;
@@ -335,7 +335,7 @@ final class Http3
         if (!isset(self::$states[spl_object_id($server)])) {
             return;
         }
-        $state =& self::$states[spl_object_id($server)];
+        $state = & self::$states[spl_object_id($server)];
         if ($state['timer'] !== 0) {
             Timer::del($state['timer']);
             $state['timer'] = 0;
@@ -348,7 +348,7 @@ final class Http3
             if (!isset(self::$states[spl_object_id($server)])) {
                 return;
             }
-            $state =& self::$states[spl_object_id($server)];
+            $state = & self::$states[spl_object_id($server)];
             $state['timer'] = 0;
             try {
                 $state['endpoint']->handleTimeout();
