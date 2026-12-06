@@ -449,7 +449,11 @@ class Server
             $socketContext['socket']['backlog'] ??= self::DEFAULT_BACKLOG;
             $this->parseSocketName();
             $this->applySslEnvironment($socketContext);
-            self::configureAlpnOptions($socketContext, $this->protocol === Http2::class, $this->socketScheme === 'https');
+            self::configureAlpnOptions(
+                $socketContext,
+                $this->protocol === Http2::class,
+                $this->socketScheme === 'https' && $this->protocol === Http::class,
+            );
             $this->socketContext = stream_context_create($socketContext);
         }
 
@@ -1435,7 +1439,9 @@ class Server
                 : ['http/1.1'];
         } else {
             $protocols = array_values(array_filter(array_map('trim', explode(',', (string)($configured ?? 'http/1.1')))));
-            if (!extension_loaded('localzet_http2') || !class_exists(\Localzet\Server\Native\Http2Session::class)) {
+            if ((!$http2 && !$https)
+                || !extension_loaded('localzet_http2')
+                || !class_exists(\Localzet\Server\Native\Http2Session::class)) {
                 $protocols = array_values(array_filter($protocols, static fn (string $protocol): bool => $protocol !== 'h2'));
             }
             if ($protocols === []) {
@@ -1453,7 +1459,11 @@ class Server
         }
 
         $options = stream_context_get_options($this->socketContext);
-        self::configureAlpnOptions($options, $this->protocol === Http2::class, $this->socketScheme === 'https');
+        self::configureAlpnOptions(
+            $options,
+            $this->protocol === Http2::class,
+            $this->socketScheme === 'https' && $this->protocol === Http::class,
+        );
         stream_context_set_option($this->socketContext, 'ssl', 'alpn_protocols', $options['ssl']['alpn_protocols']);
     }
 
