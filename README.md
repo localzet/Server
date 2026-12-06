@@ -75,8 +75,8 @@ script-based PHP smoke/integration tests; PHPUnit is not installed because the c
   protocol other than `http/1.1`; they never parse another protocol as HTTP/1.x.
 - Optional HTTP/2 is negotiated on the unified `https://` listener when the native nghttp2 extension is installed.
   Plain `http://` can also accept h2c prior knowledge. The source branch adds `Server::$onHttpRequest`, a shared
-  complete-request callback for HTTP/1.1, HTTP/2 and HTTP/3; its `HttpRequestInterface` exposes common request metadata
-  and `respond()`. Existing `onMessage` callbacks remain available when the new callback is unset. Request bodies are
+  complete-request callback for HTTP/1.1, HTTP/2 and HTTP/3; it receives an `HttpRequestInterface` and its connection,
+  and exposes common request metadata and `respond()`. Existing `onMessage` callbacks remain available when the new callback is unset. Request bodies are
   still buffered, so this API does not provide streaming.
   Build and test with `sh tests/ext_http2/build-and-test.sh`; see [HTTP/2 extension setup](ext/http2/README.md).
 - Optional HTTP/3 uses QUIC on the same port as the HTTPS TCP listener and is discovered through `Alt-Svc`. One

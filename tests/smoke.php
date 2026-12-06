@@ -238,11 +238,13 @@ ok(
     'HTTP request exposes protocol-neutral metadata contract'
 );
 $unifiedHttpRequest = null;
+$unifiedHttpConnection = null;
 $legacyHttpMessageDispatched = false;
 $unifiedHttpResponseAccepted = false;
 $httpHandlerServer = new Server();
-$httpHandlerServer->onHttpRequest = static function (\localzet\Server\Protocols\HttpRequestInterface $request) use (&$unifiedHttpRequest, &$unifiedHttpResponseAccepted): void {
+$httpHandlerServer->onHttpRequest = static function (\localzet\Server\Protocols\HttpRequestInterface $request, \localzet\Server\Connection\ConnectionInterface $connection) use (&$unifiedHttpRequest, &$unifiedHttpConnection, &$unifiedHttpResponseAccepted): void {
     $unifiedHttpRequest = $request;
+    $unifiedHttpConnection = $connection;
     $unifiedHttpResponseAccepted = $request->respond(204);
 };
 $httpHandlerServer->onMessage = static function () use (&$legacyHttpMessageDispatched): void {
@@ -251,6 +253,7 @@ $httpHandlerServer->onMessage = static function () use (&$legacyHttpMessageDispa
 $httpHandlerServer->dispatchMessage($chunkedConnection, $incrementalRequest);
 ok(
     $unifiedHttpRequest === $incrementalRequest
+    && $unifiedHttpConnection === $chunkedConnection
     && $unifiedHttpResponseAccepted
     && !$legacyHttpMessageDispatched,
     'shared HTTP callback responds without changing legacy callback behavior'

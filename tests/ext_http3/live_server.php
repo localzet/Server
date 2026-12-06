@@ -14,11 +14,7 @@ require dirname(__DIR__, 2) . '/vendor/autoload.php';
 
 use localzet\Server;
 use localzet\Server\Connection\Http3Connection;
-use localzet\Server\Connection\TcpConnection;
-use localzet\Server\Protocols\Http\Request as HttpRequest;
-use localzet\Server\Protocols\Http\Response as HttpResponse;
-use localzet\Server\Protocols\Http2Request;
-use localzet\Server\Protocols\Http3Request;
+use localzet\Server\Protocols\HttpRequestInterface;
 
 Server::$pidFile = (string)getenv('LOCALZET_TEST_HTTP3_PID_FILE');
 Server::$statusFile = (string)getenv('LOCALZET_TEST_HTTP3_STATUS_FILE');
@@ -42,32 +38,21 @@ $server->onConnect = static function ($connection): void {
         FILE_APPEND | LOCK_EX,
     );
 };
-$handleMessage = static function ($connection, $request): void {
-    if ($request instanceof HttpRequest && $connection instanceof TcpConnection) {
-        $connection->send(new HttpResponse(200, ['Content-Type' => 'text/plain'], 'HTTP/1.1:' . $request->path()));
-        return;
-    }
-    if ($request instanceof Http2Request) {
-        $request->respond(200, ['content-type' => 'text/plain'], 'HTTP/2:' . $request->path);
-        return;
-    }
-    if (!$request instanceof Http3Request || !$connection instanceof Http3Connection) {
-        throw new RuntimeException('Unexpected request type on the unified HTTPS listener.');
-    }
-    if ($request->path === '/slow-response') {
+$handleRequest = static function (HttpRequestInterface $request): void {
+    if ($request->getPath() === '/slow-response') {
         $request->respond(200, ['content-type' => 'application/octet-stream'], str_repeat('x', 1024 * 1024));
         return;
     }
-    if ($request->path === '/invalid-authority') {
+    if ($request->getPath() === '/invalid-authority') {
         file_put_contents(
             (string)getenv('LOCALZET_TEST_HTTP3_AUTHORITY_FILE'),
-            $request->authority . "\n",
+            $request->getAuthority() . "\n",
             FILE_APPEND | LOCK_EX,
         );
         $request->respond(200, ['content-type' => 'text/plain'], 'unexpected dispatch');
         return;
     }
-    if ($request->path === '/invalid-response-header') {
+    if ($request->getPath() === '/invalid-response-header') {
         $accepted = $request->respond(200, ['x-invalid' => "bad\r\nvalue"], '');
         file_put_contents(
             (string)getenv('LOCALZET_TEST_HTTP3_NEGATIVE_FILE'),
@@ -76,7 +61,7 @@ $handleMessage = static function ($connection, $request): void {
         );
         return;
     }
-    if ($request->path === '/invalid-content-length') {
+    if ($request->getPath() === '/invalid-content-length') {
         $accepted = $request->respond(200, ['content-length' => '2'], 'x');
         file_put_contents(
             (string)getenv('LOCALZET_TEST_HTTP3_NEGATIVE_FILE'),
@@ -86,16 +71,21 @@ $handleMessage = static function ($connection, $request): void {
         return;
     }
 
+    $protocolPrefix = match ($request->getProtocolVersion()) {
+        '1.1' => 'HTTP/1.1:' . $request->getPath(),
+        '2' => 'HTTP/2:' . $request->getPath(),
+        default => $request->getMethod() . ':' . $request->getPath() . ':' . $request->getBody(),
+    };
     $request->respond(
         200,
         ['content-type' => 'text/plain'],
-        $request->method . ':' . $request->path . ':' . $request->body,
+        $protocolPrefix,
     );
 };
-$server->onMessage = $handleMessage;
+$server->onHttpRequest = $handleRequest;
 
 $plainServer = new Server('http://127.0.0.1:' . (int)getenv('LOCALZET_TEST_HTTP_PORT'));
 $plainServer->name = 'integration-http';
-$plainServer->onMessage = $handleMessage;
+$plainServer->onHttpRequest = $handleRequest;
 
 Server::runAll();

@@ -926,7 +926,7 @@ class Server
 
         try {
             if ($message instanceof \localzet\Server\Protocols\HttpRequestInterface && $this->onHttpRequest !== null) {
-                ($this->onHttpRequest)($message);
+                ($this->onHttpRequest)($message, $connection);
                 return;
             }
 
