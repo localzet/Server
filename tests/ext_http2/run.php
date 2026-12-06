@@ -8,6 +8,8 @@
 
 declare(strict_types=1);
 
+require_once dirname(__DIR__, 2) . '/vendor/autoload.php';
+
 use Localzet\Server\Native\Http2Session;
 
 function assertSameValue(mixed $expected, mixed $actual, string $message): void
@@ -44,6 +46,35 @@ $binary = $argv[1] ?? '';
 if ($binary === '' || !is_executable($binary)) {
     throw new RuntimeException('Pass an executable nghttp2 client fixture path.');
 }
+
+$socketContext = new ReflectionProperty(\localzet\Server::class, 'socketContext');
+$wssServer = new \localzet\Server('wss://127.0.0.1:0', ['ssl' => ['alpn_protocols' => 'h2,http/1.1']]);
+$wssOptions = stream_context_get_options($socketContext->getValue($wssServer));
+assertSameValue('http/1.1', $wssOptions['ssl']['alpn_protocols'], 'WSS does not advertise HTTP/2');
+
+$httpsServer = new \localzet\Server('https://127.0.0.1:0', ['ssl' => ['alpn_protocols' => 'h2,http/1.1']]);
+$httpsOptions = stream_context_get_options($socketContext->getValue($httpsServer));
+assertSameValue('h2,http/1.1', $httpsOptions['ssl']['alpn_protocols'], 'HTTPS advertises HTTP/2');
+
+$invalidTe = new Http2Session([]);
+assertSameValue([], $invalidTe->receive(fixture($binary, 'te-invalid')), 'invalid TE request is rejected');
+
+$validTe = new Http2Session([]);
+$validTeEvents = $validTe->receive(fixture($binary, 'te-valid'));
+assertSameValue(1, count($validTeEvents), 'TE trailers request is accepted');
+assertSameValue(['trailers'], $validTeEvents[0]['headers']['te'], 'accepted TE value');
+
+$mixedCaseTe = new Http2Session([]);
+assertSameValue(1, count($mixedCaseTe->receive(fixture($binary, 'te-mixed-case'))), 'TE token comparison is case-insensitive');
+
+$responseTe = new Http2Session([]);
+$responseTeEvents = $responseTe->receive(fixture($binary, 'request'));
+try {
+    $responseTe->submitResponse($responseTeEvents[0]['stream_id'], 200, ['te' => 'trailers'], '');
+    throw new RuntimeException('HTTP/2 response accepted the request-only TE header.');
+} catch (ValueError) {
+}
+echo "HTTP2_WSS_ALPN_AND_TE_VALIDATION=ok\n";
 
 $session = new Http2Session([]);
 $requestBytes = fixture($binary, 'request');

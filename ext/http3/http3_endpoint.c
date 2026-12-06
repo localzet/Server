@@ -1,0 +1,1913 @@
+/*
+ * Localzet Server HTTP/3 extension
+ * Copyright © 2016-2026 Localzet Group. All rights reserved.
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+
+#ifdef HAVE_CONFIG_H
+# include "config.h"
+#endif
+
+#include "php.h"
+#include "php_localzet_http3.h"
+#include "Zend/zend_exceptions.h"
+#include "ext/spl/spl_exceptions.h"
+#include "ext/standard/info.h"
+#include <ngtcp2/ngtcp2.h>
+#include <ngtcp2/ngtcp2_crypto.h>
+#include <ngtcp2/ngtcp2_crypto_gnutls.h>
+#include <nghttp3/nghttp3.h>
+#include <gnutls/gnutls.h>
+#include <gnutls/crypto.h>
+#include <arpa/inet.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <stdint.h>
+#include <stdatomic.h>
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define H3_DEFAULT_MAX_CONNECTIONS 1024
+#define H3_DEFAULT_MAX_HALF_OPEN 128
+#define H3_DEFAULT_MAX_STREAMS 100
+#define H3_DEFAULT_MAX_HEADER_BYTES (16U * 1024U)
+#define H3_DEFAULT_MAX_HEADER_COUNT 100
+#define H3_DEFAULT_MAX_BODY_BYTES (1024U * 1024U)
+#define H3_DEFAULT_MAX_BUFFER_BYTES (8U * 1024U * 1024U)
+#define H3_DEFAULT_IDLE_TIMEOUT_MS 30000
+#define H3_DEFAULT_MAX_OUTPUT_BYTES (1024U * 1024U)
+#define H3_MAX_CONNECTIONS 8192
+#define H3_MAX_STREAMS 10000
+#define H3_MAX_HEADER_BYTES (1024U * 1024U)
+#define H3_MAX_HEADER_COUNT 4096
+#define H3_MAX_BODY_BYTES (64U * 1024U * 1024U)
+#define H3_MAX_BUFFER_BYTES (128U * 1024U * 1024U)
+#define H3_MAX_OUTPUT_BYTES (1024U * 1024U)
+#define H3_MAX_DATAGRAM_BYTES 65535
+#define H3_MAX_TOTAL_BUFFER_BYTES (128U * 1024U * 1024U)
+#define H3_MIN_INITIAL_DATAGRAM_BYTES 1200U
+#define H3_QUIC_MAX_CID 18
+#define H3_QUIC_DATAGRAM_CHUNK 65535
+#define H3_RETRY_TOKEN_TTL_NS (10 * 60 * NGTCP2_SECONDS)
+
+static atomic_int h3_random_failed = 0;
+
+typedef struct _h3_connection h3_connection;
+typedef struct _h3_stream h3_stream;
+
+typedef struct _h3_header {
+    struct _h3_header *next;
+    zend_string *name;
+    zend_string *value;
+} h3_header;
+
+struct _h3_stream {
+    h3_stream *next;
+    int64_t id;
+    zend_string *method;
+    zend_string *scheme;
+    zend_string *authority;
+    zend_string *path;
+    zval headers;
+    zval trailers;
+    char *body;
+    size_t body_len;
+    size_t body_cap;
+    size_t header_bytes;
+    size_t header_count;
+    size_t response_offset;
+    char *response_body;
+    size_t response_len;
+    size_t buffered_bytes;
+    uint64_t content_length;
+    zend_bool trailers_started;
+    zend_bool complete;
+    zend_bool response_submitted;
+    zend_bool content_length_seen;
+};
+
+typedef struct _h3_output {
+    struct _h3_output *next;
+    uint64_t connection_id;
+    char *address;
+    size_t address_len;
+    uint8_t *datagram;
+    size_t datagram_len;
+} h3_output;
+
+typedef struct _h3_event {
+    struct _h3_event *next;
+    zval value;
+    size_t buffered_bytes;
+} h3_event;
+
+struct _h3_connection {
+    h3_connection *next;
+    struct _h3_endpoint *endpoint;
+    uint64_t id;
+    ngtcp2_conn *quic;
+    nghttp3_conn *http;
+    gnutls_session_t tls;
+    ngtcp2_crypto_conn_ref conn_ref;
+    ngtcp2_cid initial_dcid;
+    ngtcp2_cid server_scid;
+    ngtcp2_cid cids[8];
+    size_t cid_count;
+    struct sockaddr_storage remote;
+    socklen_t remote_len;
+    struct sockaddr_storage local;
+    socklen_t local_len;
+    char remote_text[INET6_ADDRSTRLEN + 10];
+    size_t output_bytes;
+    size_t buffered_bytes;
+    size_t streams_seen;
+    h3_stream *streams;
+    uint64_t created_at_ns;
+    zend_bool initial_keys_installed;
+    zend_bool connected;
+    zend_bool closing;
+};
+
+typedef struct _h3_endpoint {
+    gnutls_certificate_credentials_t credentials;
+    size_t max_connections;
+    size_t max_half_open_connections;
+    size_t max_streams;
+    size_t max_header_bytes;
+    size_t max_header_count;
+    size_t max_body_bytes;
+    size_t max_buffer_bytes;
+    size_t max_output_bytes;
+    uint64_t idle_timeout_ms;
+    size_t connection_count;
+    size_t half_open_count;
+    size_t output_bytes;
+    size_t total_buffered_bytes;
+    h3_connection *connections;
+    h3_output *output_head;
+    h3_output *output_tail;
+    h3_event *event_head;
+    h3_event *event_tail;
+    uint8_t reset_secret[32];
+    uint8_t retry_secret[32];
+    uint64_t next_connection_id;
+    zend_bool initialized;
+    zend_object std;
+} h3_endpoint;
+
+static zend_class_entry *h3_endpoint_ce;
+static zend_object_handlers h3_endpoint_handlers;
+static void h3_connection_destroy(h3_connection *connection);
+static int h3_setup_http(h3_connection *connection);
+static void h3_stream_destroy(h3_stream *stream);
+static int h3_recv_body(nghttp3_conn *, int64_t, const uint8_t *, size_t, void *, void *);
+static int h3_begin_headers(nghttp3_conn *, int64_t, void *, void *);
+static int h3_recv_header(nghttp3_conn *, int64_t, int32_t, nghttp3_rcbuf *, nghttp3_rcbuf *, uint8_t, void *, void *);
+static int h3_begin_trailers(nghttp3_conn *, int64_t, void *, void *);
+static int h3_end_headers(nghttp3_conn *, int64_t, int, void *, void *);
+static int h3_end_stream(nghttp3_conn *, int64_t, void *, void *);
+static int h3_http_stream_close(nghttp3_conn *, int64_t, uint64_t, void *, void *);
+static int h3_deferred_consume(nghttp3_conn *, int64_t, size_t, void *, void *);
+static int h3_recv_stream_data(ngtcp2_conn *, uint32_t, int64_t, uint64_t, const uint8_t *, size_t, void *, void *);
+static nghttp3_ssize h3_read_response_body(nghttp3_conn *, int64_t, nghttp3_vec *, size_t, uint32_t *, void *, void *);
+
+static uint64_t h3_now_ns(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * NGTCP2_SECONDS + (uint64_t)ts.tv_nsec;
+}
+
+static int h3_parse_address(const char *text, size_t len, struct sockaddr_storage *out,
+                            socklen_t *out_len)
+{
+    char host[INET6_ADDRSTRLEN + 1];
+    const char *port_text;
+    size_t host_len;
+    unsigned long port;
+    char *end = NULL;
+    if (len == 0 || len > INET6_ADDRSTRLEN + 8 || memchr(text, '\0', len) != NULL) return -1;
+    if (text[0] == '[') {
+        const char *close = memchr(text, ']', len);
+        if (close == NULL || (size_t)(close - text + 1) >= len || close[1] != ':') return -1;
+        host_len = (size_t)(close - text - 1);
+        if (host_len == 0 || host_len >= sizeof(host)) return -1;
+        memcpy(host, text + 1, host_len);
+        port_text = close + 2;
+    } else {
+        const char *colon = NULL;
+        size_t i;
+        for (i = 0; i < len; i++) if (text[i] == ':') colon = text + i;
+        if (colon == NULL || memchr(text, ':', (size_t)(colon - text)) != NULL) return -1;
+        host_len = (size_t)(colon - text);
+        if (host_len == 0 || host_len >= sizeof(host)) return -1;
+        memcpy(host, text, host_len);
+        port_text = colon + 1;
+    }
+    host[host_len] = '\0';
+    if (*port_text == '\0') return -1;
+    port = strtoul(port_text, &end, 10);
+    if (end == port_text || *end != '\0' || port == 0 || port > 65535) return -1;
+    memset(out, 0, sizeof(*out));
+    if (inet_pton(AF_INET, host, &((struct sockaddr_in *)out)->sin_addr) == 1) {
+        struct sockaddr_in *v4 = (struct sockaddr_in *)out;
+        v4->sin_family = AF_INET;
+        v4->sin_port = htons((uint16_t)port);
+        *out_len = sizeof(*v4);
+        return 0;
+    }
+    if (inet_pton(AF_INET6, host, &((struct sockaddr_in6 *)out)->sin6_addr) == 1) {
+        struct sockaddr_in6 *v6 = (struct sockaddr_in6 *)out;
+        v6->sin6_family = AF_INET6;
+        v6->sin6_port = htons((uint16_t)port);
+        *out_len = sizeof(*v6);
+        return 0;
+    }
+    return -1;
+}
+
+static size_t h3_format_address(const struct sockaddr_storage *address, char *out, size_t cap)
+{
+    char host[INET6_ADDRSTRLEN];
+    int n;
+    if (address->ss_family == AF_INET) {
+        const struct sockaddr_in *v4 = (const struct sockaddr_in *)address;
+        if (inet_ntop(AF_INET, &v4->sin_addr, host, sizeof(host)) == NULL) return 0;
+        n = snprintf(out, cap, "%s:%u", host, (unsigned)ntohs(v4->sin_port));
+    } else if (address->ss_family == AF_INET6) {
+        const struct sockaddr_in6 *v6 = (const struct sockaddr_in6 *)address;
+        if (inet_ntop(AF_INET6, &v6->sin6_addr, host, sizeof(host)) == NULL) return 0;
+        n = snprintf(out, cap, "[%s]:%u", host, (unsigned)ntohs(v6->sin6_port));
+    } else return 0;
+    return n > 0 && (size_t)n < cap ? (size_t)n : 0;
+}
+
+static ngtcp2_conn *h3_tls_get_conn(ngtcp2_crypto_conn_ref *ref)
+{
+    return ((h3_connection *)ref->user_data)->quic;
+}
+
+static void h3_event_enqueue(h3_endpoint *endpoint, const char *type,
+                             h3_connection *connection, const char *reason)
+{
+    h3_event *event = emalloc(sizeof(*event));
+    array_init(&event->value);
+    event->buffered_bytes = 0;
+    add_assoc_string(&event->value, "type", (char *)type);
+    add_assoc_long(&event->value, "connection_id", (zend_long)connection->id);
+    add_assoc_string(&event->value, "remote_address", connection->remote_text);
+    if (reason != NULL) add_assoc_string(&event->value, "reason", (char *)reason);
+    event->next = NULL;
+    if (endpoint->event_tail != NULL) endpoint->event_tail->next = event;
+    else endpoint->event_head = event;
+    endpoint->event_tail = event;
+}
+
+static int h3_output_enqueue_datagram(h3_endpoint *endpoint, uint64_t connection_id,
+                                      const struct sockaddr_storage *remote,
+                                      const uint8_t *data, size_t len)
+{
+    h3_output *output;
+    size_t addr_len;
+    if (len == 0 || len > H3_MAX_DATAGRAM_BYTES || len > endpoint->max_output_bytes
+        || endpoint->output_bytes > endpoint->max_output_bytes - len) {
+        return -1;
+    }
+    output = emalloc(sizeof(*output));
+    output->datagram = emalloc(len);
+    memcpy(output->datagram, data, len);
+    output->datagram_len = len;
+    output->connection_id = connection_id;
+    output->address = emalloc(INET6_ADDRSTRLEN + 10);
+    addr_len = h3_format_address(remote, output->address, INET6_ADDRSTRLEN + 10);
+    if (addr_len == 0) {
+        efree(output->address);
+        efree(output->datagram);
+        efree(output);
+        return -1;
+    }
+    output->address_len = addr_len;
+    output->next = NULL;
+    if (endpoint->output_tail != NULL) endpoint->output_tail->next = output;
+    else endpoint->output_head = output;
+    endpoint->output_tail = output;
+    endpoint->output_bytes += len;
+    return 0;
+}
+
+static void h3_output_enqueue(h3_connection *connection, const uint8_t *data, size_t len)
+{
+    h3_endpoint *endpoint = connection->endpoint;
+    if (len > endpoint->max_output_bytes
+        || connection->output_bytes > endpoint->max_output_bytes - len
+        || h3_output_enqueue_datagram(endpoint, connection->id, &connection->remote, data, len) != 0) {
+        connection->closing = 1;
+        return;
+    }
+    connection->output_bytes += len;
+}
+
+static void h3_emit_packets(h3_connection *connection)
+{
+    uint8_t packet[H3_QUIC_DATAGRAM_CHUNK];
+    ngtcp2_pkt_info pi;
+    ngtcp2_path path;
+    unsigned int emitted;
+    if (!connection->initial_keys_installed) return;
+    memset(&path, 0, sizeof(path));
+    path.local.addr = (struct sockaddr *)&connection->local;
+    path.local.addrlen = connection->local_len;
+    path.remote.addr = (struct sockaddr *)&connection->remote;
+    path.remote.addrlen = connection->remote_len;
+    for (emitted = 0; emitted < 32; emitted++) {
+        ngtcp2_ssize n;
+        if (connection->http != NULL) {
+            nghttp3_vec h3_vec[16];
+            ngtcp2_vec q_vec[16];
+            int64_t stream_id = -1;
+            int fin = 0;
+            nghttp3_ssize count = nghttp3_conn_writev_stream(connection->http, &stream_id,
+                                                              &fin, h3_vec, 16);
+            ngtcp2_ssize accepted = -1;
+            /* Do not keep ngtcp2's packet encoder pending across event-loop reads. */
+            uint32_t flags = NGTCP2_WRITE_STREAM_FLAG_NONE;
+            size_t i;
+            if (count < 0) { connection->closing = 1; break; }
+            for (i = 0; i < (size_t)count; i++) {
+                q_vec[i].base = h3_vec[i].base;
+                q_vec[i].len = h3_vec[i].len;
+            }
+            if (fin) flags |= NGTCP2_WRITE_STREAM_FLAG_FIN;
+            n = ngtcp2_conn_writev_stream(connection->quic, &path, &pi, packet, sizeof(packet),
+                                           &accepted, flags, stream_id, q_vec, (size_t)count, h3_now_ns());
+            if (n == NGTCP2_ERR_STREAM_DATA_BLOCKED) {
+                nghttp3_conn_block_stream(connection->http, stream_id);
+                continue;
+            }
+            if (n == NGTCP2_ERR_STREAM_SHUT_WR) {
+                nghttp3_conn_shutdown_stream_write(connection->http, stream_id);
+                continue;
+            }
+            if (n < 0) { connection->closing = 1; break; }
+            if (accepted >= 0 && nghttp3_conn_add_write_offset(connection->http, stream_id,
+                                                                (size_t)accepted) != 0) {
+                connection->closing = 1;
+                break;
+            }
+        } else {
+            n = ngtcp2_conn_write_pkt(connection->quic, &path, &pi,
+                                      packet, sizeof(packet), h3_now_ns());
+        }
+        if (n <= 0 || atomic_load(&h3_random_failed)) break;
+        h3_output_enqueue(connection, packet, (size_t)n);
+        if (connection->closing) break;
+    }
+}
+
+static void h3_emit_close_packet(h3_connection *connection)
+{
+    uint8_t packet[NGTCP2_MAX_UDP_PAYLOAD_SIZE];
+    ngtcp2_pkt_info pi;
+    ngtcp2_path path;
+    ngtcp2_ccerr error;
+    ngtcp2_ssize n;
+    if (!connection->initial_keys_installed) return;
+    memset(&path, 0, sizeof(path));
+    path.local.addr = (struct sockaddr *)&connection->local;
+    path.local.addrlen = connection->local_len;
+    path.remote.addr = (struct sockaddr *)&connection->remote;
+    path.remote.addrlen = connection->remote_len;
+    ngtcp2_ccerr_default(&error);
+    ngtcp2_ccerr_set_application_error(&error, NGHTTP3_H3_NO_ERROR, NULL, 0);
+    n = ngtcp2_conn_write_connection_close(connection->quic, &path, &pi,
+                                           packet, sizeof(packet), &error, h3_now_ns());
+    if (n > 0) h3_output_enqueue(connection, packet, (size_t)n);
+}
+
+static h3_stream *h3_stream_find(h3_connection *connection, int64_t stream_id)
+{
+    h3_stream *stream;
+    for (stream = connection->streams; stream != NULL; stream = stream->next) {
+        if (stream->id == stream_id) return stream;
+    }
+    return NULL;
+}
+
+static void h3_stream_destroy(h3_stream *stream)
+{
+    if (stream->method != NULL) zend_string_release(stream->method);
+    if (stream->scheme != NULL) zend_string_release(stream->scheme);
+    if (stream->authority != NULL) zend_string_release(stream->authority);
+    if (stream->path != NULL) zend_string_release(stream->path);
+    if (!Z_ISUNDEF(stream->headers)) zval_ptr_dtor(&stream->headers);
+    if (!Z_ISUNDEF(stream->trailers)) zval_ptr_dtor(&stream->trailers);
+    if (stream->body != NULL) efree(stream->body);
+    if (stream->response_body != NULL) efree(stream->response_body);
+    efree(stream);
+}
+
+static zend_bool h3_header_name_valid(zend_string *name)
+{
+    size_t i;
+    if (ZSTR_LEN(name) == 0) return 0;
+    for (i = 0; i < ZSTR_LEN(name); i++) {
+        unsigned char ch = (unsigned char)ZSTR_VAL(name)[i];
+        if (!(ch >= 'A' && ch <= 'Z') && !(ch >= 'a' && ch <= 'z')
+            && !(ch >= '0' && ch <= '9') && strchr("!#$%&'*+-.^_`|~", ch) == NULL) return 0;
+    }
+    return 1;
+}
+
+static zend_bool h3_header_value_valid(zend_string *value)
+{
+    size_t i;
+    for (i = 0; i < ZSTR_LEN(value); i++) {
+        unsigned char ch = (unsigned char)ZSTR_VAL(value)[i];
+        if (ch == 0 || ch == '\r' || ch == '\n' || (ch < 0x20 && ch != '\t') || ch == 0x7f) return 0;
+    }
+    return 1;
+}
+
+static h3_stream *h3_stream_get(h3_connection *connection, nghttp3_conn *http,
+                                int64_t stream_id, void *stream_user_data)
+{
+    h3_stream *stream = (h3_stream *)stream_user_data;
+    if (stream != NULL) return stream;
+    stream = ecalloc(1, sizeof(*stream));
+    stream->id = stream_id;
+    array_init(&stream->headers);
+    array_init(&stream->trailers);
+    stream->next = connection->streams;
+    connection->streams = stream;
+    if (nghttp3_conn_set_stream_user_data(http, stream_id, stream) != 0) {
+        connection->streams = stream->next;
+        h3_stream_destroy(stream);
+        return NULL;
+    }
+    return stream;
+}
+
+static int h3_parse_u64(const char *text, size_t len, uint64_t *value)
+{
+    uint64_t parsed = 0;
+    size_t i;
+    if (len == 0) return -1;
+    for (i = 0; i < len; i++) {
+        unsigned int digit;
+        if (text[i] < '0' || text[i] > '9') return -1;
+        digit = (unsigned int)(text[i] - '0');
+        if (parsed > (UINT64_MAX - digit) / 10) return -1;
+        parsed = parsed * 10 + digit;
+    }
+    *value = parsed;
+    return 0;
+}
+
+static int h3_store_field(h3_connection *connection, h3_stream *stream,
+                          nghttp3_rcbuf *name_buf, nghttp3_rcbuf *value_buf, zend_bool trailer)
+{
+    nghttp3_vec name = nghttp3_rcbuf_get_buf(name_buf);
+    nghttp3_vec value = nghttp3_rcbuf_get_buf(value_buf);
+    h3_endpoint *endpoint = connection->endpoint;
+    zval *headers = trailer ? &stream->trailers : &stream->headers;
+    zend_string *key;
+    zval *list;
+    size_t bytes;
+    size_t i;
+    if (name.len > SIZE_MAX - value.len) return -1;
+    bytes = name.len + value.len;
+    if (stream->header_count >= endpoint->max_header_count
+        || bytes > endpoint->max_header_bytes - stream->header_bytes
+        || bytes > endpoint->max_buffer_bytes - connection->buffered_bytes
+        || bytes > H3_MAX_TOTAL_BUFFER_BYTES - endpoint->total_buffered_bytes) return -1;
+    stream->header_count++;
+    stream->header_bytes += bytes;
+    connection->buffered_bytes += bytes;
+    endpoint->total_buffered_bytes += bytes;
+    stream->buffered_bytes += bytes;
+    for (i = 0; i < name.len; i++) {
+        unsigned char ch = name.base[i];
+        if (ch >= 'A' && ch <= 'Z') return -1;
+        if (ch == ':' && i == 0) continue;
+        if (!(ch >= 'a' && ch <= 'z') && !(ch >= '0' && ch <= '9')
+            && strchr("!#$%&'*+-.^_`|~", ch) == NULL) return -1;
+    }
+    for (i = 0; i < value.len; i++) {
+        if (value.base[i] == 0 || value.base[i] == '\r' || value.base[i] == '\n'
+            || (value.base[i] < 0x20 && value.base[i] != '\t') || value.base[i] == 0x7f) return -1;
+    }
+    if (name.len > 0 && name.base[0] == ':') {
+        zend_string **slot = NULL;
+        if (trailer) return -1;
+        if (name.len == 7 && memcmp(name.base, ":method", 7) == 0) slot = &stream->method;
+        else if (name.len == 7 && memcmp(name.base, ":scheme", 7) == 0) slot = &stream->scheme;
+        else if (name.len == 10 && memcmp(name.base, ":authority", 10) == 0) slot = &stream->authority;
+        else if (name.len == 5 && memcmp(name.base, ":path", 5) == 0) slot = &stream->path;
+        else return -1;
+        if (*slot != NULL) return -1;
+        *slot = zend_string_init((const char *)value.base, value.len, 0);
+        return 0;
+    }
+    key = zend_string_init((const char *)name.base, name.len, 0);
+    if (zend_string_equals_literal(key, "connection")
+        || zend_string_equals_literal(key, "proxy-connection")
+        || zend_string_equals_literal(key, "keep-alive")
+        || zend_string_equals_literal(key, "transfer-encoding")
+        || zend_string_equals_literal(key, "upgrade")) {
+        zend_string_release(key);
+        return -1;
+    }
+    if (zend_string_equals_literal(key, "te")
+        && (value.len != 8 || memcmp(value.base, "trailers", 8) != 0)) {
+        zend_string_release(key);
+        return -1;
+    }
+    if (zend_string_equals_literal(key, "host") && !trailer && stream->authority != NULL
+        && (ZSTR_LEN(stream->authority) != value.len
+            || zend_binary_strcasecmp(ZSTR_VAL(stream->authority), ZSTR_LEN(stream->authority),
+                                      (const char *)value.base, value.len) != 0)) {
+        zend_string_release(key);
+        return -1;
+    }
+    if (zend_string_equals_literal(key, "content-length")) {
+        uint64_t parsed;
+        if (trailer || stream->content_length_seen
+            || h3_parse_u64((const char *)value.base, value.len, &parsed) != 0
+            || parsed > endpoint->max_body_bytes) {
+            zend_string_release(key);
+            return -1;
+        }
+        stream->content_length_seen = 1;
+        stream->content_length = parsed;
+    }
+    list = zend_hash_find(Z_ARRVAL_P(headers), key);
+    if (list == NULL) {
+        zval values;
+        array_init(&values);
+        add_next_index_stringl(&values, (const char *)value.base, value.len);
+        zend_hash_add_new(Z_ARRVAL_P(headers), key, &values);
+    } else {
+        add_next_index_stringl(list, (const char *)value.base, value.len);
+    }
+    zend_string_release(key);
+    return 0;
+}
+
+static int h3_begin_headers(nghttp3_conn *http, int64_t stream_id,
+                            void *conn_user_data, void *stream_user_data)
+{
+    h3_connection *connection = (h3_connection *)conn_user_data;
+    return h3_stream_get(connection, http, stream_id, stream_user_data) != NULL ? 0 : NGHTTP3_ERR_CALLBACK_FAILURE;
+}
+
+static int h3_recv_header(nghttp3_conn *http, int64_t stream_id, int32_t token,
+                          nghttp3_rcbuf *name, nghttp3_rcbuf *value, uint8_t flags,
+                          void *conn_user_data, void *stream_user_data)
+{
+    h3_connection *connection = (h3_connection *)conn_user_data;
+    h3_stream *stream = h3_stream_get(connection, http, stream_id, stream_user_data);
+    (void)token;
+    (void)flags;
+    return stream != NULL && h3_store_field(connection, stream, name, value,
+                                             stream->trailers_started) == 0
+        ? 0 : NGHTTP3_ERR_CALLBACK_FAILURE;
+}
+
+static int h3_begin_trailers(nghttp3_conn *http, int64_t stream_id,
+                             void *conn_user_data, void *stream_user_data)
+{
+    h3_connection *connection = (h3_connection *)conn_user_data;
+    h3_stream *stream = h3_stream_get(connection, http, stream_id, stream_user_data);
+    if (stream == NULL) return NGHTTP3_ERR_CALLBACK_FAILURE;
+    stream->trailers_started = 1;
+    return 0;
+}
+
+static int h3_recv_body(nghttp3_conn *http, int64_t stream_id, const uint8_t *data,
+                        size_t len, void *conn_user_data, void *stream_user_data)
+{
+    h3_connection *connection = (h3_connection *)conn_user_data;
+    h3_stream *stream = h3_stream_get(connection, http, stream_id, stream_user_data);
+    h3_endpoint *endpoint = connection->endpoint;
+    size_t cap = endpoint->max_body_bytes < endpoint->max_buffer_bytes
+        ? endpoint->max_body_bytes : endpoint->max_buffer_bytes;
+    char *body;
+    if (stream == NULL || stream->body_len > cap || len > cap - stream->body_len
+        || len > endpoint->max_buffer_bytes - connection->buffered_bytes
+        || len > H3_MAX_TOTAL_BUFFER_BYTES - endpoint->total_buffered_bytes
+        || (stream->content_length_seen && (stream->body_len > stream->content_length
+            || len > stream->content_length - stream->body_len))) return NGHTTP3_ERR_CALLBACK_FAILURE;
+    if (len > 0 && stream->body_len + len > stream->body_cap) {
+        size_t new_cap = stream->body_cap == 0 ? 4096 : stream->body_cap;
+        if (new_cap > cap) new_cap = cap;
+        while (new_cap < stream->body_len + len) {
+            if (new_cap > cap / 2) { new_cap = cap; break; }
+            new_cap *= 2;
+        }
+        body = stream->body == NULL ? emalloc(new_cap) : erealloc(stream->body, new_cap);
+        stream->body = body;
+        stream->body_cap = new_cap;
+    }
+    if (len > 0) memcpy(stream->body + stream->body_len, data, len);
+    stream->body_len += len;
+    connection->buffered_bytes += len;
+    endpoint->total_buffered_bytes += len;
+    stream->buffered_bytes += len;
+    ngtcp2_conn_extend_max_offset(connection->quic, len);
+    return ngtcp2_conn_extend_max_stream_offset(connection->quic, stream_id, len) == 0
+        ? 0 : NGHTTP3_ERR_CALLBACK_FAILURE;
+}
+
+static int h3_valid_method(const zend_string *method)
+{
+    size_t i;
+    if (ZSTR_LEN(method) == 0) return 0;
+    for (i = 0; i < ZSTR_LEN(method); i++) {
+        unsigned char ch = (unsigned char)ZSTR_VAL(method)[i];
+        if (!((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')
+            || (ch >= '0' && ch <= '9') || strchr("!#$%&'*+-.^_`|~", ch) != NULL)) return 0;
+    }
+    return 1;
+}
+
+static int h3_valid_path(const zend_string *path)
+{
+    size_t i;
+    for (i = 0; i < ZSTR_LEN(path); i++) {
+        unsigned char ch = (unsigned char)ZSTR_VAL(path)[i];
+        if (ch <= 0x20 || ch >= 0x7f || ch == '#') return 0;
+        if (ch == '%') {
+            if (i + 2 >= ZSTR_LEN(path)
+                || !((ZSTR_VAL(path)[i + 1] >= '0' && ZSTR_VAL(path)[i + 1] <= '9')
+                    || (ZSTR_VAL(path)[i + 1] >= 'a' && ZSTR_VAL(path)[i + 1] <= 'f')
+                    || (ZSTR_VAL(path)[i + 1] >= 'A' && ZSTR_VAL(path)[i + 1] <= 'F'))
+                || !((ZSTR_VAL(path)[i + 2] >= '0' && ZSTR_VAL(path)[i + 2] <= '9')
+                    || (ZSTR_VAL(path)[i + 2] >= 'a' && ZSTR_VAL(path)[i + 2] <= 'f')
+                    || (ZSTR_VAL(path)[i + 2] >= 'A' && ZSTR_VAL(path)[i + 2] <= 'F'))) return 0;
+            i += 2;
+        }
+    }
+    return 1;
+}
+
+static int h3_valid_authority(const zend_string *authority)
+{
+    size_t i, host_start = 0, host_end = ZSTR_LEN(authority), port_start = ZSTR_LEN(authority);
+    uint64_t port;
+    if (ZSTR_LEN(authority) == 0) return 0;
+    if (ZSTR_VAL(authority)[0] == '[') {
+        char address[INET6_ADDRSTRLEN];
+        size_t address_len;
+        const char *close = memchr(ZSTR_VAL(authority) + 1, ']', ZSTR_LEN(authority) - 1);
+        if (close == NULL) return 0;
+        address_len = (size_t)(close - ZSTR_VAL(authority) - 1);
+        if (address_len == 0 || address_len >= sizeof(address)) return 0;
+        memcpy(address, ZSTR_VAL(authority) + 1, address_len);
+        address[address_len] = '\0';
+        {
+            struct in6_addr parsed_address;
+            if (inet_pton(AF_INET6, address, &parsed_address) != 1) return 0;
+        }
+        host_end = (size_t)(close - ZSTR_VAL(authority)) + 1;
+        if (host_end < ZSTR_LEN(authority)) {
+            if (ZSTR_VAL(authority)[host_end] != ':') return 0;
+            port_start = host_end + 1;
+        }
+    } else {
+        for (i = 0; i < ZSTR_LEN(authority); i++) {
+            if (ZSTR_VAL(authority)[i] == ':') {
+                if (port_start != ZSTR_LEN(authority)) return 0;
+                host_end = i;
+                port_start = i + 1;
+            }
+        }
+        if (host_end == 0) return 0;
+        for (i = host_start; i < host_end; i++) {
+            unsigned char ch = (unsigned char)ZSTR_VAL(authority)[i];
+            if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')
+                || (ch >= '0' && ch <= '9') || strchr("-._~!$&'()*+,;=", ch) != NULL) continue;
+            if (ch == '%' && i + 2 < host_end
+                && ((ZSTR_VAL(authority)[i + 1] >= '0' && ZSTR_VAL(authority)[i + 1] <= '9')
+                    || (ZSTR_VAL(authority)[i + 1] >= 'a' && ZSTR_VAL(authority)[i + 1] <= 'f')
+                    || (ZSTR_VAL(authority)[i + 1] >= 'A' && ZSTR_VAL(authority)[i + 1] <= 'F'))
+                && ((ZSTR_VAL(authority)[i + 2] >= '0' && ZSTR_VAL(authority)[i + 2] <= '9')
+                    || (ZSTR_VAL(authority)[i + 2] >= 'a' && ZSTR_VAL(authority)[i + 2] <= 'f')
+                    || (ZSTR_VAL(authority)[i + 2] >= 'A' && ZSTR_VAL(authority)[i + 2] <= 'F'))) {
+                i += 2;
+                continue;
+            }
+            return 0;
+        }
+    }
+    if (host_end < ZSTR_LEN(authority)) {
+        if (ZSTR_VAL(authority)[host_end] != ':'
+            || port_start >= ZSTR_LEN(authority)
+            || h3_parse_u64(ZSTR_VAL(authority) + port_start,
+                            ZSTR_LEN(authority) - port_start, &port) != 0
+            || port > 65535) return 0;
+    }
+    return 1;
+}
+
+static int h3_end_stream(nghttp3_conn *http, int64_t stream_id,
+                         void *conn_user_data, void *stream_user_data)
+{
+    h3_connection *connection = (h3_connection *)conn_user_data;
+    h3_stream *stream = h3_stream_get(connection, http, stream_id, stream_user_data);
+    h3_event *event;
+    zval value;
+    if (stream == NULL || stream->method == NULL || stream->scheme == NULL
+        || stream->authority == NULL || stream->path == NULL || stream->complete
+        || !h3_valid_method(stream->method)
+        || zend_string_equals_literal(stream->method, "CONNECT")
+        || !zend_string_equals_literal(stream->scheme, "https")
+        || !h3_valid_authority(stream->authority)
+        || (ZSTR_LEN(stream->path) == 0
+            || (ZSTR_VAL(stream->path)[0] != '/' && !zend_string_equals_literal(stream->path, "*"))
+            || (zend_string_equals_literal(stream->path, "*")
+                && !zend_string_equals_literal(stream->method, "OPTIONS"))
+            || !h3_valid_path(stream->path))
+        || (stream->content_length_seen && stream->content_length != stream->body_len))
+        return NGHTTP3_ERR_CALLBACK_FAILURE;
+    stream->complete = 1;
+    event = emalloc(sizeof(*event));
+    event->buffered_bytes = stream->buffered_bytes;
+    array_init(&value);
+    add_assoc_string(&value, "type", "request");
+    add_assoc_long(&value, "connection_id", (zend_long)connection->id);
+    add_assoc_long(&value, "stream_id", (zend_long)stream_id);
+    add_assoc_str(&value, "method", zend_string_copy(stream->method));
+    add_assoc_str(&value, "scheme", zend_string_copy(stream->scheme));
+    add_assoc_str(&value, "authority", zend_string_copy(stream->authority));
+    add_assoc_str(&value, "path", zend_string_copy(stream->path));
+    Z_TRY_ADDREF(stream->headers);
+    add_assoc_zval(&value, "headers", &stream->headers);
+    Z_TRY_ADDREF(stream->trailers);
+    add_assoc_zval(&value, "trailers", &stream->trailers);
+    add_assoc_stringl(&value, "body", stream->body != NULL ? stream->body : "", stream->body_len);
+    add_assoc_string(&value, "remote_address", connection->remote_text);
+    event->value = value;
+    event->next = NULL;
+    if (connection->endpoint->event_tail != NULL) connection->endpoint->event_tail->next = event;
+    else connection->endpoint->event_head = event;
+    connection->endpoint->event_tail = event;
+    connection->buffered_bytes -= stream->buffered_bytes;
+    stream->buffered_bytes = 0;
+    if (stream->body != NULL) { efree(stream->body); stream->body = NULL; stream->body_cap = 0; stream->body_len = 0; }
+    return 0;
+}
+
+static int h3_handshake_completed(ngtcp2_conn *conn, void *user_data)
+{
+    h3_connection *connection = (h3_connection *)user_data;
+    gnutls_datum_t alpn;
+    (void)conn;
+    if (gnutls_alpn_get_selected_protocol(connection->tls, &alpn) != 0
+        || alpn.size != 2 || memcmp(alpn.data, "h3", 2) != 0) {
+        connection->closing = 1;
+        return NGTCP2_ERR_CALLBACK_FAILURE;
+    }
+    if (h3_setup_http(connection) != 0) {
+        connection->closing = 1;
+        return NGTCP2_ERR_CALLBACK_FAILURE;
+    }
+    connection->connected = 1;
+    if (connection->endpoint->half_open_count > 0) connection->endpoint->half_open_count--;
+    h3_event_enqueue(connection->endpoint, "connected", connection, NULL);
+    return 0;
+}
+
+static void h3_rand(uint8_t *dest, size_t len, const ngtcp2_rand_ctx *ctx)
+{
+    (void)ctx;
+    if (gnutls_rnd(GNUTLS_RND_RANDOM, dest, len) != 0) {
+        atomic_store(&h3_random_failed, 1);
+        memset(dest, 0, len);
+    }
+}
+
+static int h3_get_new_cid(ngtcp2_conn *conn, ngtcp2_cid *cid, uint8_t *token,
+                          size_t cidlen, void *user_data)
+{
+    h3_connection *connection = (h3_connection *)user_data;
+    int rv;
+    if (cidlen > sizeof(cid->data) || connection == NULL || connection->cid_count >= 8
+        || gnutls_rnd(GNUTLS_RND_RANDOM, cid->data, cidlen) != 0) return NGTCP2_ERR_CALLBACK_FAILURE;
+    cid->datalen = cidlen;
+    rv = ngtcp2_crypto_generate_stateless_reset_token(token, connection->endpoint->reset_secret,
+                                                      sizeof(connection->endpoint->reset_secret), cid);
+    if (rv == 0) connection->cids[connection->cid_count++] = *cid;
+    (void)conn;
+    return rv == 0 ? 0 : NGTCP2_ERR_CALLBACK_FAILURE;
+}
+
+static int h3_remove_cid(ngtcp2_conn *conn, const ngtcp2_cid *cid, void *user_data)
+{
+    h3_connection *connection = (h3_connection *)user_data;
+    size_t i;
+    (void)conn;
+    for (i = 0; i < connection->cid_count; i++) {
+        if (connection->cids[i].datalen == cid->datalen
+            && memcmp(connection->cids[i].data, cid->data, cid->datalen) == 0) {
+            connection->cids[i] = connection->cids[--connection->cid_count];
+            return 0;
+        }
+    }
+    return 0;
+}
+
+static int h3_recv_client_initial(ngtcp2_conn *conn, const ngtcp2_cid *dcid, void *user_data)
+{
+    int rv = ngtcp2_crypto_recv_client_initial_cb(conn, dcid, NULL);
+    if (rv == 0 && user_data != NULL) ((h3_connection *)user_data)->initial_keys_installed = 1;
+    return rv;
+}
+
+static int h3_recv_crypto(ngtcp2_conn *conn, ngtcp2_encryption_level level, uint64_t offset,
+                          const uint8_t *data, size_t len, void *user_data)
+{
+    (void)user_data;
+    return ngtcp2_crypto_recv_crypto_data_cb(conn, level, offset, data, len, NULL);
+}
+
+static int h3_update_key(ngtcp2_conn *conn, uint8_t *rx_secret, uint8_t *tx_secret,
+                         ngtcp2_crypto_aead_ctx *rx_ctx, uint8_t *rx_iv,
+                         ngtcp2_crypto_aead_ctx *tx_ctx, uint8_t *tx_iv,
+                         const uint8_t *current_rx, const uint8_t *current_tx,
+                         size_t secretlen, void *user_data)
+{
+    (void)user_data;
+    return ngtcp2_crypto_update_key_cb(conn, rx_secret, tx_secret, rx_ctx, rx_iv,
+                                       tx_ctx, tx_iv, current_rx, current_tx, secretlen, user_data);
+}
+
+static int h3_end_headers(nghttp3_conn *http, int64_t stream_id, int fin,
+                         void *conn_user_data, void *stream_user_data)
+{
+    (void)http;
+    (void)stream_id;
+    (void)fin;
+    (void)conn_user_data;
+    (void)stream_user_data;
+    return 0;
+}
+
+static int h3_deferred_consume(nghttp3_conn *http, int64_t stream_id, size_t consumed,
+                               void *conn_user_data, void *stream_user_data)
+{
+    h3_connection *connection = (h3_connection *)conn_user_data;
+    (void)http;
+    (void)stream_user_data;
+    ngtcp2_conn_extend_max_offset(connection->quic, consumed);
+    return ngtcp2_conn_extend_max_stream_offset(connection->quic, stream_id, consumed) == 0
+        ? 0 : NGHTTP3_ERR_CALLBACK_FAILURE;
+}
+
+static int h3_http_stream_close(nghttp3_conn *http, int64_t stream_id, uint64_t app_error_code,
+                                void *conn_user_data, void *stream_user_data)
+{
+    h3_connection *connection = (h3_connection *)conn_user_data;
+    h3_stream **link = &connection->streams;
+    (void)http;
+    (void)app_error_code;
+    (void)stream_user_data;
+    while (*link != NULL) {
+        h3_stream *stream = *link;
+        if (stream->id == stream_id) {
+            *link = stream->next;
+            if (stream->buffered_bytes > 0) {
+                connection->buffered_bytes -= stream->buffered_bytes;
+                connection->endpoint->total_buffered_bytes -= stream->buffered_bytes;
+            }
+            h3_stream_destroy(stream);
+            return 0;
+        }
+        link = &(*link)->next;
+    }
+    return 0;
+}
+
+static int h3_recv_stream_data(ngtcp2_conn *conn, uint32_t flags, int64_t stream_id,
+                               uint64_t offset, const uint8_t *data, size_t len,
+                               void *user_data, void *stream_user_data)
+{
+    h3_connection *connection = (h3_connection *)user_data;
+    nghttp3_ssize consumed;
+    (void)conn;
+    (void)offset;
+    if ((flags & NGTCP2_STREAM_DATA_FLAG_0RTT) != 0 || connection->http == NULL)
+        return NGTCP2_ERR_CALLBACK_FAILURE;
+    consumed = nghttp3_conn_read_stream(connection->http, stream_id, data, len,
+        (flags & NGTCP2_STREAM_DATA_FLAG_FIN) != 0);
+    if (consumed < 0) return NGTCP2_ERR_CALLBACK_FAILURE;
+    if (consumed > 0) {
+        ngtcp2_conn_extend_max_offset(connection->quic, (uint64_t)consumed);
+        if (ngtcp2_conn_extend_max_stream_offset(connection->quic, stream_id,
+                                                 (uint64_t)consumed) != 0)
+            return NGTCP2_ERR_CALLBACK_FAILURE;
+    }
+    (void)stream_user_data;
+    return 0;
+}
+
+static int h3_extend_max_stream_data(ngtcp2_conn *conn, int64_t stream_id,
+                                     uint64_t max_data, void *user_data,
+                                     void *stream_user_data)
+{
+    h3_connection *connection = (h3_connection *)user_data;
+    (void)conn;
+    (void)max_data;
+    (void)stream_user_data;
+    if (connection->http != NULL
+        && nghttp3_conn_unblock_stream(connection->http, stream_id) != 0) {
+        return NGTCP2_ERR_CALLBACK_FAILURE;
+    }
+    return 0;
+}
+
+static nghttp3_ssize h3_read_response_body(nghttp3_conn *http, int64_t stream_id,
+                                          nghttp3_vec *vec, size_t veccnt, uint32_t *pflags,
+                                          void *conn_user_data, void *stream_user_data)
+{
+    h3_stream *stream = (h3_stream *)stream_user_data;
+    size_t remaining;
+    (void)http;
+    (void)stream_id;
+    (void)conn_user_data;
+    if (stream == NULL || veccnt == 0) return NGHTTP3_ERR_CALLBACK_FAILURE;
+    remaining = stream->response_len - stream->response_offset;
+    if (remaining == 0) {
+        *pflags |= NGHTTP3_DATA_FLAG_EOF;
+        return 0;
+    }
+    vec[0].base = (uint8_t *)stream->response_body + stream->response_offset;
+    vec[0].len = remaining;
+    stream->response_offset += remaining;
+    *pflags |= NGHTTP3_DATA_FLAG_EOF;
+    return 1;
+}
+
+static int h3_setup_http(h3_connection *connection)
+{
+    nghttp3_callbacks callbacks;
+    nghttp3_settings settings;
+    int64_t ctrl, qenc, qdec;
+    int rv;
+    memset(&callbacks, 0, sizeof(callbacks));
+    callbacks.stream_close = h3_http_stream_close;
+    callbacks.recv_data = h3_recv_body;
+    callbacks.deferred_consume = h3_deferred_consume;
+    callbacks.begin_headers = h3_begin_headers;
+    callbacks.recv_header = h3_recv_header;
+    callbacks.end_headers = h3_end_headers;
+    callbacks.begin_trailers = h3_begin_trailers;
+    callbacks.recv_trailer = h3_recv_header;
+    callbacks.end_trailers = h3_end_headers;
+    callbacks.end_stream = h3_end_stream;
+    nghttp3_settings_default(&settings);
+    settings.qpack_max_dtable_capacity = 0;
+    settings.qpack_blocked_streams = 0;
+    rv = nghttp3_conn_server_new(&connection->http, &callbacks, &settings,
+                                 nghttp3_mem_default(), connection);
+    if (rv != 0) return -1;
+    nghttp3_conn_set_max_concurrent_streams(connection->http, connection->endpoint->max_streams);
+    if (ngtcp2_conn_get_streams_uni_left(connection->quic) < 3) return -1;
+    if (ngtcp2_conn_open_uni_stream(connection->quic, &ctrl, NULL) != 0
+        || nghttp3_conn_bind_control_stream(connection->http, ctrl) != 0
+        || ngtcp2_conn_open_uni_stream(connection->quic, &qenc, NULL) != 0
+        || ngtcp2_conn_open_uni_stream(connection->quic, &qdec, NULL) != 0
+        || nghttp3_conn_bind_qpack_streams(connection->http, qenc, qdec) != 0) return -1;
+    nghttp3_conn_set_max_client_streams_bidi(connection->http, connection->endpoint->max_streams);
+    return 0;
+}
+
+static h3_connection *h3_find_connection(h3_endpoint *endpoint,
+                                         const struct sockaddr_storage *remote,
+                                         socklen_t remote_len,
+                                         const uint8_t *dcid, size_t dcid_len)
+{
+    h3_connection *connection;
+    for (connection = endpoint->connections; connection != NULL; connection = connection->next) {
+        if (connection->remote_len == remote_len
+            && memcmp(&connection->remote, remote, remote_len) == 0) {
+            size_t i;
+            if (connection->initial_dcid.datalen == dcid_len
+                && memcmp(connection->initial_dcid.data, dcid, dcid_len) == 0) return connection;
+            for (i = 0; i < connection->cid_count; i++) {
+                if (connection->cids[i].datalen == dcid_len
+                    && memcmp(connection->cids[i].data, dcid, dcid_len) == 0) return connection;
+            }
+        }
+    }
+    return NULL;
+}
+
+static void h3_close_connection(h3_endpoint *endpoint, h3_connection *connection, const char *reason)
+{
+    h3_connection **link;
+    if (!atomic_load(&h3_random_failed)) h3_emit_close_packet(connection);
+    h3_event_enqueue(endpoint, "closed", connection, reason);
+    for (link = &endpoint->connections; *link != NULL; link = &(*link)->next) {
+        if (*link == connection) {
+            *link = connection->next;
+            endpoint->connection_count--;
+            if (!connection->connected && endpoint->half_open_count > 0) endpoint->half_open_count--;
+            h3_connection_destroy(connection);
+            return;
+        }
+    }
+}
+
+static void h3_discard_connection(h3_endpoint *endpoint, h3_connection *connection)
+{
+    h3_connection **link;
+    for (link = &endpoint->connections; *link != NULL; link = &(*link)->next) {
+        if (*link == connection) {
+            *link = connection->next;
+            endpoint->connection_count--;
+            if (!connection->connected && endpoint->half_open_count > 0) endpoint->half_open_count--;
+            h3_connection_destroy(connection);
+            return;
+        }
+    }
+}
+
+static int h3_emit_retry(h3_endpoint *endpoint, const ngtcp2_pkt_hd *hd,
+                         const struct sockaddr_storage *remote, socklen_t remote_len,
+                         size_t received_len)
+{
+    uint8_t token[NGTCP2_CRYPTO_MAX_RETRY_TOKENLEN];
+    uint8_t packet[NGTCP2_MAX_UDP_PAYLOAD_SIZE];
+    ngtcp2_cid retry_scid;
+    ngtcp2_ssize token_len;
+    ngtcp2_ssize packet_len;
+    memset(&retry_scid, 0, sizeof(retry_scid));
+    retry_scid.datalen = H3_QUIC_MAX_CID;
+    if (gnutls_rnd(GNUTLS_RND_RANDOM, retry_scid.data, retry_scid.datalen) != 0) {
+        atomic_store(&h3_random_failed, 1);
+        return -1;
+    }
+    token_len = ngtcp2_crypto_generate_retry_token(token, endpoint->retry_secret,
+        sizeof(endpoint->retry_secret), hd->version,
+        (const ngtcp2_sockaddr *)remote, remote_len, &retry_scid, &hd->dcid, h3_now_ns());
+    if (token_len < 0) return -1;
+    packet_len = ngtcp2_crypto_write_retry(packet, sizeof(packet), hd->version,
+        &hd->scid, &retry_scid, &hd->dcid, token, (size_t)token_len);
+    if (packet_len <= 0 || (size_t)packet_len >= received_len
+        || (size_t)packet_len > received_len * 3) return -1;
+    return h3_output_enqueue_datagram(endpoint, 0, remote, packet, (size_t)packet_len);
+}
+
+static int h3_create_connection(h3_endpoint *endpoint, const ngtcp2_pkt_hd *hd,
+                                const struct sockaddr_storage *remote, socklen_t remote_len,
+                                const struct sockaddr_storage *local, socklen_t local_len,
+                                const ngtcp2_cid *original_dcid, zend_bool retried,
+                                h3_connection **result)
+{
+    h3_connection *connection;
+    ngtcp2_callbacks callbacks;
+    ngtcp2_settings settings;
+    ngtcp2_transport_params params;
+    ngtcp2_path path;
+    ngtcp2_cid dcid, scid;
+    gnutls_datum_t alpn;
+    static unsigned char alpn_data[] = "h3";
+    const char *priority_error = NULL;
+    int rv;
+    if (endpoint->connection_count >= endpoint->max_connections
+        || endpoint->half_open_count >= endpoint->max_half_open_connections
+        || endpoint->next_connection_id > (uint64_t)ZEND_LONG_MAX) return -1;
+    connection = ecalloc(1, sizeof(*connection));
+    connection->endpoint = endpoint;
+    connection->id = endpoint->next_connection_id++;
+    connection->remote = *remote;
+    connection->remote_len = remote_len;
+    connection->local = *local;
+    connection->local_len = local_len;
+    connection->created_at_ns = h3_now_ns();
+    if (h3_format_address(remote, connection->remote_text, sizeof(connection->remote_text)) == 0) goto failed;
+    dcid = hd->scid;
+    scid.datalen = H3_QUIC_MAX_CID;
+    if (gnutls_rnd(GNUTLS_RND_RANDOM, scid.data, scid.datalen) != 0) goto failed;
+    connection->initial_dcid = hd->dcid;
+    connection->server_scid = scid;
+    connection->cids[0] = scid;
+    connection->cid_count = 1;
+    memset(&path, 0, sizeof(path));
+    path.local.addr = (struct sockaddr *)&connection->local;
+    path.local.addrlen = connection->local_len;
+    path.remote.addr = (struct sockaddr *)&connection->remote;
+    path.remote.addrlen = connection->remote_len;
+    memset(&callbacks, 0, sizeof(callbacks));
+    callbacks.recv_client_initial = h3_recv_client_initial;
+    callbacks.recv_crypto_data = h3_recv_crypto;
+    callbacks.handshake_completed = h3_handshake_completed;
+    callbacks.recv_stream_data = h3_recv_stream_data;
+    callbacks.extend_max_stream_data = h3_extend_max_stream_data;
+    callbacks.encrypt = ngtcp2_crypto_encrypt_cb;
+    callbacks.decrypt = ngtcp2_crypto_decrypt_cb;
+    callbacks.hp_mask = ngtcp2_crypto_hp_mask_cb;
+    callbacks.rand = h3_rand;
+    callbacks.get_new_connection_id = h3_get_new_cid;
+    callbacks.remove_connection_id = h3_remove_cid;
+    callbacks.get_path_challenge_data = ngtcp2_crypto_get_path_challenge_data_cb;
+    callbacks.update_key = h3_update_key;
+    callbacks.delete_crypto_aead_ctx = ngtcp2_crypto_delete_crypto_aead_ctx_cb;
+    callbacks.delete_crypto_cipher_ctx = ngtcp2_crypto_delete_crypto_cipher_ctx_cb;
+    ngtcp2_settings_default(&settings);
+    settings.initial_ts = connection->created_at_ns;
+    settings.max_tx_udp_payload_size = H3_MAX_DATAGRAM_BYTES;
+    if (retried) {
+        settings.token = hd->token;
+        settings.tokenlen = hd->tokenlen;
+        settings.token_type = NGTCP2_TOKEN_TYPE_RETRY;
+    }
+    ngtcp2_transport_params_default(&params);
+    params.original_dcid = *original_dcid;
+    params.original_dcid_present = 1;
+    if (retried) {
+        params.retry_scid = hd->dcid;
+        params.retry_scid_present = 1;
+    }
+    params.initial_max_data = endpoint->max_buffer_bytes;
+    params.initial_max_stream_data_bidi_local = endpoint->max_body_bytes;
+    params.initial_max_stream_data_bidi_remote = endpoint->max_body_bytes;
+    params.initial_max_stream_data_uni = endpoint->max_header_bytes;
+    params.initial_max_streams_bidi = endpoint->max_streams;
+    params.initial_max_streams_uni = 3;
+    params.max_idle_timeout = endpoint->idle_timeout_ms * NGTCP2_MILLISECONDS;
+    params.active_connection_id_limit = 8;
+    rv = ngtcp2_conn_server_new(&connection->quic, &dcid, &scid, &path, hd->version,
+                                &callbacks, &settings, &params, NULL, connection);
+    if (rv != 0) goto failed;
+    if (gnutls_init(&connection->tls, GNUTLS_SERVER | GNUTLS_NO_TICKETS) != 0) goto failed;
+    connection->conn_ref.get_conn = h3_tls_get_conn;
+    connection->conn_ref.user_data = connection;
+    gnutls_session_set_ptr(connection->tls, &connection->conn_ref);
+    if (ngtcp2_crypto_gnutls_configure_server_session(connection->tls) != 0
+        || gnutls_priority_set_direct(connection->tls, "NORMAL:-VERS-ALL:+VERS-TLS1.3", &priority_error) != 0
+        || gnutls_credentials_set(connection->tls, GNUTLS_CRD_CERTIFICATE, endpoint->credentials) != 0) goto failed;
+    alpn.data = alpn_data;
+    alpn.size = 2;
+    if (gnutls_alpn_set_protocols(connection->tls, &alpn, 1, GNUTLS_ALPN_SERVER_PRECEDENCE) != 0) goto failed;
+    ngtcp2_conn_set_tls_native_handle(connection->quic, connection->tls);
+    connection->next = endpoint->connections;
+    endpoint->connections = connection;
+    endpoint->connection_count++;
+    endpoint->half_open_count++;
+    *result = connection;
+    return 0;
+failed:
+    if (connection->tls != NULL) gnutls_deinit(connection->tls);
+    if (connection->quic != NULL) ngtcp2_conn_del(connection->quic);
+    efree(connection);
+    return -1;
+}
+
+static void h3_string_wipe_release(zend_string *value)
+{
+    volatile unsigned char *p;
+    size_t i;
+    if (value == NULL) return;
+    p = (volatile unsigned char *)ZSTR_VAL(value);
+    for (i = 0; i < ZSTR_LEN(value); i++) p[i] = 0;
+    zend_string_release(value);
+}
+
+static inline h3_endpoint *h3_endpoint_from_obj(zend_object *obj)
+{
+    return (h3_endpoint *)((char *)obj - XtOffsetOf(h3_endpoint, std));
+}
+
+#define Z_H3_ENDPOINT_P(zv) h3_endpoint_from_obj(Z_OBJ_P((zv)))
+
+static zend_object *h3_endpoint_create_object(zend_class_entry *ce)
+{
+    h3_endpoint *endpoint = zend_object_alloc(sizeof(*endpoint), ce);
+    endpoint->credentials = NULL;
+    endpoint->max_connections = H3_DEFAULT_MAX_CONNECTIONS;
+    endpoint->max_half_open_connections = H3_DEFAULT_MAX_HALF_OPEN;
+    endpoint->max_streams = H3_DEFAULT_MAX_STREAMS;
+    endpoint->max_header_bytes = H3_DEFAULT_MAX_HEADER_BYTES;
+    endpoint->max_header_count = H3_DEFAULT_MAX_HEADER_COUNT;
+    endpoint->max_body_bytes = H3_DEFAULT_MAX_BODY_BYTES;
+    endpoint->max_buffer_bytes = H3_DEFAULT_MAX_BUFFER_BYTES;
+    endpoint->max_output_bytes = H3_DEFAULT_MAX_OUTPUT_BYTES;
+    endpoint->idle_timeout_ms = 30000;
+    endpoint->next_connection_id = 1;
+    zend_object_std_init(&endpoint->std, ce);
+    object_properties_init(&endpoint->std, ce);
+    endpoint->std.handlers = &h3_endpoint_handlers;
+    return &endpoint->std;
+}
+
+static void h3_connection_destroy(h3_connection *connection)
+{
+    h3_stream *stream = connection->streams;
+    if (connection->buffered_bytes <= connection->endpoint->total_buffered_bytes)
+        connection->endpoint->total_buffered_bytes -= connection->buffered_bytes;
+    while (stream != NULL) {
+        h3_stream *next = stream->next;
+        h3_stream_destroy(stream);
+        stream = next;
+    }
+    if (connection->http != NULL) nghttp3_conn_del(connection->http);
+    if (connection->quic != NULL) ngtcp2_conn_del(connection->quic);
+    if (connection->tls != NULL) gnutls_deinit(connection->tls);
+    efree(connection);
+}
+
+static void h3_endpoint_free_object(zend_object *obj)
+{
+    h3_endpoint *endpoint = h3_endpoint_from_obj(obj);
+    h3_connection *connection = endpoint->connections;
+    h3_output *output = endpoint->output_head;
+    h3_event *event = endpoint->event_head;
+    while (connection != NULL) {
+        h3_connection *next = connection->next;
+        h3_connection_destroy(connection);
+        connection = next;
+    }
+    while (output != NULL) {
+        h3_output *next = output->next;
+        efree(output->address);
+        efree(output->datagram);
+        efree(output);
+        output = next;
+    }
+    while (event != NULL) {
+        h3_event *next = event->next;
+        zval_ptr_dtor(&event->value);
+        efree(event);
+        event = next;
+    }
+    if (endpoint->credentials != NULL) {
+        gnutls_certificate_free_credentials(endpoint->credentials);
+        endpoint->credentials = NULL;
+    }
+    memset(endpoint->reset_secret, 0, sizeof(endpoint->reset_secret));
+    memset(endpoint->retry_secret, 0, sizeof(endpoint->retry_secret));
+    zend_object_std_dtor(&endpoint->std);
+}
+
+static zend_bool h3_read_limit(HashTable *options, const char *name, size_t name_len,
+                               size_t *value, size_t default_value, size_t minimum,
+                               size_t maximum)
+{
+    zval *item = zend_hash_str_find(options, name, name_len);
+    zend_long parsed;
+    if (item == NULL) {
+        *value = default_value;
+        return 1;
+    }
+    if (Z_TYPE_P(item) != IS_LONG) {
+        zend_value_error("HTTP/3 option '%s' must be an integer.", name);
+        return 0;
+    }
+    parsed = Z_LVAL_P(item);
+    if (parsed < 0 || (uint64_t)parsed < minimum || (uint64_t)parsed > maximum) {
+        zend_value_error("HTTP/3 option '%s' is outside the supported finite range.", name);
+        return 0;
+    }
+    *value = (size_t)parsed;
+    return 1;
+}
+
+static zend_bool h3_read_string(HashTable *options, const char *name, size_t name_len,
+                                zend_string **value, zend_bool required)
+{
+    zval *item = zend_hash_str_find(options, name, name_len);
+    if (item == NULL) {
+        if (required) {
+            zend_value_error("HTTP/3 option '%s' is required.", name);
+            return 0;
+        }
+        *value = NULL;
+        return 1;
+    }
+    if (Z_TYPE_P(item) != IS_STRING || Z_STRLEN_P(item) == 0
+        || memchr(Z_STRVAL_P(item), '\0', Z_STRLEN_P(item)) != NULL) {
+        zend_value_error("HTTP/3 option '%s' must be a non-empty string without NUL bytes.", name);
+        return 0;
+    }
+    *value = zend_string_copy(Z_STR_P(item));
+    return 1;
+}
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_h3_construct, 0, 0, 1)
+    ZEND_ARG_TYPE_INFO(0, options, IS_ARRAY, 0)
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_h3_receive, 0, 0, 3)
+    ZEND_ARG_TYPE_INFO(0, datagram, IS_STRING, 0)
+    ZEND_ARG_TYPE_INFO(0, remoteAddress, IS_STRING, 0)
+    ZEND_ARG_TYPE_INFO(0, localAddress, IS_STRING, 0)
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_h3_none, 0, 0, 0)
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_h3_close, 0, 0, 1)
+    ZEND_ARG_TYPE_INFO(0, connectionId, IS_LONG, 0)
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_h3_response, 0, 0, 5)
+    ZEND_ARG_TYPE_INFO(0, connectionId, IS_LONG, 0)
+    ZEND_ARG_TYPE_INFO(0, streamId, IS_LONG, 0)
+    ZEND_ARG_TYPE_INFO(0, status, IS_LONG, 0)
+    ZEND_ARG_TYPE_INFO(0, headers, IS_ARRAY, 0)
+    ZEND_ARG_TYPE_INFO(0, body, IS_STRING, 0)
+ZEND_END_ARG_INFO()
+
+PHP_METHOD(Http3Endpoint, receive)
+{
+    zend_string *datagram, *remote_text, *local_text;
+    h3_endpoint *endpoint = Z_H3_ENDPOINT_P(ZEND_THIS);
+    struct sockaddr_storage remote, local;
+    socklen_t remote_len, local_len;
+    h3_connection *connection;
+    ngtcp2_pkt_hd hd;
+    ngtcp2_version_cid version_cid;
+    ngtcp2_pkt_info pi;
+    ngtcp2_path path;
+    ngtcp2_cid original_dcid;
+    int rv;
+    zend_bool created = 0;
+    zend_bool retried = 0;
+    ZEND_PARSE_PARAMETERS_START(3, 3)
+        Z_PARAM_STR(datagram)
+        Z_PARAM_STR(remote_text)
+        Z_PARAM_STR(local_text)
+    ZEND_PARSE_PARAMETERS_END();
+    if (!endpoint->initialized) {
+        zend_throw_exception(spl_ce_LogicException, "HTTP/3 endpoint is not initialized.", 0);
+        RETURN_THROWS();
+    }
+    if (atomic_load(&h3_random_failed)) {
+        zend_throw_exception(spl_ce_RuntimeException, "The HTTP/3 cryptographic random source failed.", 0);
+        RETURN_THROWS();
+    }
+    if (ZSTR_LEN(datagram) == 0 || ZSTR_LEN(datagram) > H3_MAX_DATAGRAM_BYTES
+        || h3_parse_address(ZSTR_VAL(remote_text), ZSTR_LEN(remote_text), &remote, &remote_len) != 0
+        || h3_parse_address(ZSTR_VAL(local_text), ZSTR_LEN(local_text), &local, &local_len) != 0
+        || remote.ss_family != local.ss_family) {
+        zend_value_error("HTTP/3 datagram or endpoint address is invalid.");
+        RETURN_THROWS();
+    }
+    rv = ngtcp2_pkt_decode_version_cid(&version_cid,
+        (const uint8_t *)ZSTR_VAL(datagram), ZSTR_LEN(datagram), H3_QUIC_MAX_CID);
+    if (rv != 0 || version_cid.dcidlen == 0) RETURN_NULL();
+    connection = h3_find_connection(endpoint, &remote, remote_len,
+                                     version_cid.dcid, version_cid.dcidlen);
+    if (connection == NULL) {
+        rv = ngtcp2_accept(&hd, (const uint8_t *)ZSTR_VAL(datagram), ZSTR_LEN(datagram));
+        if (rv != 0 || hd.type != NGTCP2_PKT_INITIAL
+            || ZSTR_LEN(datagram) < H3_MIN_INITIAL_DATAGRAM_BYTES) RETURN_NULL();
+        original_dcid = hd.dcid;
+        if (hd.tokenlen != 0) {
+            if (ngtcp2_crypto_verify_retry_token(&original_dcid, hd.token, hd.tokenlen,
+                    endpoint->retry_secret, sizeof(endpoint->retry_secret), hd.version,
+                    (const ngtcp2_sockaddr *)&remote, remote_len, &hd.dcid,
+                    H3_RETRY_TOKEN_TTL_NS, h3_now_ns()) != 0) RETURN_NULL();
+            retried = 1;
+        }
+        if (h3_create_connection(endpoint, &hd, &remote, remote_len, &local, local_len,
+                                 &original_dcid, retried, &connection) != 0)
+            RETURN_NULL();
+        created = 1;
+    } else if (connection->local_len != local_len
+               || memcmp(&connection->local, &local, local_len) != 0) {
+        h3_close_connection(endpoint, connection, "local_path_changed");
+        RETURN_NULL();
+    }
+    memset(&path, 0, sizeof(path));
+    path.local.addr = (struct sockaddr *)&connection->local;
+    path.local.addrlen = connection->local_len;
+    path.remote.addr = (struct sockaddr *)&connection->remote;
+    path.remote.addrlen = connection->remote_len;
+    memset(&pi, 0, sizeof(pi));
+    rv = ngtcp2_conn_read_pkt(connection->quic, &path, &pi,
+                              (const uint8_t *)ZSTR_VAL(datagram), ZSTR_LEN(datagram), h3_now_ns());
+    if (rv == NGTCP2_ERR_RETRY) {
+        if (ngtcp2_accept(&hd, (const uint8_t *)ZSTR_VAL(datagram), ZSTR_LEN(datagram)) == 0
+            && hd.type == NGTCP2_PKT_INITIAL && hd.tokenlen == 0) {
+            h3_emit_retry(endpoint, &hd, &remote, remote_len, ZSTR_LEN(datagram));
+        }
+        h3_discard_connection(endpoint, connection);
+        RETURN_NULL();
+    }
+    if (rv == NGTCP2_ERR_DROP_CONN || (rv == NGTCP2_ERR_DISCARD_PKT && created)) {
+        h3_discard_connection(endpoint, connection);
+        RETURN_NULL();
+    }
+    if (created && rv != 0) {
+        h3_discard_connection(endpoint, connection);
+        RETURN_NULL();
+    }
+    if (rv != 0 && rv != NGTCP2_ERR_DISCARD_PKT) {
+        if (rv == NGTCP2_ERR_DRAINING || ngtcp2_err_is_fatal(rv)) {
+        connection->closing = 1;
+        }
+    }
+    h3_emit_packets(connection);
+    if (atomic_load(&h3_random_failed)) {
+        h3_close_connection(endpoint, connection, "cryptographic_random_failure");
+        zend_throw_exception(spl_ce_RuntimeException, "The HTTP/3 cryptographic random source failed.", 0);
+        RETURN_THROWS();
+    }
+    if (connection->closing) {
+        h3_close_connection(endpoint, connection, "protocol_or_output_error");
+    }
+    RETURN_NULL();
+}
+
+PHP_METHOD(Http3Endpoint, pollEvents)
+{
+    h3_endpoint *endpoint = Z_H3_ENDPOINT_P(ZEND_THIS);
+    h3_event *event;
+    ZEND_PARSE_PARAMETERS_NONE();
+    array_init(return_value);
+    while ((event = endpoint->event_head) != NULL) {
+        endpoint->event_head = event->next;
+        if (endpoint->event_head == NULL) endpoint->event_tail = NULL;
+        if (event->buffered_bytes <= endpoint->total_buffered_bytes)
+            endpoint->total_buffered_bytes -= event->buffered_bytes;
+        add_next_index_zval(return_value, &event->value);
+        efree(event);
+    }
+}
+
+PHP_METHOD(Http3Endpoint, drainOutput)
+{
+    h3_endpoint *endpoint = Z_H3_ENDPOINT_P(ZEND_THIS);
+    h3_output *output;
+    ZEND_PARSE_PARAMETERS_NONE();
+    if (atomic_load(&h3_random_failed)) {
+        zend_throw_exception(spl_ce_RuntimeException, "The HTTP/3 cryptographic random source failed.", 0);
+        RETURN_THROWS();
+    }
+    array_init(return_value);
+    while ((output = endpoint->output_head) != NULL) {
+        h3_connection *connection;
+        zval item;
+        endpoint->output_head = output->next;
+        if (endpoint->output_head == NULL) endpoint->output_tail = NULL;
+        endpoint->output_bytes -= output->datagram_len;
+        for (connection = endpoint->connections; connection != NULL; connection = connection->next) {
+            if (connection->id == output->connection_id
+                && connection->output_bytes >= output->datagram_len) {
+                connection->output_bytes -= output->datagram_len;
+                break;
+            }
+        }
+        array_init(&item);
+        add_assoc_stringl(&item, "address", output->address, output->address_len);
+        add_assoc_stringl(&item, "datagram", (char *)output->datagram, output->datagram_len);
+        add_next_index_zval(return_value, &item);
+        efree(output->address);
+        efree(output->datagram);
+        efree(output);
+    }
+}
+
+PHP_METHOD(Http3Endpoint, nextTimeout)
+{
+    h3_endpoint *endpoint = Z_H3_ENDPOINT_P(ZEND_THIS);
+    h3_connection *connection;
+    ngtcp2_tstamp nearest = UINT64_MAX;
+    uint64_t now = h3_now_ns();
+    ZEND_PARSE_PARAMETERS_NONE();
+    for (connection = endpoint->connections; connection != NULL; connection = connection->next) {
+        ngtcp2_tstamp expiry = ngtcp2_conn_get_expiry(connection->quic);
+        if (expiry < nearest) nearest = expiry;
+    }
+    if (nearest == UINT64_MAX) RETURN_NULL();
+    if (nearest <= now) RETURN_DOUBLE(0.0);
+    RETURN_DOUBLE((double)(nearest - now) / (double)NGTCP2_SECONDS);
+}
+
+PHP_METHOD(Http3Endpoint, handleTimeout)
+{
+    h3_endpoint *endpoint = Z_H3_ENDPOINT_P(ZEND_THIS);
+    h3_connection **link = &endpoint->connections;
+    ngtcp2_tstamp now = h3_now_ns();
+    ZEND_PARSE_PARAMETERS_NONE();
+    while (*link != NULL) {
+        h3_connection *connection = *link;
+        if (ngtcp2_conn_get_expiry(connection->quic) <= now
+            && ngtcp2_conn_handle_expiry(connection->quic, now) != 0) connection->closing = 1;
+        if (connection->closing) {
+            h3_event_enqueue(endpoint, "closed", connection, "timeout_or_output_limit");
+            *link = connection->next;
+            endpoint->connection_count--;
+            if (!connection->connected && endpoint->half_open_count > 0) endpoint->half_open_count--;
+            h3_connection_destroy(connection);
+        } else {
+            h3_emit_packets(connection);
+            link = &connection->next;
+        }
+    }
+}
+
+PHP_METHOD(Http3Endpoint, closeConnection)
+{
+    zend_long connection_id;
+    h3_endpoint *endpoint = Z_H3_ENDPOINT_P(ZEND_THIS);
+    h3_connection **link;
+    ZEND_PARSE_PARAMETERS_START(1, 1)
+        Z_PARAM_LONG(connection_id)
+    ZEND_PARSE_PARAMETERS_END();
+    for (link = &endpoint->connections; *link != NULL; link = &(*link)->next) {
+        h3_connection *connection = *link;
+        if (connection->id == (uint64_t)connection_id) {
+            h3_close_connection(endpoint, connection, "local_close");
+            RETURN_NULL();
+        }
+    }
+    zend_value_error("Unknown HTTP/3 connection id.");
+    RETURN_THROWS();
+}
+
+PHP_METHOD(Http3Endpoint, submitResponse)
+{
+    zend_long connection_id, stream_id, status;
+    HashTable *headers;
+    zend_string *body;
+    h3_endpoint *endpoint = Z_H3_ENDPOINT_P(ZEND_THIS);
+    h3_connection *connection;
+    h3_stream *stream;
+    nghttp3_nv *nva;
+    size_t nvlen = 1, field_count = 0, total_bytes = 0, index = 1;
+    zend_bool response_cl_seen = 0;
+    uint64_t response_cl = 0;
+    zend_string *status_value;
+    nghttp3_data_reader reader;
+    nghttp3_data_reader *reader_ptr = NULL;
+    int rv;
+    zend_string *key;
+    zval *value;
+    ZEND_PARSE_PARAMETERS_START(5, 5)
+        Z_PARAM_LONG(connection_id)
+        Z_PARAM_LONG(stream_id)
+        Z_PARAM_LONG(status)
+        Z_PARAM_ARRAY_HT(headers)
+        Z_PARAM_STR(body)
+    ZEND_PARSE_PARAMETERS_END();
+    if (status < 200 || status > 599 || stream_id < 0 || connection_id <= 0) {
+        zend_value_error("HTTP/3 response status or stream identifier is invalid.");
+        RETURN_THROWS();
+    }
+    connection = endpoint->connections;
+    while (connection != NULL && connection->id != (uint64_t)connection_id) connection = connection->next;
+    stream = connection != NULL ? h3_stream_find(connection, (int64_t)stream_id) : NULL;
+    if (connection == NULL || stream == NULL || !stream->complete || stream->response_submitted) {
+        zend_throw_exception(spl_ce_LogicException, "HTTP/3 request stream is unavailable for a response.", 0);
+        RETURN_THROWS();
+    }
+    if (ZSTR_LEN(body) > endpoint->max_body_bytes
+        || ZSTR_LEN(body) > endpoint->max_buffer_bytes - connection->buffered_bytes
+        || ZSTR_LEN(body) > H3_MAX_TOTAL_BUFFER_BYTES - endpoint->total_buffered_bytes) {
+        zend_value_error("HTTP/3 response body exceeds the configured buffer limit.");
+        RETURN_THROWS();
+    }
+    ZEND_HASH_FOREACH_STR_KEY_VAL(headers, key, value) {
+        zval *header_value;
+        if (key == NULL || ZSTR_LEN(key) > 256 || !h3_header_name_valid(key)) {
+            zend_value_error("HTTP/3 response header names must be non-empty regular field names.");
+            RETURN_THROWS();
+        }
+        if (Z_TYPE_P(value) != IS_STRING && Z_TYPE_P(value) != IS_ARRAY) {
+            zend_value_error("HTTP/3 response header values must be strings or lists of strings.");
+            RETURN_THROWS();
+        }
+        if (zend_string_equals_literal_ci(key, "connection")
+            || zend_string_equals_literal_ci(key, "proxy-connection")
+            || zend_string_equals_literal_ci(key, "keep-alive")
+            || zend_string_equals_literal_ci(key, "transfer-encoding")
+            || zend_string_equals_literal_ci(key, "upgrade")) {
+            zend_value_error("HTTP/3 response cannot contain connection-specific headers.");
+            RETURN_THROWS();
+        }
+        if (Z_TYPE_P(value) == IS_STRING) {
+            header_value = value;
+            if (!h3_header_value_valid(Z_STR_P(header_value))) {
+                zend_value_error("HTTP/3 response header value contains a forbidden control byte.");
+                RETURN_THROWS();
+            }
+            if (ZSTR_LEN(key) > endpoint->max_header_bytes - total_bytes
+                || ZSTR_LEN(Z_STR_P(header_value)) > endpoint->max_header_bytes - total_bytes - ZSTR_LEN(key)) {
+                zend_value_error("HTTP/3 response headers exceed the configured byte limit.");
+                RETURN_THROWS();
+            }
+            total_bytes += ZSTR_LEN(key) + ZSTR_LEN(Z_STR_P(header_value));
+            field_count++;
+            if (zend_string_equals_literal_ci(key, "content-length")) {
+                if (response_cl_seen || h3_parse_u64(ZSTR_VAL(Z_STR_P(header_value)), ZSTR_LEN(Z_STR_P(header_value)), &response_cl) != 0) {
+                    zend_value_error("HTTP/3 response Content-Length is invalid or duplicated.");
+                    RETURN_THROWS();
+                }
+                response_cl_seen = 1;
+            }
+            if (zend_string_equals_literal_ci(key, "te")
+                && zend_binary_strcasecmp(ZSTR_VAL(Z_STR_P(header_value)), ZSTR_LEN(Z_STR_P(header_value)), "trailers", 8) != 0) {
+                zend_value_error("HTTP/3 response TE may only contain trailers.");
+                RETURN_THROWS();
+            }
+        } else {
+            ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(value), header_value) {
+                if (Z_TYPE_P(header_value) != IS_STRING || !h3_header_value_valid(Z_STR_P(header_value))) {
+                    zend_value_error("HTTP/3 response header lists must contain safe strings.");
+                    RETURN_THROWS();
+                }
+                if (ZSTR_LEN(key) > endpoint->max_header_bytes - total_bytes
+                    || ZSTR_LEN(Z_STR_P(header_value)) > endpoint->max_header_bytes - total_bytes - ZSTR_LEN(key)) {
+                    zend_value_error("HTTP/3 response headers exceed the configured byte limit.");
+                    RETURN_THROWS();
+                }
+                total_bytes += ZSTR_LEN(key) + ZSTR_LEN(Z_STR_P(header_value));
+                field_count++;
+                if (zend_string_equals_literal_ci(key, "content-length")) {
+                    if (response_cl_seen || h3_parse_u64(ZSTR_VAL(Z_STR_P(header_value)), ZSTR_LEN(Z_STR_P(header_value)), &response_cl) != 0) {
+                        zend_value_error("HTTP/3 response Content-Length is invalid or duplicated.");
+                        RETURN_THROWS();
+                    }
+                    response_cl_seen = 1;
+                }
+            } ZEND_HASH_FOREACH_END();
+        }
+        if (field_count > endpoint->max_header_count || field_count >= SIZE_MAX - 1) {
+            zend_value_error("HTTP/3 response has too many header fields.");
+            RETURN_THROWS();
+        }
+        nvlen = field_count + 1;
+    } ZEND_HASH_FOREACH_END();
+    if (zend_string_equals_literal(stream->method, "HEAD") || status == 204 || status == 304) {
+        if (ZSTR_LEN(body) != 0 || (status == 204 && response_cl_seen)) {
+            zend_value_error("HTTP/3 response body or Content-Length is forbidden for this method/status.");
+            RETURN_THROWS();
+        }
+    } else if (response_cl_seen && response_cl != ZSTR_LEN(body)) {
+        zend_value_error("HTTP/3 response Content-Length does not match the body.");
+        RETURN_THROWS();
+    }
+    nva = ecalloc(nvlen, sizeof(*nva));
+    status_value = strpprintf(0, "%ld", status);
+    nva[0].name = (uint8_t *)":status";
+    nva[0].namelen = sizeof(":status") - 1;
+    nva[0].value = (uint8_t *)ZSTR_VAL(status_value);
+    nva[0].valuelen = ZSTR_LEN(status_value);
+    nva[0].flags = NGHTTP3_NV_FLAG_NONE;
+    ZEND_HASH_FOREACH_STR_KEY_VAL(headers, key, value) {
+        zval *header_value;
+        zend_string *lower = zend_string_init(ZSTR_VAL(key), ZSTR_LEN(key), 0);
+        size_t i;
+        for (i = 0; i < ZSTR_LEN(lower); i++) {
+            unsigned char ch = (unsigned char)ZSTR_VAL(lower)[i];
+            if (ch >= 'A' && ch <= 'Z') ZSTR_VAL(lower)[i] = (char)(ch + ('a' - 'A'));
+            else if (!(ch >= 'a' && ch <= 'z') && !(ch >= '0' && ch <= '9')
+                     && strchr("!#$%&'*+-.^_`|~", ch) == NULL) {
+                zend_string_release(lower);
+                efree(nva);
+                zend_string_release(status_value);
+                zend_value_error("HTTP/3 response header name contains an invalid byte.");
+                RETURN_THROWS();
+            }
+        }
+        if (zend_string_equals_literal(lower, "connection")
+            || zend_string_equals_literal(lower, "proxy-connection")
+            || zend_string_equals_literal(lower, "keep-alive")
+            || zend_string_equals_literal(lower, "transfer-encoding")
+            || zend_string_equals_literal(lower, "upgrade")) {
+            zend_string_release(lower);
+            efree(nva);
+            zend_string_release(status_value);
+            zend_value_error("HTTP/3 response cannot contain connection-specific headers.");
+            RETURN_THROWS();
+        }
+        if (Z_TYPE_P(value) == IS_STRING) {
+            header_value = value;
+            nva[index].name = (uint8_t *)ZSTR_VAL(lower);
+            nva[index].namelen = ZSTR_LEN(lower);
+            nva[index].value = (uint8_t *)Z_STRVAL_P(header_value);
+            nva[index].valuelen = Z_STRLEN_P(header_value);
+            nva[index++].flags = NGHTTP3_NV_FLAG_NONE;
+        } else {
+            ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(value), header_value) {
+                if (Z_TYPE_P(header_value) != IS_STRING) {
+                    zend_string_release(lower);
+                    efree(nva);
+                    zend_string_release(status_value);
+                    zend_value_error("HTTP/3 response header list items must be strings.");
+                    RETURN_THROWS();
+                }
+                nva[index].name = (uint8_t *)ZSTR_VAL(lower);
+                nva[index].namelen = ZSTR_LEN(lower);
+                nva[index].value = (uint8_t *)Z_STRVAL_P(header_value);
+                nva[index].valuelen = Z_STRLEN_P(header_value);
+                nva[index++].flags = NGHTTP3_NV_FLAG_NONE;
+            } ZEND_HASH_FOREACH_END();
+        }
+        zend_string_release(lower);
+    } ZEND_HASH_FOREACH_END();
+    if (ZSTR_LEN(body) > 0) {
+        stream->response_body = emalloc(ZSTR_LEN(body));
+        memcpy(stream->response_body, ZSTR_VAL(body), ZSTR_LEN(body));
+        stream->response_len = ZSTR_LEN(body);
+        connection->buffered_bytes += stream->response_len;
+        endpoint->total_buffered_bytes += stream->response_len;
+        stream->buffered_bytes += stream->response_len;
+        reader.read_data = h3_read_response_body;
+        reader_ptr = &reader;
+    }
+    rv = nghttp3_conn_submit_response(connection->http, stream->id, nva, nvlen, reader_ptr);
+    efree(nva);
+    zend_string_release(status_value);
+    if (rv != 0) {
+        if (stream->response_body != NULL) {
+            connection->buffered_bytes -= stream->response_len;
+            endpoint->total_buffered_bytes -= stream->response_len;
+            efree(stream->response_body);
+            stream->response_body = NULL;
+            stream->response_len = 0;
+        }
+        zend_throw_exception_ex(spl_ce_RuntimeException, 0, "Unable to submit HTTP/3 response: %s.", nghttp3_strerror(rv));
+        RETURN_THROWS();
+    }
+    stream->response_submitted = 1;
+    h3_emit_packets(connection);
+    if (connection->closing) {
+        h3_close_connection(endpoint, connection, "output_limit");
+        zend_throw_exception(spl_ce_RuntimeException, "HTTP/3 output limit closed the connection.", 0);
+        RETURN_THROWS();
+    }
+    RETURN_NULL();
+}
+
+PHP_METHOD(Http3Endpoint, __construct)
+{
+    HashTable *options;
+    h3_endpoint *endpoint = Z_H3_ENDPOINT_P(ZEND_THIS);
+    zend_string *certificate = NULL;
+    zend_string *private_key = NULL;
+    zend_string *password = NULL;
+    size_t idle_timeout_ms;
+    int rv;
+
+    ZEND_PARSE_PARAMETERS_START(1, 1)
+        Z_PARAM_ARRAY_HT(options)
+    ZEND_PARSE_PARAMETERS_END();
+
+    if (endpoint->initialized) {
+        zend_throw_exception(spl_ce_LogicException, "HTTP/3 endpoint is already initialized.", 0);
+        RETURN_THROWS();
+    }
+
+    if (!h3_read_string(options, "certificate", sizeof("certificate") - 1, &certificate, 1)
+        || !h3_read_string(options, "private_key", sizeof("private_key") - 1, &private_key, 0)
+        || !h3_read_string(options, "private_key_password", sizeof("private_key_password") - 1, &password, 0)) {
+        goto failed;
+    }
+
+    if (!h3_read_limit(options, "max_connections", sizeof("max_connections") - 1,
+                       &endpoint->max_connections, H3_DEFAULT_MAX_CONNECTIONS, 1, H3_MAX_CONNECTIONS)
+        || !h3_read_limit(options, "max_half_open_connections", sizeof("max_half_open_connections") - 1,
+                          &endpoint->max_half_open_connections, H3_DEFAULT_MAX_HALF_OPEN, 1, H3_MAX_CONNECTIONS)
+        || !h3_read_limit(options, "max_streams", sizeof("max_streams") - 1,
+                          &endpoint->max_streams, H3_DEFAULT_MAX_STREAMS, 1, H3_MAX_STREAMS)
+        || !h3_read_limit(options, "max_header_bytes", sizeof("max_header_bytes") - 1,
+                          &endpoint->max_header_bytes, H3_DEFAULT_MAX_HEADER_BYTES, 1024, H3_MAX_HEADER_BYTES)
+        || !h3_read_limit(options, "max_header_count", sizeof("max_header_count") - 1,
+                          &endpoint->max_header_count, H3_DEFAULT_MAX_HEADER_COUNT, 1, H3_MAX_HEADER_COUNT)
+        || !h3_read_limit(options, "max_body_bytes", sizeof("max_body_bytes") - 1,
+                          &endpoint->max_body_bytes, H3_DEFAULT_MAX_BODY_BYTES, 0, H3_MAX_BODY_BYTES)
+        || !h3_read_limit(options, "max_buffer_bytes", sizeof("max_buffer_bytes") - 1,
+                          &endpoint->max_buffer_bytes, H3_DEFAULT_MAX_BUFFER_BYTES, 1024, H3_MAX_BUFFER_BYTES)
+        || !h3_read_limit(options, "idle_timeout_ms", sizeof("idle_timeout_ms") - 1,
+                          &idle_timeout_ms, H3_DEFAULT_IDLE_TIMEOUT_MS, 1000, 24U * 60U * 60U * 1000U)
+        || !h3_read_limit(options, "max_output_bytes", sizeof("max_output_bytes") - 1,
+                          &endpoint->max_output_bytes, H3_DEFAULT_MAX_OUTPUT_BYTES, 1200, H3_MAX_OUTPUT_BYTES)) {
+        goto failed;
+    }
+    endpoint->idle_timeout_ms = (uint64_t)idle_timeout_ms;
+
+    if (gnutls_rnd(GNUTLS_RND_RANDOM, endpoint->reset_secret, sizeof(endpoint->reset_secret)) != 0) {
+        zend_throw_exception(spl_ce_RuntimeException, "Unable to initialize HTTP/3 reset-token secret.", 0);
+        goto failed;
+    }
+    if (gnutls_rnd(GNUTLS_RND_RANDOM, endpoint->retry_secret, sizeof(endpoint->retry_secret)) != 0) {
+        zend_throw_exception(spl_ce_RuntimeException, "Unable to initialize HTTP/3 retry-token secret.", 0);
+        goto failed;
+    }
+
+    if (endpoint->max_half_open_connections > endpoint->max_connections) {
+        zend_value_error("HTTP/3 max_half_open_connections cannot exceed max_connections.");
+        goto failed;
+    }
+
+    if (private_key == NULL) {
+        private_key = zend_string_copy(certificate);
+    }
+
+    rv = gnutls_certificate_allocate_credentials(&endpoint->credentials);
+    if (rv < 0) {
+        zend_throw_exception_ex(spl_ce_RuntimeException, 0,
+                                "Unable to allocate HTTP/3 TLS credentials: %s.", gnutls_strerror(rv));
+        goto failed;
+    }
+    rv = gnutls_certificate_set_x509_key_file2(
+        endpoint->credentials,
+        ZSTR_VAL(certificate),
+        ZSTR_VAL(private_key),
+        GNUTLS_X509_FMT_PEM,
+        password != NULL ? ZSTR_VAL(password) : NULL,
+        0
+    );
+    if (rv < 0) {
+        zend_throw_exception_ex(spl_ce_RuntimeException, 0,
+                                "Unable to load HTTP/3 PEM certificate and private key: %s.", gnutls_strerror(rv));
+        goto failed;
+    }
+
+    endpoint->initialized = 1;
+    zend_string_release(certificate);
+    zend_string_release(private_key);
+    if (password != NULL) {
+        h3_string_wipe_release(password);
+    }
+    RETURN_NULL();
+
+failed:
+    if (endpoint->credentials != NULL) {
+        gnutls_certificate_free_credentials(endpoint->credentials);
+        endpoint->credentials = NULL;
+    }
+    if (certificate != NULL) zend_string_release(certificate);
+    if (private_key != NULL) zend_string_release(private_key);
+    if (password != NULL) h3_string_wipe_release(password);
+    RETURN_THROWS();
+}
+
+static const zend_function_entry h3_endpoint_methods[] = {
+    PHP_ME(Http3Endpoint, __construct, arginfo_h3_construct, ZEND_ACC_PUBLIC)
+    PHP_ME(Http3Endpoint, receive, arginfo_h3_receive, ZEND_ACC_PUBLIC)
+    PHP_ME(Http3Endpoint, pollEvents, arginfo_h3_none, ZEND_ACC_PUBLIC)
+    PHP_ME(Http3Endpoint, drainOutput, arginfo_h3_none, ZEND_ACC_PUBLIC)
+    PHP_ME(Http3Endpoint, nextTimeout, arginfo_h3_none, ZEND_ACC_PUBLIC)
+    PHP_ME(Http3Endpoint, handleTimeout, arginfo_h3_none, ZEND_ACC_PUBLIC)
+    PHP_ME(Http3Endpoint, closeConnection, arginfo_h3_close, ZEND_ACC_PUBLIC)
+    PHP_ME(Http3Endpoint, submitResponse, arginfo_h3_response, ZEND_ACC_PUBLIC)
+    PHP_FE_END
+};
+
+static PHP_MINIT_FUNCTION(localzet_http3)
+{
+    zend_class_entry ce;
+    if (gnutls_global_init() < 0) {
+        return FAILURE;
+    }
+    INIT_NS_CLASS_ENTRY(ce, "Localzet\\Server\\Native", "Http3Endpoint", h3_endpoint_methods);
+    h3_endpoint_ce = zend_register_internal_class(&ce);
+    h3_endpoint_ce->create_object = h3_endpoint_create_object;
+    memcpy(&h3_endpoint_handlers, zend_get_std_object_handlers(), sizeof(zend_object_handlers));
+    h3_endpoint_handlers.offset = XtOffsetOf(h3_endpoint, std);
+    h3_endpoint_handlers.free_obj = h3_endpoint_free_object;
+    h3_endpoint_handlers.clone_obj = NULL;
+    return SUCCESS;
+}
+
+static PHP_MSHUTDOWN_FUNCTION(localzet_http3)
+{
+    gnutls_global_deinit();
+    return SUCCESS;
+}
+
+PHP_MINFO_FUNCTION(localzet_http3)
+{
+    php_info_print_table_start();
+    php_info_print_table_row(2, "Localzet HTTP/3 support", "enabled");
+    php_info_print_table_row(2, "QUIC backend", "ngtcp2");
+    php_info_print_table_row(2, "HTTP/3 backend", "nghttp3");
+    php_info_print_table_row(2, "TLS backend", "GnuTLS");
+    php_info_print_table_end();
+}
+
+zend_module_entry localzet_http3_module_entry = {
+    STANDARD_MODULE_HEADER,
+    "localzet_http3",
+    NULL,
+    PHP_MINIT(localzet_http3),
+    PHP_MSHUTDOWN(localzet_http3),
+    NULL,
+    NULL,
+    PHP_MINFO(localzet_http3),
+    PHP_LOCALZET_HTTP3_VERSION,
+    STANDARD_MODULE_PROPERTIES
+};
+
+#ifdef COMPILE_DL_LOCALZET_HTTP3
+# ifdef ZTS
+ZEND_TSRMLS_CACHE_DEFINE()
+# endif
+ZEND_GET_MODULE(localzet_http3)
+#endif

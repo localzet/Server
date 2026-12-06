@@ -1,0 +1,53 @@
+<?php
+
+declare(strict_types=1);
+
+/**
+ * @package     Localzet Server
+ * @link        https://github.com/localzet/Server
+ * @author      Ivan Zorin <creator@localzet.com>
+ * @copyright   Copyright © 2016-2026 Localzet Group. All rights reserved.
+ * @license     https://www.gnu.org/licenses/agpl-3.0 GNU Affero General Public License v3.0
+ */
+
+namespace Localzet\Server\Native;
+
+/** @phpstan-type Http3Event array<string, mixed> */
+final class Http3Endpoint
+{
+    /** @param array<string, int|string> $options */
+    public function __construct(array $options)
+    {
+    }
+
+    public function receive(string $datagram, string $remoteAddress, string $localAddress): void
+    {
+    }
+
+    /** @return list<array<string, mixed>> */
+    public function pollEvents(): array
+    {
+    }
+
+    /** @param array<string, string|list<string>> $headers */
+    public function submitResponse(int $connectionId, int $streamId, int $status, array $headers, string $body): void
+    {
+    }
+
+    /** @return list<array{address: string, datagram: string}> */
+    public function drainOutput(): array
+    {
+    }
+
+    public function nextTimeout(): ?float
+    {
+    }
+
+    public function handleTimeout(): void
+    {
+    }
+
+    public function closeConnection(int $connectionId): void
+    {
+    }
+}

@@ -14,7 +14,7 @@ namespace localzet\Server\Protocols;
 
 use localzet\Server\Connection\TcpConnection;
 
-final class Http2Request
+final class Http2Request implements HttpRequestInterface
 {
     public function __construct(
         private readonly TcpConnection $connection,
@@ -27,6 +27,46 @@ final class Http2Request
         public readonly array $trailers,
         public readonly string $body,
     ) {
+    }
+
+    public function getMethod(): string
+    {
+        return $this->method;
+    }
+
+    public function getScheme(): string
+    {
+        return $this->scheme;
+    }
+
+    public function getAuthority(): string
+    {
+        return $this->authority;
+    }
+
+    public function getPath(): string
+    {
+        return $this->path;
+    }
+
+    public function getHeaders(): array
+    {
+        return $this->headers;
+    }
+
+    public function getTrailers(): array
+    {
+        return $this->trailers;
+    }
+
+    public function getBody(): string
+    {
+        return $this->body;
+    }
+
+    public function getProtocolVersion(): string
+    {
+        return '2';
     }
 
     public function respond(int $status, array $headers = [], string $body = ''): bool

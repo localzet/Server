@@ -45,8 +45,6 @@ if (!$key || !$request || !$certificate
 ' "$TEST_DIR/server.pem" "$TEST_DIR/server.key"
 export LOCALZET_SSL_CERT="$TEST_DIR/server.pem"
 export LOCALZET_SSL_CERT_KEY="$TEST_DIR/server.key"
-export LOCALZET_SSL_ALPN_PROTOCOLS='http/1.1'
-
 php -d"extension=$EXTENSION" tests/ext_http2/live_server.php start >"$TEST_DIR/server-output.log" 2>&1 &
 SERVER_PID=$!
 READY=0
@@ -64,7 +62,7 @@ for _ in $(seq 1 100); do
 done
 if [[ "$READY" -ne 1 ]]; then
     cat "$TEST_DIR/server-output.log" >&2
-    echo 'The opt-in HTTP/2 TLS listener did not negotiate h2.' >&2
+    echo 'The unified HTTPS listener did not negotiate HTTP/2.' >&2
     exit 1
 fi
 

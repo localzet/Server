@@ -24,20 +24,20 @@ require dirname(__DIR__, 2) . '/vendor/autoload.php';
 
 use localzet\Server;
 use localzet\Server\Connection\TcpConnection;
-use localzet\Server\Protocols\Http2Request;
+use localzet\Server\Protocols\HttpRequestInterface;
 use localzet\Timer;
 
 Server::$pidFile = (string)getenv('LOCALZET_TEST_HTTP2_PID_FILE');
 Server::$statusFile = (string)getenv('LOCALZET_TEST_HTTP2_STATUS_FILE');
 Server::$logFile = (string)getenv('LOCALZET_TEST_HTTP2_LOG_FILE');
 
-$server = new Server('h2://127.0.0.1:' . (int)getenv('LOCALZET_TEST_HTTP2_PORT'));
+$server = new Server('https://127.0.0.1:' . (int)getenv('LOCALZET_TEST_HTTP2_PORT'));
 $server->name = 'integration-http2';
 $server->count = 1;
-$server->onMessage = static function (TcpConnection $connection, Http2Request $request): void {
-    if ($request->path === '/close' || $request->path === '/end') {
+$server->onHttpRequest = static function (HttpRequestInterface $request, TcpConnection $connection): void {
+    if ($request->getPath() === '/close' || $request->getPath() === '/end') {
         $request->respond(200, ['content-type' => 'application/octet-stream'], str_repeat('z', 512 * 1024));
-        if ($request->path === '/close') {
+        if ($request->getPath() === '/close') {
             $connection->close();
         } else {
             $connection->end();
@@ -45,9 +45,9 @@ $server->onMessage = static function (TcpConnection $connection, Http2Request $r
         return;
     }
 
-    $status = $request->path === '/first' ? 201 : 202;
-    $respond = static fn () => $request->respond($status, ['content-type' => 'text/plain'], $request->path);
-    if ($request->path === '/first') {
+    $status = $request->getPath() === '/first' ? 201 : 202;
+    $respond = static fn () => $request->respond($status, ['content-type' => 'text/plain'], $request->getPath());
+    if ($request->getPath() === '/first') {
         Timer::add(0.1, $respond, [], false);
         return;
     }

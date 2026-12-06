@@ -388,6 +388,12 @@ static int h2_on_header(nghttp2_session *session, const nghttp2_frame *frame,
         h2_reset_stream(owner, stream, NGHTTP2_PROTOCOL_ERROR);
         return 0;
     }
+    if (name_len == 2 && memcmp(name, "te", 2) == 0
+        && (stream->in_trailers || value_len != 8
+            || !h2_ascii_equal_ignore_case((const char *)value, "trailers", 8))) {
+        h2_reset_stream(owner, stream, NGHTTP2_PROTOCOL_ERROR);
+        return 0;
+    }
     if (stream->in_trailers && name_len == 14 && memcmp(name, "content-length", 14) == 0) {
         h2_reset_stream(owner, stream, NGHTTP2_PROTOCOL_ERROR);
         return 0;
@@ -566,6 +572,11 @@ static int h2_forbidden_header(const char *name, size_t length)
         if (strlen(forbidden[i]) == length && memcmp(name, forbidden[i], length) == 0) return 1;
     }
     return 0;
+}
+
+static int h2_is_te_header(const char *name, size_t length)
+{
+    return length == 2 && memcmp(name, "te", 2) == 0;
 }
 
 static int h2_valid_header_value(const char *value, size_t length)
@@ -849,7 +860,7 @@ PHP_METHOD(Http2Session, submitResponse)
         RETURN_THROWS();
     }
     ZEND_HASH_FOREACH_KEY_VAL(headers, numeric_key, key, value) {
-        if (key == NULL || !h2_valid_header_name(ZSTR_VAL(key), ZSTR_LEN(key)) || h2_forbidden_header(ZSTR_VAL(key), ZSTR_LEN(key))) {
+        if (key == NULL || !h2_valid_header_name(ZSTR_VAL(key), ZSTR_LEN(key)) || h2_forbidden_header(ZSTR_VAL(key), ZSTR_LEN(key)) || h2_is_te_header(ZSTR_VAL(key), ZSTR_LEN(key))) {
             zend_value_error("Invalid or forbidden HTTP/2 response header name.");
             RETURN_THROWS();
         }
@@ -910,7 +921,7 @@ PHP_METHOD(Http2Session, submitResponse)
     nva = count == 0 ? NULL : ecalloc(count, sizeof(*nva));
     ZEND_HASH_FOREACH_STR_KEY_VAL(headers, key, value) {
         zval *header_value;
-        if (key == NULL || !h2_valid_header_name(ZSTR_VAL(key), ZSTR_LEN(key)) || h2_forbidden_header(ZSTR_VAL(key), ZSTR_LEN(key))) {
+        if (key == NULL || !h2_valid_header_name(ZSTR_VAL(key), ZSTR_LEN(key)) || h2_forbidden_header(ZSTR_VAL(key), ZSTR_LEN(key)) || h2_is_te_header(ZSTR_VAL(key), ZSTR_LEN(key))) {
             if (nva != NULL) efree(nva);
             zend_value_error("Invalid or forbidden HTTP/2 response header name.");
             RETURN_THROWS();

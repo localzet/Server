@@ -1,0 +1,89 @@
+# Localzet Server HTTP/3 native extension
+
+Copyright © 2016-2026 Localzet Group. All rights reserved.
+
+This optional PHP extension adds HTTP/3 over QUIC to the same `https://` listener that serves HTTP/1.1 and HTTP/2. It does not expose a separate application listener scheme. ngtcp2 handles QUIC, nghttp3 handles HTTP/3 and QPACK, and GnuTLS provides TLS 1.3. The extension requires PHP 8.1 or later.
+
+When `localzet_http3` is loaded, `Server` binds TCP and UDP sockets to the same address and port. HTTPS clients negotiate HTTP/2 or HTTP/1.1 over TLS; HTTP/3 uses QUIC on the UDP socket. The server advertises `Alt-Svc` on HTTPS responses so capable clients can discover HTTP/3 and fall back to TCP-based HTTP when UDP is unavailable. The first request may use HTTP/2 or HTTP/1.1 while a client learns the alternative service.
+
+```php
+$server = new localzet\Server('https://0.0.0.0:443', [
+    'ssl' => [
+        'local_cert' => '/etc/ssl/local/fullchain.pem',
+        'local_pk' => '/etc/ssl/local/private.key',
+    ],
+]);
+$server->count = 4;
+```
+
+One worker owns QUIC connection state and reads HTTP/3 datagrams; the remaining workers continue to accept HTTPS/TCP connections. Specific and wildcard IP binds are supported. If `ssl.SNI_server_certs` is configured, automatic HTTP/3 is disabled because this extension currently loads one certificate for the endpoint.
+
+## Build
+
+Install PHP development headers, `phpize`, a C compiler, pkg-config, and development packages for ngtcp2 1.11.0 or later, ngtcp2's GnuTLS crypto backend 1.11.0 or later, nghttp3 1.8.0 or later, and GnuTLS 3.8.0 or later. The verified build used Debian trixie with ngtcp2 1.11, nghttp3 1.8, GnuTLS 3.8.9, and PHP 8.5.
+
+From this directory, build and install the opt-in module:
+
+```sh
+phpize
+./configure --enable-localzet-http3
+make
+make install
+```
+
+Enable `localzet_http3` in the target PHP configuration. The extension is not required for HTTP/1.x, HTTP/2, or plaintext HTTP and is not built by Composer. On `http://` listeners, HTTP/1.1 remains the default; with `localzet_http2` loaded, clients can also use cleartext HTTP/2 prior knowledge (h2c). HTTP/3 always uses TLS 1.3 over QUIC and is available only through `https://`.
+
+## Endpoint API
+
+```php
+$endpoint = new Localzet\Server\Native\Http3Endpoint([
+    'certificate' => '/path/to/fullchain.pem',
+    'private_key' => '/path/to/private-key.pem', // optional; defaults to certificate
+    'private_key_password' => '...',              // optional
+]);
+
+$endpoint->receive($datagram, $remoteAddress, $localAddress);
+$events = $endpoint->pollEvents();
+$endpoint->submitResponse($connectionId, $streamId, 200, ['content-type' => 'text/plain'], 'ok');
+$outbound = $endpoint->drainOutput();
+$timeout = $endpoint->nextTimeout();
+$endpoint->handleTimeout();
+$endpoint->closeConnection($connectionId);
+```
+
+Addresses use `IPv4:port` or `[IPv6]:port`. `receive()` needs both remote and local socket addresses so ngtcp2 can keep the packet path. `drainOutput()` returns the full queued batch as `address` and `datagram` items. Callers should drain before accepting another batch; the configured cap applies to the whole endpoint queue.
+
+`pollEvents()` returns an ordered list. A completed handshake produces `connected`. A completed request produces `request` with `connection_id`, `stream_id`, `method`, `scheme`, `authority`, `path`, `headers`, `trailers`, `body`, and `remote_address`. Header and trailer values are lists of strings. A connection teardown produces `closed` with its identifier, peer address, and reason. `nextTimeout()` returns seconds relative to the current monotonic time or `null` when no session timer is pending.
+
+`submitResponse()` accepts one final status from 200 through 599, an associative header map (string values or lists of strings), and a buffered body string. Responses retain their body storage until nghttp3 reports stream closure. Request bodies are also buffered before a request event is emitted.
+
+## Limits
+
+All limits are finite and can be overridden using positive integer options (except `max_body_bytes`, which may be zero).
+
+| Option | Default | Hard maximum / scope |
+| --- | ---: | --- |
+| `max_connections` | 1024 | 8192 endpoint connections |
+| `max_half_open_connections` | 128 | cannot exceed `max_connections` |
+| `max_streams` | 100 | 10,000 client bidirectional stream IDs per connection lifetime |
+| `max_header_bytes` | 16 KiB | 1 MiB per request |
+| `max_header_count` | 100 | 4096 fields per request |
+| `max_body_bytes` | 1 MiB | 64 MiB per request or response |
+| `max_buffer_bytes` | 8 MiB | 128 MiB per connection; endpoint also has a 128 MiB aggregate body/header ceiling |
+| `idle_timeout_ms` | 30,000 | 24 hours |
+| `max_output_bytes` | 1 MiB | 1 MiB aggregate pending endpoint output |
+
+The QUIC library enforces packet anti-amplification before address validation. If ngtcp2 requests address validation, the endpoint sends a stateless Retry with a token bound to the peer address and valid for 10 minutes. A fresh random endpoint secret signs these tokens and is cleared when the endpoint is destroyed. Incoming packets are associated with a connection by destination Connection ID and peer address. Half-open and total connection counts cap endpoint state. HTTP/3 QPACK dynamic table capacity and blocked streams are set to zero. Invalid or oversized protocol input is rejected without letting a parse error escape as a PHP exception from the native callback.
+
+## Supported scope and limits
+
+- One worker handles HTTP/3 on each `https://` listener because QUIC connection state belongs to one process. Other configured workers continue handling TCP-based HTTP on that listener.
+- TLS is restricted to TLS 1.3 with ALPN `h3`; session resumption and 0-RTT are not supported.
+- Request and response bodies are buffered. Streaming bodies are not implemented.
+- Client address or port migration is not supported. Datagrams from an unknown peer path are dropped; reconnect from the original path if the peer address changes.
+- HTTP/3 does not provide address migration, 0-RTT, gRPC, WebTransport, or WebSocket-over-HTTP/3. HTTPS responses advertise `Alt-Svc` automatically when this extension is active, unless the listener uses `ssl.SNI_server_certs`.
+- Application callbacks receive `Http3Request`/`Http3Connection` for HTTP/3 and the existing HTTP/1.1 or HTTP/2 request types for TCP connections. The listener and port are shared, but response objects remain specific to the negotiated HTTP version.
+
+## Verification
+
+The native build and local curl HTTP/3 POST round trip were verified in Debian trixie using TLS 1.3 and ALPN `h3`. `tests/ext_http3/build-and-test.sh` builds both native HTTP extensions and verifies HTTP/1.1, HTTP/2, and HTTP/3 through one HTTPS listener, h2c and HTTP/1.1 through one plaintext listener, shared TCP/UDP port binding, multi-worker TCP handling with a single QUIC worker, TLS configuration, concurrent progress while a client slowly reads a 1 MiB response, a burst of 640 HTTP/3 requests in batches of 64 with up to 16 concurrent transfers, packet loss/reordering/corruption recovery, Retry-token validation, CID routing, Initial packet limits, malformed packets, idle cleanup, and anti-amplification limits. `tests/ext_http3/fuzz-nghttp3.sh` builds nghttp3 v1.12.0 from the pinned upstream commit `8e3523d04bec12cc1fbfd6018d2dc0ef4210148d` with AFL++ instrumentation, AddressSanitizer, and UndefinedBehaviorSanitizer, then mutates HTTP/3 frame and static-QPACK inputs with the zero-capacity dynamic table used by this server. It requires `afl++`, Git, Autotools, libtool, `libclang-rt-dev`, `pkg-config`, and a C toolchain; set `HTTP3_FUZZ_SECONDS` to change the default 120-second run. This parser-level harness does not fuzz encrypted QUIC packets, TLS handshakes, callback glue in the PHP extension, or the full connection lifecycle. CI runs a 60-second coverage-guided parser smoke and preserves fuzz artifacts on failure. `tests/ext_http3/build-abi.sh` builds the extension and runs lifecycle/malformed-input smoke checks without requiring an HTTP/3-capable curl. The native extension and integration scenarios are also built and executed with UndefinedBehaviorSanitizer. These checks provide interoperability, flow-control regression, selected packet mutation, parser fuzzing, and short parallel-burst evidence; they do not by themselves establish production readiness or broad cross-platform behavior.

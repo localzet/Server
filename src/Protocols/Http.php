@@ -103,6 +103,20 @@ class Http implements ProtocolInterface
             throw new \InvalidArgumentException('HTTP requires TcpConnection.');
         }
 
+        if ($connection->transport === 'tcp'
+            && extension_loaded('localzet_http2')
+            && class_exists(\Localzet\Server\Native\Http2Session::class)) {
+            $preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+            if (strlen($buffer) < strlen($preface) && str_starts_with($preface, $buffer)) {
+                return 0;
+            }
+            if (str_starts_with($buffer, $preface)) {
+                $connection->context->localzetHttp2PriorKnowledge = true;
+                $connection->protocol = Http2::class;
+                return Http2::input($buffer, $connection);
+            }
+        }
+
         $negotiatedProtocol = $connection->getTlsNegotiatedProtocol();
         if ($negotiatedProtocol !== null && $negotiatedProtocol !== 'http/1.1') {
             $connection->destroy();
@@ -278,6 +292,13 @@ class Http implements ProtocolInterface
             $response = new Response(200, ['Content-Type' => 'text/html; charset=utf-8'], $body);
         } else {
             $response = $data;
+        }
+
+        $altSvc = $connection->server?->getHttp3AltSvcHeader();
+        if ($response->getStatusCode() >= 200
+            && $altSvc !== null
+            && $response->getHeader('Alt-Svc') === null) {
+            $response->withHeader('Alt-Svc', $altSvc);
         }
 
         if ($connection->headers) {
