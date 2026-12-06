@@ -237,6 +237,24 @@ ok(
     && $incrementalRequest->getTrailers() === ['x-trace' => 'done'],
     'HTTP request exposes protocol-neutral metadata contract'
 );
+$unifiedHttpRequest = null;
+$legacyHttpMessageDispatched = false;
+$unifiedHttpResponseAccepted = false;
+$httpHandlerServer = new Server();
+$httpHandlerServer->onHttpRequest = static function (\localzet\Server\Protocols\HttpRequestInterface $request) use (&$unifiedHttpRequest, &$unifiedHttpResponseAccepted): void {
+    $unifiedHttpRequest = $request;
+    $unifiedHttpResponseAccepted = $request->respond(204);
+};
+$httpHandlerServer->onMessage = static function () use (&$legacyHttpMessageDispatched): void {
+    $legacyHttpMessageDispatched = true;
+};
+$httpHandlerServer->dispatchMessage($chunkedConnection, $incrementalRequest);
+ok(
+    $unifiedHttpRequest === $incrementalRequest
+    && $unifiedHttpResponseAccepted
+    && !$legacyHttpMessageDispatched,
+    'shared HTTP callback responds without changing legacy callback behavior'
+);
 $incrementalRequest->destroy();
 $chunkedConnection->destroy();
 fclose($chunkedPeer);

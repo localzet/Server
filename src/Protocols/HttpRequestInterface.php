@@ -32,4 +32,7 @@ interface HttpRequestInterface
     public function getBody(): string;
 
     public function getProtocolVersion(): string;
+
+    /** @param array<string, string|list<string>> $headers */
+    public function respond(int $status, array $headers = [], string $body = ''): bool;
 }

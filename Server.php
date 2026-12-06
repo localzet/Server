@@ -261,6 +261,9 @@ class Server
     /** Выполняется при получении application message. @var ?callable */
     public $onMessage = null;
 
+    /** Handles complete HTTP requests from HTTP/1.1, HTTP/2 and HTTP/3. @var ?callable */
+    public $onHttpRequest = null;
+
     /** Выполняется, когда соединение закрывается/другой конец присылает FIN. @var ?callable */
     public $onClose = null;
 
@@ -922,6 +925,11 @@ class Server
         $this->activeDispatches[$connectionId] = $connection;
 
         try {
+            if ($message instanceof \localzet\Server\Protocols\HttpRequestInterface && $this->onHttpRequest !== null) {
+                ($this->onHttpRequest)($message);
+                return;
+            }
+
             if ($this->onMessage !== null) {
                 ($this->onMessage)($connection, $message);
             }

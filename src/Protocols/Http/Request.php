@@ -311,6 +311,11 @@ class Request implements Stringable, \localzet\Server\Protocols\HttpRequestInter
         return $this->protocolVersion();
     }
 
+    public function respond(int $status, array $headers = [], string $body = ''): bool
+    {
+        return $this->connection?->send(new \localzet\Server\Protocols\Http\Response($status, $headers, $body)) ?? false;
+    }
+
     public function rawBuffer(): string
     {
         return $this->buffer;
