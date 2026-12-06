@@ -226,6 +226,17 @@ ok(
     && $incrementalRequest->trailer('x-trace') === 'done',
     'HTTP chunked incremental body and trailers decode'
 );
+ok(
+    $incrementalRequest instanceof \localzet\Server\Protocols\HttpRequestInterface
+    && $incrementalRequest->getMethod() === 'POST'
+    && $incrementalRequest->getScheme() === 'http'
+    && $incrementalRequest->getAuthority() === 'example.test'
+    && $incrementalRequest->getPath() === '/incremental'
+    && $incrementalRequest->getProtocolVersion() === '1.1'
+    && $incrementalRequest->getBody() === 'xy' . str_repeat('x', 64)
+    && $incrementalRequest->getTrailers() === ['x-trace' => 'done'],
+    'HTTP request exposes protocol-neutral metadata contract'
+);
 $incrementalRequest->destroy();
 $chunkedConnection->destroy();
 fclose($chunkedPeer);

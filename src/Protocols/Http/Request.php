@@ -40,7 +40,7 @@ use Stringable;
  * реализации экземпляры Request не переиспользуются между соединениями, поэтому
  * connection/context невозможно случайно "перетащить" в соседний Fiber/request.
  */
-class Request implements Stringable
+class Request implements Stringable, \localzet\Server\Protocols\HttpRequestInterface
 {
     public const MAX_CACHE_STRING_LENGTH = 4096;
     public const MAX_CACHE_SIZE = 256;
@@ -269,6 +269,46 @@ class Request implements Stringable
     {
         $pos = strpos($this->buffer, "\r\n\r\n");
         return $pos === false ? '' : substr($this->buffer, $pos + 4);
+    }
+
+    public function getMethod(): string
+    {
+        return $this->method();
+    }
+
+    public function getScheme(): string
+    {
+        return $this->connection?->transport === 'ssl' ? 'https' : 'http';
+    }
+
+    public function getAuthority(): string
+    {
+        return $this->host() ?? '';
+    }
+
+    public function getPath(): string
+    {
+        return $this->path();
+    }
+
+    public function getHeaders(): array
+    {
+        return $this->header();
+    }
+
+    public function getTrailers(): array
+    {
+        return $this->chunkTrailers ?? [];
+    }
+
+    public function getBody(): string
+    {
+        return $this->rawBody();
+    }
+
+    public function getProtocolVersion(): string
+    {
+        return $this->protocolVersion();
     }
 
     public function rawBuffer(): string
