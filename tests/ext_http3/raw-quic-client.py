@@ -153,6 +153,12 @@ async def run_streaming(address, trace):
         assert await asyncio.wait_for(reader.read(), 5) == b"delayed-fin"
         print("NATIVE_RAW_QUIC_FIN_AFTER_ACK=ok")
 
+        # Проверяем пустой FIN отдельно от теста буферизованных потоков.
+        reader, writer = await client.create_stream()
+        writer.write_eof()
+        assert await asyncio.wait_for(reader.read(), 5) == b""
+        print("NATIVE_RAW_QUIC_EMPTY_STREAMING_FIN=ok")
+
         # RESET_STREAM сервера; код ошибки относится только к этому потоку.
         _, writer = await client.create_stream()
         reset_id = writer.get_extra_info("stream_id")

@@ -134,7 +134,9 @@ while (hrtime(true) < $deadline) {
                 continue;
             }
             if ($event['fin'] && $event['bidirectional']) {
-                if ($event['data'] === 'reset-write') {
+                if ($event['offset'] === 0 && $event['data'] === '') {
+                    $endpoint->finishStream($event['connection_id'], $event['stream_id']);
+                } elseif ($event['data'] === 'reset-write') {
                     $endpoint->resetStream($event['connection_id'], $event['stream_id'], 42);
                 } elseif ($event['data'] === 'late-fin') {
                     $lateFin[$event['connection_id'] . ':' . $event['stream_id']] = true;

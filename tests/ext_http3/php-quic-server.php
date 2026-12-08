@@ -34,6 +34,7 @@ $engine->onConnection = static function (QuicConnection $connection) use ($trace
         if (!$stream->isBidirectional() || $stream->isLocallyInitiated() || $stream->read(1) !== '') {
             throw new RuntimeException('Unexpected incoming stream state.');
         }
+        file_put_contents($trace, "open {$stream->getId()}\n", FILE_APPEND);
         $pending = '';
         $pump = static function (QuicStream $stream) use (&$pending, $trace): void {
             if (!$stream->canSend()) {
