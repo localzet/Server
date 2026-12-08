@@ -92,7 +92,7 @@ class AsyncUdpConnection extends ConnectionInterface implements JsonSerializable
         $this->contextOption = $contextOption;
         $this->eventLoop = $eventLoop;
         $this->context = new stdClass();
-        $this->id = spl_object_id($this);
+        $this->id = self::nextConnectionId();
         self::$statistics['connection_count']++;
     }
 

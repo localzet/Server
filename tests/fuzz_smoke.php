@@ -15,7 +15,9 @@ spl_autoload_register(static function (string $class) use ($root): void {
     $prefix = 'localzet\\Server\\';
     if (str_starts_with($class, $prefix)) {
         $file = $root . '/src/' . str_replace('\\', '/', substr($class, strlen($prefix))) . '.php';
-        if (is_file($file)) require_once $file;
+        if (is_file($file)) {
+            require_once $file;
+        }
     }
 });
 require_once $root . '/Helpers.php';
@@ -43,11 +45,13 @@ for ($i = 0; $i < 3000; $i++) {
     }
     try {
         $result = Http::input($buffer, $conn);
-        if ($result < 0 || $result > $conn->maxPackageSize) {
-            throw new RuntimeException('HTTP parser returned invalid frame length.');
-        }
     } catch (Throwable) {
-        // Invalid wire input is expected.
+        // Некорректный вход может быть отвергнут самим парсером.
+        continue;
+    }
+    // Проверка инварианта находится вне catch: её ошибка должна завершить тест.
+    if ($result < 0 || $result > $conn->maxPackageSize) {
+        throw new RuntimeException('HTTP parser returned invalid frame length.');
     }
 }
 

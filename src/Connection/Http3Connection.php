@@ -42,7 +42,8 @@ final class Http3Connection extends ConnectionInterface implements JsonSerializa
         private readonly string $localAddress,
         Server $server,
     ) {
-        $this->id = $connectionId;
+        // Нативный идентификатор действует только внутри одного QUIC endpoint-а.
+        $this->id = self::nextConnectionId();
         $this->server = $server;
         $this->eventLoop = Server::$globalEvent;
         $this->protocol = Http3::class;
@@ -52,6 +53,17 @@ final class Http3Connection extends ConnectionInterface implements JsonSerializa
         self::$statistics['connection_count']++;
         self::$statistics['connection_total']++;
         $server->connections[$this->id] = $this;
+    }
+
+    /**
+     * Возвращает идентификатор соединения внутри нативного QUIC endpoint-а.
+     * Публичный id принадлежит общему пространству идентификаторов Server.
+     *
+     * @internal
+     */
+    public function getNativeConnectionId(): int
+    {
+        return $this->connectionId;
     }
 
     /**

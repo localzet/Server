@@ -27,7 +27,7 @@ final class Http3
     private const MAX_DATAGRAM_BYTES = 65535;
     private const MAX_OUTPUT_QUEUE_BYTES = 1024 * 1024;
 
-    /** @var array<int,array{endpoint:Http3Endpoint,socket:resource,local_address:string,timer:int,queue:list<array{address:string,datagram:string}>,queue_bytes:int,writable:bool}> */
+    /** @var array<int,array{endpoint:Http3Endpoint,socket:resource,local_address:string,connections:array<int,Http3Connection>,timer:int,queue:list<array{address:string,datagram:string}>,queue_bytes:int,writable:bool}> */
     private static array $states = [];
 
     /**
@@ -43,6 +43,35 @@ final class Http3
     }
 
     /**
+     * Проверяет, может ли нативный QUIC endpoint соблюдать заданную TLS-политику.
+     * Пока перенос параметров OpenSSL в GnuTLS не реализован, неизвестные
+     * параметры запрещают автоматическое включение HTTP/3. Отсутствие
+     * проверки клиентского сертификата нельзя считать эквивалентом mTLS.
+     *
+     * @param array<string,mixed> $options Параметры TLS listener-а.
+     */
+    public static function supportsTlsOptions(array $options): bool
+    {
+        foreach ($options as $name => $value) {
+            if (in_array($name, ['local_cert', 'local_pk', 'passphrase', 'alpn_protocols'], true)) {
+                continue;
+            }
+            if (in_array($name, ['verify_peer', 'verify_peer_name', 'allow_self_signed', 'capture_peer_cert', 'capture_peer_cert_chain'], true)
+                && $value === false) {
+                continue;
+            }
+            if ($name === 'disable_compression' && $value === true) {
+                continue;
+            }
+            if ($name === 'SNI_server_certs' && ($value === [] || $value === null)) {
+                continue;
+            }
+            return false;
+        }
+        return true;
+    }
+
+    /**
      * Validate the TLS files required by an HTTP/3 listener.
      *
      * @param array<string,mixed> $options Stream context SSL options.
@@ -50,6 +79,9 @@ final class Http3
      */
     public static function validateTlsOptions(array $options): void
     {
+        if (!self::supportsTlsOptions($options)) {
+            throw new InvalidArgumentException('The native HTTP/3 endpoint cannot enforce the configured TLS policy.');
+        }
         $certificate = $options['local_cert'] ?? null;
         $privateKey = $options['local_pk'] ?? $certificate;
         if (!is_string($certificate) || $certificate === '' || !is_file($certificate) || !is_readable($certificate)) {
@@ -108,6 +140,8 @@ final class Http3
             'endpoint' => $endpoint,
             'socket' => $socket,
             'local_address' => $localAddress,
+            // Сопоставление нативных идентификаторов с объектами только этого endpoint-а.
+            'connections' => [],
             'timer' => 0,
             'queue' => [],
             'queue_bytes' => 0,
@@ -244,6 +278,8 @@ final class Http3
             return;
         }
         $state = & self::$states[spl_object_id($server)];
+        // События запросов, уже находящиеся в очереди, не должны воскресить закрытое соединение.
+        unset($state['connections'][$connectionId]);
         $state['endpoint']->closeConnection($connectionId);
         self::flushOutput($server);
     }
@@ -260,7 +296,7 @@ final class Http3
         foreach (array_values($server->connections) as $connection) {
             if ($connection instanceof Http3Connection) {
                 try {
-                    self::closeConnection($server, $connection->id);
+                    self::closeConnection($server, $connection->getNativeConnectionId());
                 } catch (\ValueError) {
                     // The native endpoint may already have expired this connection.
                 } catch (Throwable $e) {
@@ -290,8 +326,13 @@ final class Http3
      */
     private static function processEvents(Server $server): void
     {
-        $state = & self::$states[spl_object_id($server)];
+        $id = spl_object_id($server);
+        $state = & self::$states[$id];
         foreach ($state['endpoint']->pollEvents() as $event) {
+            // Пользовательский обработчик может остановить listener во время обработки пакета.
+            if (!isset(self::$states[$id])) {
+                return;
+            }
             $type = $event['type'] ?? '';
             $connectionId = (int)($event['connection_id'] ?? 0);
             if ($connectionId <= 0) {
@@ -299,7 +340,7 @@ final class Http3
             }
 
             if ($type === 'connected') {
-                if (!isset($server->connections[$connectionId])) {
+                if (!isset($state['connections'][$connectionId])) {
                     $connection = self::connection($server, $event, $connectionId);
                     if ($server->onConnect !== null) {
                         try {
@@ -314,7 +355,8 @@ final class Http3
             }
 
             if ($type === 'closed') {
-                $connection = $server->connections[$connectionId] ?? null;
+                $connection = $state['connections'][$connectionId] ?? null;
+                unset($state['connections'][$connectionId]);
                 if ($connection instanceof Http3Connection) {
                     $connection->nativeClosed();
                 }
@@ -325,7 +367,12 @@ final class Http3
                 continue;
             }
 
-            $connection = $server->connections[$connectionId] ?? self::connection($server, $event, $connectionId);
+            // Событие connected предшествует запросам. После закрытия старые
+            // события запросов больше не передаются приложению.
+            $connection = $state['connections'][$connectionId] ?? null;
+            if ($connection === null) {
+                continue;
+            }
             ConnectionInterface::$statistics['total_request']++;
             $server->dispatchMessage($connection, new Http3Request(
                 $connection,
@@ -358,6 +405,7 @@ final class Http3
             $server,
         );
         $connection->onError = $server->onError;
+        self::$states[spl_object_id($server)]['connections'][$connectionId] = $connection;
         return $connection;
     }
 
@@ -406,7 +454,7 @@ final class Http3
      *
      * @param Server $server Listener that owns the endpoint.
      * @param resource $socket Bound UDP listener socket.
-     * @param array{endpoint:Http3Endpoint,socket:resource,local_address:string,timer:int,queue:list<array{address:string,datagram:string}>,queue_bytes:int,writable:bool} $state Mutable endpoint state.
+     * @param array{endpoint:Http3Endpoint,socket:resource,local_address:string,connections:array<int,Http3Connection>,timer:int,queue:list<array{address:string,datagram:string}>,queue_bytes:int,writable:bool} $state Mutable endpoint state.
      * @return bool Whether the entire queue was sent.
      */
     private static function sendQueuedDatagrams(Server $server, $socket, array &$state): bool
@@ -438,7 +486,7 @@ final class Http3
      *
      * @param Server $server Listener that owns the endpoint.
      * @param resource $socket Bound UDP listener socket.
-     * @param array{endpoint:Http3Endpoint,socket:resource,local_address:string,timer:int,queue:list<array{address:string,datagram:string}>,queue_bytes:int,writable:bool} $state Mutable endpoint state.
+     * @param array{endpoint:Http3Endpoint,socket:resource,local_address:string,connections:array<int,Http3Connection>,timer:int,queue:list<array{address:string,datagram:string}>,queue_bytes:int,writable:bool} $state Mutable endpoint state.
      * @return void
      */
     private static function watchWritable(Server $server, $socket, array &$state): void

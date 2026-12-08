@@ -673,8 +673,8 @@ class Server
         } elseif ($this->socketScheme === 'https'
             && $this->protocol === Http::class
             && extension_loaded('localzet_http3')
-            && !empty($sslOptions['SNI_server_certs'])) {
-            self::log('HTTP/3 is disabled for this HTTPS listener because the native endpoint does not support ssl.SNI_server_certs.');
+            && !Http3::supportsTlsOptions($sslOptions)) {
+            self::log('HTTP/3 is disabled for this HTTPS listener because its TLS policy is not supported by the native endpoint.');
         }
     }
 
@@ -927,10 +927,7 @@ class Server
         try {
             if ($message instanceof \localzet\Server\Protocols\HttpRequestInterface && $this->onHttpRequest !== null) {
                 ($this->onHttpRequest)($message, $connection);
-                return;
-            }
-
-            if ($this->onMessage !== null) {
+            } elseif ($this->onMessage !== null) {
                 ($this->onMessage)($connection, $message);
             }
         } finally {
@@ -1392,10 +1389,7 @@ class Server
             || !class_exists(\Localzet\Server\Native\Http3Endpoint::class)) {
             return false;
         }
-        $sslOptions = is_resource($this->socketContext)
-            ? (stream_context_get_options($this->socketContext)['ssl'] ?? [])
-            : [];
-        return empty($sslOptions['SNI_server_certs']);
+        return Http3::supportsTlsOptions($this->sslOptions());
     }
 
     private function usesHttp3Endpoint(): bool

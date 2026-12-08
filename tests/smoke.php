@@ -63,6 +63,16 @@ final class BatchSmokeProtocol implements ProtocolInterface
     }
 }
 
+final class WorkerPolicySmokeServer extends Server
+{
+    public array $recycleReasons = [];
+
+    protected function requestWorkerRecycle(string $reason): void
+    {
+        $this->recycleReasons[] = $reason;
+    }
+}
+
 final class PidFileSmokeServer extends Server
 {
     public static function readPidForTest(string $file): int
@@ -113,6 +123,32 @@ function connectionPair(): array
     }
     return $pair;
 }
+
+// Совместимость TLS проверяется и без установленного нативного расширения.
+$http3 = \localzet\Server\Protocols\Http3::class;
+ok($http3::supportsTlsOptions(['local_cert' => 'cert.pem', 'verify_peer' => false]), 'HTTP/3 accepts basic TLS policy');
+foreach ([['verify_peer' => true], ['peer_fingerprint' => 'fingerprint'], ['cafile' => 'ca.pem'], ['ciphers' => 'custom'], ['SNI_server_certs' => ['example.test' => 'cert.pem']], ['unknown_policy' => true]] as $policy) {
+    ok(!$http3::supportsTlsOptions($policy), 'HTTP/3 rejects unsupported TLS policy: ' . array_key_first($policy));
+}
+
+// TCP и QUIC могут иметь одинаковые внутренние идентификаторы, но не общий id.
+[$identitySocket, $identityPeer] = connectionPair();
+$identityServer = new Server();
+$identityTcp = new TcpConnection(new Select(), $identitySocket, '127.0.0.1:12345');
+$identityTcp->server = $identityServer;
+$identityServer->connections[$identityTcp->id] = $identityTcp;
+$identityQuic = new \localzet\Server\Connection\Http3Connection($identityTcp->id, '127.0.0.1:12346', '127.0.0.1:443', $identityServer);
+ok(
+    $identityQuic->getNativeConnectionId() === $identityTcp->id
+    && $identityQuic->id !== $identityTcp->id
+    && $identityServer->connections[$identityTcp->id] === $identityTcp
+    && $identityServer->connections[$identityQuic->id] === $identityQuic,
+    'TCP and QUIC use unique public connection IDs'
+);
+$identityQuic->nativeClosed();
+ok($identityServer->connections === [$identityTcp->id => $identityTcp], 'QUIC close preserves TCP registry entry');
+$identityTcp->destroy();
+fclose($identityPeer);
 
 [$batchServer, $batchPeer] = connectionPair();
 $batchConnection = new TcpConnection(new Select(), $batchServer, '127.0.0.1:12345');
@@ -241,7 +277,8 @@ $unifiedHttpRequest = null;
 $unifiedHttpConnection = null;
 $legacyHttpMessageDispatched = false;
 $unifiedHttpResponseAccepted = false;
-$httpHandlerServer = new Server();
+$httpHandlerServer = new WorkerPolicySmokeServer();
+$httpHandlerServer->maxRequests = 1;
 $httpHandlerServer->onHttpRequest = static function (\localzet\Server\Protocols\HttpRequestInterface $request, \localzet\Server\Connection\ConnectionInterface $connection) use (&$unifiedHttpRequest, &$unifiedHttpConnection, &$unifiedHttpResponseAccepted): void {
     $unifiedHttpRequest = $request;
     $unifiedHttpConnection = $connection;
@@ -258,6 +295,7 @@ ok(
     && !$legacyHttpMessageDispatched,
     'shared HTTP callback responds without changing legacy callback behavior'
 );
+ok($httpHandlerServer->recycleReasons === ['max_requests'], 'shared HTTP callback enforces worker request limit');
 $incrementalRequest->destroy();
 $chunkedConnection->destroy();
 fclose($chunkedPeer);

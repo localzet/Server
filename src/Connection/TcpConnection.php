@@ -75,8 +75,6 @@ class TcpConnection extends ConnectionInterface implements JsonSerializable
     /** Все активные TCP connections текущего процесса. */
     public static array $connections = [];
 
-    protected static int $idRecorder = 1;
-
     public int $id;
     public ?Server $server = null;
     public string $transport = 'tcp';
@@ -1021,15 +1019,6 @@ class TcpConnection extends ConnectionInterface implements JsonSerializable
             return [$address, 0];
         }
         return [substr($address, 0, $pos), (int)substr($address, $pos + 1)];
-    }
-
-    protected static function nextConnectionId(): int
-    {
-        $id = self::$idRecorder++;
-        if (self::$idRecorder === PHP_INT_MAX) {
-            self::$idRecorder = 1;
-        }
-        return $id;
     }
 
     public function jsonSerialize(): array
