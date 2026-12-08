@@ -80,6 +80,55 @@ transportOk(is_resource($udpSocket), 'server UDP peer does not own listening soc
 $client->close();
 fclose($udpSocket);
 
+// Заполняем буфер ОС до EAGAIN: проверка не зависит от скорости сети.
+$sourcePair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+$destinationPair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+if ($sourcePair === false || $destinationPair === false) {
+    throw new RuntimeException('Unable to create raw relay socket pairs.');
+}
+[$sourceSocket, $sourcePeer] = $sourcePair;
+[$destinationSocket, $destinationPeer] = $destinationPair;
+$relayLoop = new Select();
+$source = new TcpConnection($relayLoop, $sourceSocket);
+$destination = new TcpConnection($relayLoop, $destinationSocket);
+$destination->maxSendBufferSize = 1024;
+stream_set_blocking($destinationPeer, false);
+$prefill = 0;
+for ($i = 0; $i < 4096; $i++) {
+    $n = fwrite($destinationSocket, str_repeat('x', 8192));
+    if ($n === false || $n === 0) {
+        break;
+    }
+    $prefill += $n;
+}
+transportOk($prefill > 0 && $i < 4096, 'destination kernel send buffer is saturated');
+\localzet\Server\Transport\RawStreamRelay::attach($source, $destination);
+$payload = str_repeat('0123456789abcdef', 512);
+transportOk(fwrite($sourcePeer, $payload) === strlen($payload), 'source has more bytes than destination queue limit');
+$source->baseRead($sourceSocket);
+transportOk($source->bytesRead === 1024 && $destination->getSendBufferQueueSize() === 1024, 'raw relay reads only available send queue capacity');
+$source->baseRead($sourceSocket);
+transportOk($source->bytesRead === 1024, 'raw relay pauses before overflow');
+$discarded = 0;
+while (($chunk = fread($destinationPeer, 65536)) !== false && $chunk !== '') {
+    $discarded += strlen($chunk);
+}
+transportOk($discarded === $prefill, 'test drains saturated kernel buffer');
+$forwarded = '';
+for ($i = 0; $i < 100 && strlen($forwarded) < strlen($payload); $i++) {
+    $destination->baseWrite($destinationSocket);
+    $source->baseRead($sourceSocket);
+    while (($chunk = fread($destinationPeer, 65536)) !== false && $chunk !== '') {
+        $forwarded .= $chunk;
+    }
+    transportOk($destination->getSendBufferQueueSize() <= 1024, 'raw relay queue remains bounded');
+}
+transportOk($forwarded === $payload && $source->getStatus() === TcpConnection::STATUS_ESTABLISHED && $destination->getStatus() === TcpConnection::STATUS_ESTABLISHED, 'raw relay resumes and preserves every byte under backpressure');
+$source->destroy();
+$destination->destroy();
+fclose($sourcePeer);
+fclose($destinationPeer);
+
 // QUIC output использует общую ограниченную очередь UDP-датаграмм.
 $queue = new \localzet\Server\Transport\DatagramOutputQueue(5, 3);
 $packetA = ['address' => '127.0.0.1:10001', 'datagram' => 'abc'];

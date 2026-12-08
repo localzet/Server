@@ -31,6 +31,7 @@ namespace localzet\Server\Proxy;
 use localzet\Server;
 use localzet\Server\Connection\AsyncTcpConnection;
 use localzet\Server\Connection\TcpConnection;
+use localzet\Server\Transport\RawStreamRelay;
 use Throwable;
 
 /**
@@ -133,20 +134,8 @@ final class TcpProxy
 
             // Не используем TcpConnection::pipe(): helper намеренно заменяет
             // onClose, а proxy должен сохранить cleanup и пользовательские hooks.
-            $forward = static function (TcpConnection $source, TcpConnection $destination, mixed $data): void {
-                // После установления upstream соединения потеря блока исключает
-                // продолжение проксирования и повторную отправку на другой upstream.
-                if ($destination->send($data, true) === false) {
-                    $destination->destroy();
-                    $source->destroy();
-                }
-            };
-            $client->onMessage = static fn (TcpConnection $source, mixed $data) => $forward($source, $backend, $data);
-            $backend->onMessage = static fn (AsyncTcpConnection $source, mixed $data) => $forward($source, $client, $data);
-            $backend->onBufferFull = static fn () => $client->pauseRecv();
-            $backend->onBufferDrain = static fn () => $client->resumeRecv();
-            $client->onBufferFull = static fn () => $backend->pauseRecv();
-            $client->onBufferDrain = static fn () => $backend->resumeRecv();
+            RawStreamRelay::attach($client, $backend);
+            RawStreamRelay::attach($backend, $client);
             $client->resumeRecv();
         };
         $backend->onError = function (AsyncTcpConnection $backend) use ($client, $upstream, $excluded, $release, &$connected): void {
