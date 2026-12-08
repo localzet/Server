@@ -290,8 +290,20 @@ class TcpConnection extends ConnectionInterface implements JsonSerializable
                 self::$statistics['bytes_written'] += $written;
                 $this->touchActivity();
             }
+            // Если хвост не помещается, часть сообщения уже могла уйти в сеть.
+            // Повторная отправка целого сообщения на том же потоке исказит framing.
+            if (strlen($data) - $written > $this->maxSendBufferSize) {
+                if ($written > 0) {
+                    $this->status = self::STATUS_CLOSING;
+                }
+                $this->rejectSendBufferOverflow();
+                if ($written > 0 && $this->status === self::STATUS_CLOSING) {
+                    $this->destroy();
+                }
+                return $this->finalizeProtocolSend(false, $closeAfterProtocolSend && $written === 0);
+            }
             return $this->finalizeProtocolSend(
-                $this->bufferData(substr($data, max(0, $written))),
+                $this->bufferData(substr($data, $written)),
                 $closeAfterProtocolSend
             );
         }
@@ -338,7 +350,16 @@ class TcpConnection extends ConnectionInterface implements JsonSerializable
         }
 
         if ($data !== null && $data !== '') {
-            $this->send($data, $raw);
+            $socket = $this->socket;
+            if ($this->send($data, $raw) === false) {
+                if ($this->socket === $socket) {
+                    $this->destroy();
+                }
+                return;
+            }
+        }
+        if ($this->status === self::STATUS_CLOSED) {
+            return;
         }
         if ($this->hasPendingHttp2Output()) {
             $this->context->localzetHttp2DeferredClose = 'close';
@@ -376,7 +397,16 @@ class TcpConnection extends ConnectionInterface implements JsonSerializable
         }
 
         if ($data !== null) {
-            $this->send($data, $raw);
+            $socket = $this->socket;
+            if ($this->send($data, $raw) === false) {
+                if ($this->socket === $socket) {
+                    $this->destroy();
+                }
+                return;
+            }
+        }
+        if ($this->status === self::STATUS_CLOSED) {
+            return;
         }
 
         if ($this->hasPendingHttp2Output()) {
@@ -684,7 +714,14 @@ class TcpConnection extends ConnectionInterface implements JsonSerializable
     /** Связывает source -> destination с backpressure. */
     public function pipe(self $destination): void
     {
-        $this->onMessage = static fn (self $source, mixed $data) => $destination->send($data);
+        $this->onMessage = static function (self $source, mixed $data) use ($destination): void {
+            // Отказ в постановке очередного блока нельзя игнорировать: следующие
+            // байты уже не образуют исходный непрерывный поток.
+            if ($destination->send($data) === false) {
+                $destination->destroy();
+                $source->destroy();
+            }
+        };
         $this->onClose = static fn () => $destination->close();
         $destination->onBufferFull = fn () => $this->pauseRecv();
         $destination->onBufferDrain = fn () => $this->resumeRecv();
@@ -855,9 +892,8 @@ class TcpConnection extends ConnectionInterface implements JsonSerializable
 
     protected function bufferData(string $data): ?bool
     {
-        if (strlen($this->sendBuffer) + strlen($data) > $this->maxSendBufferSize) {
-            self::$statistics['send_fail']++;
-            $this->emitError(3, 'Send buffer exceeded maxSendBufferSize.');
+        if (strlen($data) > $this->maxSendBufferSize - strlen($this->sendBuffer)) {
+            $this->rejectSendBufferOverflow();
             return false;
         }
 
@@ -875,6 +911,13 @@ class TcpConnection extends ConnectionInterface implements JsonSerializable
             }
         }
         return null;
+    }
+
+    /** Сохраняет прежний код ошибки переполнения для пользовательских callbacks. */
+    private function rejectSendBufferOverflow(): void
+    {
+        self::$statistics['send_fail']++;
+        $this->emitError(3, 'Send buffer exceeded maxSendBufferSize.');
     }
 
     protected function armFrameTimer(): void

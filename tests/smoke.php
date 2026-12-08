@@ -63,6 +63,14 @@ final class BatchSmokeProtocol implements ProtocolInterface
     }
 }
 
+final class BufferedTcpSmokeConnection extends TcpConnection
+{
+    public function queueForTest(string $data): ?bool
+    {
+        return $this->bufferData($data);
+    }
+}
+
 final class WorkerPolicySmokeServer extends Server
 {
     public array $recycleReasons = [];
@@ -123,6 +131,60 @@ function connectionPair(): array
     }
     return $pair;
 }
+
+// Проверяем частичную запись в реальный неблокирующий сокет без читающего peer-а.
+foreach (['send', 'close', 'end'] as $method) {
+    [$limitedSocket, $limitedPeer] = connectionPair();
+    $limitedConnection = new TcpConnection(new Select(), $limitedSocket);
+    $limitedConnection->maxSendBufferSize = 1024;
+    if (function_exists('socket_import_stream')) {
+        $nativeSocket = socket_import_stream($limitedSocket);
+        if ($nativeSocket !== false) {
+            socket_set_option($nativeSocket, SOL_SOCKET, SO_SNDBUF, 4096);
+        }
+    }
+    $overflowErrors = [];
+    $overflowCloses = 0;
+    $limitedConnection->onError = static function (TcpConnection $connection, int $code) use (&$overflowErrors): void {
+        $overflowErrors[] = $code;
+        // Reentrant send из onError не может дописать данные к обрезанному сообщению.
+        ok($connection->send('unexpected', true) === false, 'partial write prevents reentrant send');
+    };
+    $limitedConnection->onClose = static function () use (&$overflowCloses): void {
+        $overflowCloses++;
+    };
+    $largePayload = str_repeat('x', 4 * 1024 * 1024);
+    $result = $limitedConnection->$method($largePayload, true);
+    ok($limitedConnection->bytesWritten > 0 && $limitedConnection->bytesWritten < strlen($largePayload), "$method exercises a real partial socket write");
+    ok($limitedConnection->getStatus() === TcpConnection::STATUS_CLOSED && $overflowCloses === 1 && $overflowErrors === [3], "$method aborts the connection after partial overflow");
+    ok($method !== 'send' || $result === false, 'partial overflow reports send failure');
+    fclose($limitedPeer);
+}
+
+// Отказ до записи новых байтов оставляет ранее принятый буфер целым.
+[$queuedSocket, $queuedPeer] = connectionPair();
+$queuedConnection = new BufferedTcpSmokeConnection(new Select(), $queuedSocket);
+$queuedConnection->maxSendBufferSize = 4;
+ok($queuedConnection->queueForTest('abc') === null, 'queue accepts initial data');
+ok($queuedConnection->send('xx', true) === false && $queuedConnection->getStatus() === TcpConnection::STATUS_ESTABLISHED, 'queue overflow before writing is recoverable');
+ok($queuedConnection->getSendBufferQueueSize() === 3 && $queuedConnection->send('d', true) === null, 'queue preserves prior bytes after rejected block');
+$queuedConnection->baseWrite($queuedSocket);
+ok(fread($queuedPeer, 4) === 'abcd', 'queue sends the original ordered bytes');
+$queuedConnection->destroy();
+fclose($queuedPeer);
+
+// Pipe не продолжает передачу после отклонения уже прочитанного блока.
+[$sourceSocket, $sourcePeer] = connectionPair();
+[$destinationSocket, $destinationPeer] = connectionPair();
+$pipeSource = new TcpConnection(new Select(), $sourceSocket);
+$pipeDestination = new BufferedTcpSmokeConnection(new Select(), $destinationSocket);
+$pipeDestination->maxSendBufferSize = 4;
+$pipeDestination->queueForTest('abc');
+$pipeSource->pipe($pipeDestination);
+($pipeSource->onMessage)($pipeSource, 'xx');
+ok($pipeSource->getStatus() === TcpConnection::STATUS_CLOSED && $pipeDestination->getStatus() === TcpConnection::STATUS_CLOSED, 'pipe aborts both endpoints after rejected data');
+fclose($sourcePeer);
+fclose($destinationPeer);
 
 // Совместимость TLS проверяется и без установленного нативного расширения.
 $http3 = \localzet\Server\Protocols\Http3::class;
