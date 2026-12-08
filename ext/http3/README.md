@@ -157,3 +157,7 @@ The raw native client supports opt-in `client_migration=1`. `migrateLocalAddress
 #### Asynchronous QuicClient migration
 
 Enable `client_migration=1` and call `$client->migrate('192.168.1.15', 0)` after establishment (port 0 lets the OS select a port). True means validation started. Callback `onMigration(QuicConnection $connection, string $candidateAddress, bool $success)` reports the result; getLocalAddress() is already updated on success. At most two sockets, one native deadline and bounded FIFO. Retired-path packets are discarded instead of rerouted. PMTU/ICMP options apply per socket; timers and watchers are released on close. Disabled by default. Server address, IP family and TLS identity remain unchanged.
+
+#### Native endpoint routing index
+
+Active locally issued CIDs and internal connection IDs use separate hash tables (expected O(1) lookup instead of a linear list scan). Initial DCIDs use a separate HMAC-SHA256 key over the original UDP tuple and DCID with an endpoint secret, so peer-controlled Initial aliases cannot overwrite locally issued CIDs. Initial aliases never authorize rebinding. Address and migration-policy checks remain; ngtcp2 authenticates packets. Routes are registered on creation/issuance and removed on retirement and teardown, including failed handshakes. Native Http3Endpoint/QuicEndpoint `getRoutingStats()` returns connections, active_cids, initial_aliases without disclosing keys. Timer and drain iteration still traverse connections; no performance measurement or multi-worker routing is claimed.

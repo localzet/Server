@@ -39,6 +39,11 @@ final class Http3Endpoint
     {
     }
 
+    /** @return array{connections:int,active_cids:int,initial_aliases:int} */
+    public function getRoutingStats(): array
+    {
+    }
+
     public function beginDrain(): void
     {
     }
@@ -183,6 +188,11 @@ final class QuicEndpoint
     }
 
     public function abortConnection(int $connectionId, int $applicationErrorCode = 0): void
+    {
+    }
+
+    /** @return array{connections:int,active_cids:int,initial_aliases:int} */
+    public function getRoutingStats(): array
     {
     }
 
