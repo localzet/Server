@@ -107,6 +107,18 @@ async def run_streaming(address, trace):
         reader, writer = await client.create_stream()
         payload = bytes(range(256)) * 512
         writer.write(payload[:16384])
+        if os.getenv("LOCALZET_QUIC_MANUAL_CREDIT"):
+            for _ in range(250):
+                await asyncio.sleep(0.02)
+                events = [json.loads(line) for line in Path(trace).read_text().splitlines()]
+                if sum(e["length"] for e in events) == 4096:
+                    break
+            else:
+                raise AssertionError("manual credit did not stop at initial window")
+            await asyncio.sleep(0.25)
+            events = [json.loads(line) for line in Path(trace).read_text().splitlines()]
+            assert sum(e["length"] for e in events) == 4096, "pollEvents returned credit before consumeStream"
+            Path(trace + ".release").touch()
         # Не отправляем FIN до подтверждения доставки нескольких окон.
         for _ in range(250):
             await asyncio.sleep(0.02)
@@ -182,6 +194,8 @@ async def run_streaming(address, trace):
     print("NATIVE_RAW_QUIC_STREAM_CANCELLATION=ok")
     print("NATIVE_RAW_QUIC_INCREMENTAL_RECEIVE=ok bytes=131072 window=4096")
     print("NATIVE_RAW_QUIC_INCREMENTAL_WRITE=ok bytes=131072 buffer=4096")
+    if os.getenv("LOCALZET_QUIC_MANUAL_CREDIT"):
+        print("NATIVE_RAW_QUIC_EXPLICIT_RECEIVE_CREDIT=ok window=4096")
 
 
 scenario = run_streaming if os.getenv("LOCALZET_QUIC_STREAMING") else run

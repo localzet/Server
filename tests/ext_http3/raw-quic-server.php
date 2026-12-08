@@ -11,6 +11,7 @@ $options = [
     'alpn' => 'localzet-raw-test/1',
     'max_body_bytes' => getenv('LOCALZET_QUIC_STREAMING') ? 4096 : 1024 * 1024,
     'streaming_receive' => getenv('LOCALZET_QUIC_STREAMING') ? 1 : 0,
+    'manual_receive_credit' => getenv('LOCALZET_QUIC_MANUAL_CREDIT') ? 1 : 0,
     'max_streams' => 32,
 ];
 foreach (['', 'h3', 'h3-29', str_repeat('a', 256)] as $invalid) {
@@ -54,6 +55,9 @@ $pump = static function (int $connectionId, int $streamId) use ($endpoint, &$dow
         $endpoint->finishStream($connectionId, $streamId);
     }
 };
+$heldCredits = [];
+$manualCredit = (bool)getenv('LOCALZET_QUIC_MANUAL_CREDIT');
+$checkedCredit = false;
 $deadline = hrtime(true) + 60_000_000_000;
 while (hrtime(true) < $deadline) {
     $read = [$socket];
@@ -70,6 +74,13 @@ while (hrtime(true) < $deadline) {
     if (($timeout = $endpoint->nextTimeout()) !== null && $timeout <= 0.0) {
         $endpoint->handleTimeout();
     }
+    clearstatcache(true, $trace . '.release');
+    if ($manualCredit && is_file($trace . '.release')) {
+        foreach ($heldCredits as [$connectionId, $streamId, $bytes]) {
+            $endpoint->consumeStream($connectionId, $streamId, $bytes);
+        }
+        $heldCredits = [];
+    }
     foreach ($endpoint->pollEvents() as $event) {
         if ($event['type'] === 'stream_reset' || $event['type'] === 'stream_closed') {
             if ($event['type'] === 'stream_reset' && $event['error_code'] === 55) {
@@ -82,6 +93,26 @@ while (hrtime(true) < $deadline) {
             continue;
         }
         if ($event['type'] === 'stream_data') {
+            if ($manualCredit && $event['data'] !== '') {
+                $connectionId = $event['connection_id'];
+                $streamId = $event['stream_id'];
+                $bytes = strlen($event['data']);
+                if (!$checkedCredit) {
+                    try {
+                        $endpoint->consumeStream($connectionId, $streamId, 4097);
+                        throw new RuntimeException('Excess receive credit was accepted.');
+                    } catch (ValueError) {
+                    }
+                    $checkedCredit = true;
+                }
+                if (!is_file($trace . '.release')) {
+                    $heldCredits[] = [$connectionId, $streamId, $bytes];
+                } else {
+                    $first = intdiv($bytes, 2);
+                    $endpoint->consumeStream($connectionId, $streamId, $first);
+                    $endpoint->consumeStream($connectionId, $streamId, $bytes - $first);
+                }
+            }
             // Отмечаем каждую порцию отдельно: клиент проверяет offset и FIN.
             file_put_contents($trace, json_encode([
                 'id' => $event['stream_id'],
