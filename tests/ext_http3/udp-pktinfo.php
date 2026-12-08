@@ -62,14 +62,18 @@ function testPacketInfo(bool $ipv6): void
                     pktinfoCheck(QuicEndpoint::sendUdpPacketFrom($server, $peer, $payload, $destination, $interface)
                         === strlen($payload), 'Source-selected UDP output failed.');
                     pktinfoReadable($client);
-                    pktinfoCheck(QuicEndpoint::receiveUdpPacket($client) === ['address' => $destination, 'datagram' => $payload],
-                        'Reply source IP or port changed.');
+                    pktinfoCheck(
+                        QuicEndpoint::receiveUdpPacket($client) === ['address' => $destination, 'datagram' => $payload],
+                        'Reply source IP or port changed.'
+                    );
                 }
             }
         }
         $destination = $hosts[0] . ':' . $port;
-        pktinfoCheck(QuicEndpoint::sendUdpPacketFrom($server, $peer, str_repeat('x', 65535), $destination) === false,
-            'Oversized source-selected datagram was not dropped.');
+        pktinfoCheck(
+            QuicEndpoint::sendUdpPacketFrom($server, $peer, str_repeat('x', 65535), $destination) === false,
+            'Oversized source-selected datagram was not dropped.'
+        );
         foreach ([
             [$peer, $wildcard . ':' . $port, 0],
             [$peer, $hosts[0] . ':' . ($port === 65535 ? 65534 : $port + 1), 0],
@@ -91,8 +95,10 @@ function testPacketInfo(bool $ipv6): void
         pktinfoCheck(QuicEndpoint::sendUdpPacket($client, $destination, 'restored') === 8, 'UDP input failed.');
         pktinfoReadable($server);
         $packet = QuicEndpoint::receiveUdpPacketInfo($server);
-        pktinfoCheck($packet !== null && $packet['local_address'] === $destination && $packet['datagram'] === 'restored',
-            'PKTINFO did not recover.');
+        pktinfoCheck(
+            $packet !== null && $packet['local_address'] === $destination && $packet['datagram'] === 'restored',
+            'PKTINFO did not recover.'
+        );
         QuicEndpoint::configureUdpErrorQueue($server, false);
         echo ($ipv6 ? 'QUIC_UDP_PKTINFO_IPV6' : 'QUIC_UDP_PKTINFO_IPV4_MULTI_ADDRESS') . "=ok\n";
     } finally {
@@ -131,8 +137,13 @@ try {
 }
 echo "QUIC_UDP_PKTINFO_VALIDATION=ok\n";
 
-$dual = @stream_socket_server('udp://[::]:0', $errno, $error, STREAM_SERVER_BIND,
-    stream_context_create(['socket' => ['ipv6_v6only' => false]]));
+$dual = @stream_socket_server(
+    'udp://[::]:0',
+    $errno,
+    $error,
+    STREAM_SERVER_BIND,
+    stream_context_create(['socket' => ['ipv6_v6only' => false]])
+);
 if (is_resource($dual)) {
     try {
         try {
