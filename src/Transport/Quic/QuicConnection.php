@@ -33,7 +33,7 @@ use localzet\Server\Transport\MultiplexedConnectionInterface;
 use LogicException;
 use Throwable;
 
-/** Одно установленное QUIC-соединение на серверной стороне. */
+/** Одно установленное QUIC-соединение с явно заданной ролью локального узла. */
 final class QuicConnection implements MultiplexedConnectionInterface
 {
     /** @var array<int,QuicStream> */
@@ -44,10 +44,11 @@ final class QuicConnection implements MultiplexedConnectionInterface
 
     /** @internal Создаётся движком после handshake. */
     public function __construct(
-        private readonly QuicServerEngine $engine,
+        private readonly QuicStreamEngine $engine,
         private readonly int $id,
         private readonly string $remoteAddress,
         private readonly string $localAddress,
+        private readonly bool $localIsServer = true,
     ) {
     }
 
@@ -56,13 +57,18 @@ final class QuicConnection implements MultiplexedConnectionInterface
         return $this->id;
     }
 
+    public function isServer(): bool
+    {
+        return $this->localIsServer;
+    }
+
     public function isClosed(): bool
     {
         return $this->closed;
     }
 
     /** @internal */
-    public function engine(): QuicServerEngine
+    public function engine(): QuicStreamEngine
     {
         return $this->engine;
     }
@@ -72,7 +78,7 @@ final class QuicConnection implements MultiplexedConnectionInterface
         if ($this->closed) {
             throw new LogicException('QUIC connection is closed.');
         }
-        $id = $this->engine->native()->openStream($this->id, $bidirectional);
+        $id = $this->engine->openStream($this->id, $bidirectional);
         if ($id === null) {
             return null;
         }
@@ -99,7 +105,7 @@ final class QuicConnection implements MultiplexedConnectionInterface
         if ($this->closed) {
             return;
         }
-        $this->engine->native()->abortConnection($this->id, $applicationErrorCode);
+        $this->engine->abortConnection($this->id, $applicationErrorCode);
         try {
             $this->nativeClosed();
         } finally {
@@ -146,7 +152,7 @@ final class QuicConnection implements MultiplexedConnectionInterface
         }
         $stream = $this->streams[$id] ?? null;
         if ($stream === null && ($event['type'] === 'stream_data' || $event['type'] === 'stream_reset')
-            && !StreamId::isLocallyInitiated($id, true)) {
+            && !StreamId::isLocallyInitiated($id, $this->localIsServer)) {
             $stream = $this->streams[$id] = new QuicStream($this, $id);
             if ($this->onStream !== null) {
                 ($this->onStream)($stream);
