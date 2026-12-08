@@ -62,6 +62,8 @@ final class QuicClient
     public ?Closure $onStream = null;
     /** @var (Closure(QuicConnection,string):void)|null */
     public ?Closure $onDatagram = null;
+    /** @var (Closure(QuicConnection,int,bool):void)|null */
+    public ?Closure $onDatagramStatus = null;
     /** @var (Closure(?QuicConnection,string):void)|null */
     public ?Closure $onClose = null;
     /** @var (Closure(Throwable):void)|null */
@@ -153,6 +155,11 @@ final class QuicClient
                 $connection->onDatagram = function (QuicConnection $connection, string $data): void {
                     if ($this->onDatagram !== null) {
                         ($this->onDatagram)($connection, $data);
+                    }
+                };
+                $connection->onDatagramStatus = function (QuicConnection $connection, int $id, bool $acknowledged): void {
+                    if ($this->onDatagramStatus !== null) {
+                        ($this->onDatagramStatus)($connection, $id, $acknowledged);
                     }
                 };
                 if ($this->onConnect !== null) {
@@ -284,6 +291,7 @@ final class QuicClient
         if ($this->connection !== null) {
             $this->connection->onStream = null;
             $this->connection->onDatagram = null;
+            $this->connection->onDatagramStatus = null;
         }
         $this->connection = null;
         $this->cancelHandshakeTimer();

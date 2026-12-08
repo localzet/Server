@@ -150,6 +150,7 @@ struct _h3_connection {
     size_t raw_pending_bytes;
     size_t raw_delivered_bytes;
     uint64_t raw_close_error;
+    uint64_t last_tracked_datagram_id;
     quic_receive_credit *raw_receive_credits;
     zend_bool raw_credit_changed;
     h3_stream *streams;
@@ -903,6 +904,44 @@ static int quic_recv_datagram(ngtcp2_conn *conn, uint32_t flags,
     return 0;
 }
 
+/* ACK подтверждает пакет, а не обработку сообщения приложением peer-а.
+ * LOST может быть ложной оценкой; последующий ACK допустим. ID=0 не отслеживаем.
+ * События ограничены тем же бюджетом, что и входящие DATAGRAM. */
+static int quic_datagram_feedback(h3_connection *connection, uint64_t id, const char *type)
+{
+    h3_endpoint *endpoint = connection->endpoint;
+    h3_event *event;
+    const size_t charge = 256;
+    if (id == 0 || !connection->connected || connection->closing) return 0;
+    if (charge > QUIC_MAX_DATAGRAM_EVENT_BYTES - endpoint->datagram_event_bytes
+        || charge > H3_MAX_TOTAL_BUFFER_BYTES - endpoint->total_buffered_bytes) return 0;
+    event = ecalloc(1, sizeof(*event));
+    event->buffered_bytes = charge;
+    event->raw_datagram = 1;
+    array_init(&event->value);
+    add_assoc_string(&event->value, "type", (char *)type);
+    add_assoc_long(&event->value, "connection_id", (zend_long)connection->id);
+    add_assoc_long(&event->value, "datagram_id", (zend_long)id);
+    if (endpoint->event_tail != NULL) endpoint->event_tail->next = event;
+    else endpoint->event_head = event;
+    endpoint->event_tail = event;
+    endpoint->datagram_event_bytes += charge;
+    endpoint->total_buffered_bytes += charge;
+    return 0;
+}
+
+static int quic_ack_datagram(ngtcp2_conn *conn, uint64_t id, void *user_data)
+{
+    (void)conn;
+    return quic_datagram_feedback((h3_connection *)user_data, id, "datagram_acknowledged");
+}
+
+static int quic_lost_datagram(ngtcp2_conn *conn, uint64_t id, void *user_data)
+{
+    (void)conn;
+    return quic_datagram_feedback((h3_connection *)user_data, id, "datagram_lost");
+}
+
 static void h3_rand(uint8_t *dest, size_t len, const ngtcp2_rand_ctx *ctx)
 {
     (void)ctx;
@@ -1553,7 +1592,11 @@ static int h3_create_connection(h3_endpoint *endpoint, const ngtcp2_pkt_hd *hd,
     callbacks.stream_close = h3_quic_stream_close;
     if (endpoint->raw_mode) {
         callbacks.stream_reset = quic_peer_stream_reset;
-        if (endpoint->max_datagram_frame_size) callbacks.recv_datagram = quic_recv_datagram;
+        if (endpoint->max_datagram_frame_size) {
+            callbacks.recv_datagram = quic_recv_datagram;
+            callbacks.ack_datagram = quic_ack_datagram;
+            callbacks.lost_datagram = quic_lost_datagram;
+        }
     }
     callbacks.extend_max_stream_data = h3_extend_max_stream_data;
     callbacks.encrypt = ngtcp2_crypto_encrypt_cb;
@@ -1834,6 +1877,12 @@ ZEND_END_ARG_INFO()
 ZEND_BEGIN_ARG_INFO_EX(arginfo_quic_datagram, 0, 0, 2)
     ZEND_ARG_TYPE_INFO(0, connectionId, IS_LONG, 0)
     ZEND_ARG_TYPE_INFO(0, data, IS_STRING, 0)
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_quic_tracked_datagram, 0, 0, 3)
+    ZEND_ARG_TYPE_INFO(0, connectionId, IS_LONG, 0)
+    ZEND_ARG_TYPE_INFO(0, data, IS_STRING, 0)
+    ZEND_ARG_TYPE_INFO(0, datagramId, IS_LONG, 0)
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_quic_submit, 0, 0, 3)
@@ -2443,9 +2492,9 @@ PHP_METHOD(QuicEndpoint, getMaxDatagramSize)
 
 /* Не храним прикладной payload после вызова и не повторяем DATAGRAM.
  * false означает, что ngtcp2 не принял сообщение (например, congestion). */
-PHP_METHOD(QuicEndpoint, sendDatagram)
+static void quic_send_datagram(INTERNAL_FUNCTION_PARAMETERS, zend_bool tracked)
 {
-    zend_long connection_id;
+    zend_long connection_id, datagram_id = 0;
     zend_string *data;
     h3_endpoint *endpoint = Z_H3_ENDPOINT_P(ZEND_THIS);
     h3_connection *connection = endpoint->connections;
@@ -2456,9 +2505,11 @@ PHP_METHOD(QuicEndpoint, sendDatagram)
     ngtcp2_ssize n;
     size_t limit, path_size;
     int accepted = 0;
-    ZEND_PARSE_PARAMETERS_START(2, 2)
+    ZEND_PARSE_PARAMETERS_START(tracked ? 3 : 2, tracked ? 3 : 2)
         Z_PARAM_LONG(connection_id)
         Z_PARAM_STR(data)
+        Z_PARAM_OPTIONAL
+        Z_PARAM_LONG(datagram_id)
     ZEND_PARSE_PARAMETERS_END();
     if (connection_id <= 0) {
         zend_value_error("QUIC connection ID must be positive.");
@@ -2467,6 +2518,10 @@ PHP_METHOD(QuicEndpoint, sendDatagram)
     while (connection != NULL && connection->id != (uint64_t)connection_id) connection = connection->next;
     if (connection == NULL || !connection->connected || connection->closing) {
         zend_throw_exception(spl_ce_LogicException, "QUIC connection is unavailable.", 0);
+        RETURN_THROWS();
+    }
+    if (tracked && (datagram_id <= 0 || (uint64_t)datagram_id <= connection->last_tracked_datagram_id)) {
+        zend_value_error("Tracked QUIC DATAGRAM IDs must increase after each accepted message.");
         RETURN_THROWS();
     }
     limit = quic_max_datagram_size(connection);
@@ -2487,7 +2542,7 @@ PHP_METHOD(QuicEndpoint, sendDatagram)
     vec.base = (uint8_t *)ZSTR_VAL(data);
     vec.len = ZSTR_LEN(data);
     n = ngtcp2_conn_writev_datagram(connection->quic, &path, &pi, packet, sizeof(packet),
-        &accepted, NGTCP2_WRITE_DATAGRAM_FLAG_NONE, 0,
+        &accepted, NGTCP2_WRITE_DATAGRAM_FLAG_NONE, (uint64_t)datagram_id,
         vec.len ? &vec : NULL, vec.len ? 1 : 0, h3_now_ns());
     if (n == NGTCP2_ERR_INVALID_STATE || n == NGTCP2_ERR_INVALID_ARGUMENT) RETURN_FALSE;
     if (n < 0 || atomic_load(&h3_random_failed)) {
@@ -2501,7 +2556,18 @@ PHP_METHOD(QuicEndpoint, sendDatagram)
         zend_throw_exception(spl_ce_RuntimeException, "QUIC DATAGRAM output queue failed.", 0);
         RETURN_THROWS();
     }
+    if (accepted && tracked) connection->last_tracked_datagram_id = (uint64_t)datagram_id;
     RETURN_BOOL(accepted != 0);
+}
+
+PHP_METHOD(QuicEndpoint, sendDatagram)
+{
+    quic_send_datagram(INTERNAL_FUNCTION_PARAM_PASSTHRU, 0);
+}
+
+PHP_METHOD(QuicEndpoint, sendTrackedDatagram)
+{
+    quic_send_datagram(INTERNAL_FUNCTION_PARAM_PASSTHRU, 1);
 }
 
 PHP_METHOD(QuicEndpoint, openStream)
@@ -3033,6 +3099,7 @@ static const zend_function_entry quic_endpoint_methods[] = {
     PHP_ME(QuicEndpoint, connect, arginfo_quic_connect, ZEND_ACC_PUBLIC)
     PHP_ME(QuicEndpoint, getMaxDatagramSize, arginfo_h3_close, ZEND_ACC_PUBLIC)
     PHP_ME(QuicEndpoint, sendDatagram, arginfo_quic_datagram, ZEND_ACC_PUBLIC)
+    PHP_ME(QuicEndpoint, sendTrackedDatagram, arginfo_quic_tracked_datagram, ZEND_ACC_PUBLIC)
     PHP_ME(QuicEndpoint, openStream, arginfo_quic_open, ZEND_ACC_PUBLIC)
     PHP_ME(QuicEndpoint, submitStream, arginfo_quic_submit, ZEND_ACC_PUBLIC)
     PHP_ME(QuicEndpoint, writeStream, arginfo_quic_submit, ZEND_ACC_PUBLIC)

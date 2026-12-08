@@ -43,6 +43,8 @@ final class QuicConnection implements MultiplexedConnectionInterface
     public ?Closure $onStream = null;
     /** @var (Closure(QuicConnection,string):void)|null */
     public ?Closure $onDatagram = null;
+    /** @var (Closure(QuicConnection,int,bool):void)|null ACK=true, оценка потери=false. */
+    public ?Closure $onDatagramStatus = null;
 
     /** @internal Создаётся движком после handshake. */
     public function __construct(
@@ -99,6 +101,25 @@ final class QuicConnection implements MultiplexedConnectionInterface
         }
     }
 
+    /** ID должен возрастать после каждого принятого сообщения. */
+    public function sendTrackedDatagram(string $data, int $datagramId): bool
+    {
+        if ($this->closed) {
+            throw new LogicException('QUIC connection is closed.');
+        }
+        if ($datagramId <= 0) {
+            throw new \InvalidArgumentException('Tracked DATAGRAM ID must be positive.');
+        }
+        if (!$this->engine instanceof QuicDatagramFeedbackEngine) {
+            throw new LogicException('QUIC DATAGRAM feedback is unavailable.');
+        }
+        try {
+            return $this->engine->sendTrackedDatagram($this->id, $data, $datagramId);
+        } finally {
+            $this->engine->changed();
+        }
+    }
+
     public function openStream(bool $bidirectional = true): ?QuicStream
     {
         if ($this->closed) {
@@ -147,6 +168,7 @@ final class QuicConnection implements MultiplexedConnectionInterface
         }
         $this->closed = true;
         $this->onDatagram = null;
+        $this->onDatagramStatus = null;
         $streams = $this->streams;
         $this->streams = [];
         $error = null;
@@ -179,6 +201,12 @@ final class QuicConnection implements MultiplexedConnectionInterface
         if ($event['type'] === 'datagram') {
             if ($this->onDatagram !== null) {
                 ($this->onDatagram)($this, $event['data']);
+            }
+            return;
+        }
+        if ($event['type'] === 'datagram_acknowledged' || $event['type'] === 'datagram_lost') {
+            if ($this->onDatagramStatus !== null) {
+                ($this->onDatagramStatus)($this, $event['datagram_id'], $event['type'] === 'datagram_acknowledged');
             }
             return;
         }

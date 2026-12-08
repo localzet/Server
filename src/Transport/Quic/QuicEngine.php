@@ -38,7 +38,7 @@ use Throwable;
  * Общий QUIC-движок с объектами соединений и потоков.
  * Сокет и event loop остаются во владении внешнего пакетного runtime.
  */
-abstract class QuicEngine implements PacketEngineInterface, QuicStreamEngine, QuicDatagramEngine
+abstract class QuicEngine implements PacketEngineInterface, QuicStreamEngine, QuicDatagramEngine, QuicDatagramFeedbackEngine
 {
     /** @var array<int,QuicConnection> */
     private array $connections = [];
@@ -113,6 +113,14 @@ abstract class QuicEngine implements PacketEngineInterface, QuicStreamEngine, Qu
     {
         return method_exists($this->endpoint, 'sendDatagram')
             && $this->endpoint->sendDatagram($connectionId, $data);
+    }
+
+    public function sendTrackedDatagram(int $connectionId, string $data, int $datagramId): bool
+    {
+        if (!method_exists($this->endpoint, 'sendTrackedDatagram')) {
+            throw new LogicException('Native QUIC DATAGRAM feedback is unavailable.');
+        }
+        return $this->endpoint->sendTrackedDatagram($connectionId, $data, $datagramId);
     }
 
     public function openStream(int $connectionId, bool $bidirectional): ?int
