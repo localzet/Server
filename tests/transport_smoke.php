@@ -307,9 +307,11 @@ try {
     }
     transportOk($right->receive() === null && $left->send('[::1]:443', "\0")
         && $right->receive() === ['address' => '[::1]:443', 'datagram' => "\0"], 'IPC recovers after pressure and preserves IPv6');
-    transportOk($left->send('127.0.0.1:1234', "\0", '127.0.0.2:443')
+    transportOk(
+        $left->send('127.0.0.1:1234', "\0", '127.0.0.2:443')
         && $right->receive() === ['address' => '127.0.0.1:1234', 'datagram' => "\0", 'local_address' => '127.0.0.2:443'],
-        'IPC v2 real socket preserves local metadata');
+        'IPC v2 real socket preserves local metadata'
+    );
 } finally {
     fclose($ipcLeft);
     fclose($ipcRight);

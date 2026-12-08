@@ -113,7 +113,7 @@ final class QuicListener
                         ? ($channel->send($packet['address'], $packet['datagram'], $packet['local_address']) ? strlen($packet['datagram']) : false)
                         : QuicEndpoint::sendUdpPacketFrom($socket, $packet['address'], $packet['datagram'], $packet['local_address'], 0, true);
                 }
-                : null,
+            : null,
         );
         $this->engine->onProgress = function (): void {
             $this->runtime->flushOutput();
