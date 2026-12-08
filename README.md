@@ -5,8 +5,8 @@
 High-performance event-driven server runtime for PHP with TCP, UDP, HTTP/1.1, WebSocket, timers, long-lived connections
 and multi-process workers.
 
-The current stable release is 7.3.0. It adds an opt-in HTTP/2 TLS listener backed by the optional native nghttp2
-extension; existing `https://` and `wss://` listeners keep their HTTP/1.x behavior. The incremental HTTP parser bounds
+Version 7.3.0 introduced the opt-in `h2://` TLS listener backed by the optional native nghttp2 extension.
+See [GitHub Releases](https://github.com/localzet/Server/releases) for published versions. The incremental HTTP parser bounds
 memory use, and multipart requests are limited to 1,024 parts. Packages from version 4.x have a different public API;
 see the [compatibility guide](https://server.localzet.com/current/compatibility) for the changes and migration notes.
 
@@ -14,8 +14,13 @@ The current source branch can serve HTTP/1.1, HTTP/2, and HTTP/3 from one `https
 `localzet_http2` and `localzet_http3` native extensions installed, TLS negotiates HTTP/2 or HTTP/1.1 and QUIC serves
 HTTP/3 on UDP at the same port; responses advertise HTTP/3 with `Alt-Svc`. `http://` remains available without TLS
 for private backends such as Traefik, serving HTTP/1.1 and optionally h2c prior knowledge when `localzet_http2` is
-loaded. HTTP/3 is available only through HTTPS/QUIC. These source-branch changes are not part of the stable 7.3.0
-package yet. See the [protocol guide](https://server.localzet.com/current/protocols) for setup and boundaries.
+loaded. HTTP/3 is available only through HTTPS/QUIC. The unified listener is part of the 7.4 development line,
+not the 7.3.0 package. See the [protocol guide](https://server.localzet.com/current/protocols) for setup and boundaries.
+
+The 7.4 line also provides experimental raw QUIC v1 listeners and asynchronous clients with explicit ALPN,
+stream I/O, opt-in DATAGRAM, path diagnostics and Linux-specific multi-worker UDP routing. Raw QUIC is separate
+from HTTP/3; its capabilities and limitations are documented in [the native extension guide](ext/http3/README.md).
+See the [changelog](CHANGELOG.md) for the release scope.
 
 ## Requirements
 
