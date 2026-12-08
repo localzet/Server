@@ -71,6 +71,12 @@ while (hrtime(true) < $deadline) {
         $endpoint->handleTimeout();
     }
     foreach ($endpoint->pollEvents() as $event) {
+        if ($event['type'] === 'stream_reset' || $event['type'] === 'stream_closed') {
+            if ($event['type'] === 'stream_reset' && $event['error_code'] === 55) {
+                $endpoint->submitStream($event['connection_id'], $event['stream_id'], 'reset-observed');
+            }
+            continue;
+        }
         if ($event['type'] === 'stream_writable') {
             $pump($event['connection_id'], $event['stream_id']);
             continue;
@@ -84,8 +90,15 @@ while (hrtime(true) < $deadline) {
                 'fin' => $event['fin'],
                 'data' => base64_encode($event['data']),
             ]) . "\n", FILE_APPEND);
+            if ($event['offset'] === 0 && $event['data'] === 'stop-read' && !$event['fin']) {
+                $endpoint->stopReceiving($event['connection_id'], $event['stream_id'], 77);
+                $endpoint->submitStream($event['connection_id'], $event['stream_id'], 'read-stopped');
+                continue;
+            }
             if ($event['fin'] && $event['bidirectional']) {
-                if ($event['data'] === 'download') {
+                if ($event['data'] === 'reset-write') {
+                    $endpoint->resetStream($event['connection_id'], $event['stream_id'], 42);
+                } elseif ($event['data'] === 'download') {
                     $downloads[$event['connection_id'] . ':' . $event['stream_id']] = 0;
                     $pump($event['connection_id'], $event['stream_id']);
                 } else {
