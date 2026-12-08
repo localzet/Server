@@ -9,7 +9,8 @@ $options = [
     'certificate' => $certificate,
     'private_key' => $key,
     'alpn' => 'localzet-raw-test/1',
-    'max_body_bytes' => 1024 * 1024,
+    'max_body_bytes' => getenv('LOCALZET_QUIC_STREAMING') ? 4096 : 1024 * 1024,
+    'streaming_receive' => getenv('LOCALZET_QUIC_STREAMING') ? 1 : 0,
     'max_streams' => 32,
 ];
 foreach (['', 'h3', 'h3-29', str_repeat('a', 256)] as $invalid) {
@@ -47,6 +48,20 @@ while (hrtime(true) < $deadline) {
         $endpoint->handleTimeout();
     }
     foreach ($endpoint->pollEvents() as $event) {
+        if ($event['type'] === 'stream_data') {
+            // Отмечаем каждую порцию отдельно: клиент проверяет offset и FIN.
+            file_put_contents($trace, json_encode([
+                'id' => $event['stream_id'],
+                'offset' => $event['offset'],
+                'length' => strlen($event['data']),
+                'fin' => $event['fin'],
+                'data' => base64_encode($event['data']),
+            ]) . "\n", FILE_APPEND);
+            if ($event['fin'] && $event['bidirectional']) {
+                $endpoint->submitStream($event['connection_id'], $event['stream_id'], 'received');
+            }
+            continue;
+        }
         if ($event['type'] !== 'stream') {
             continue;
         }

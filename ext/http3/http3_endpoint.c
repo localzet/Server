@@ -86,6 +86,7 @@ struct _h3_stream {
     zend_bool response_submitted;
     zend_bool content_length_seen;
     zend_bool raw_fin_sent;
+    uint64_t raw_recv_offset;
 };
 
 typedef struct _h3_output {
@@ -101,6 +102,9 @@ typedef struct _h3_event {
     struct _h3_event *next;
     zval value;
     size_t buffered_bytes;
+    uint64_t credit_connection_id;
+    int64_t credit_stream_id;
+    size_t credit_bytes;
 } h3_event;
 
 struct _h3_connection {
@@ -123,6 +127,8 @@ struct _h3_connection {
     size_t output_bytes;
     size_t buffered_bytes;
     size_t streams_seen;
+    size_t raw_pending_bytes;
+    zend_bool raw_credit_changed;
     h3_stream *streams;
     uint64_t created_at_ns;
     zend_bool initial_keys_installed;
@@ -156,6 +162,7 @@ typedef struct _h3_endpoint {
     zend_bool initialized;
     zend_bool draining;
     zend_bool raw_mode;
+    size_t streaming_receive;
     zend_string *raw_alpn;
     zend_object std;
 } h3_endpoint;
@@ -256,7 +263,7 @@ static ngtcp2_conn *h3_tls_get_conn(ngtcp2_crypto_conn_ref *ref)
 static void h3_event_enqueue(h3_endpoint *endpoint, const char *type,
                              h3_connection *connection, const char *reason)
 {
-    h3_event *event = emalloc(sizeof(*event));
+    h3_event *event = ecalloc(1, sizeof(*event));
     array_init(&event->value);
     event->buffered_bytes = 0;
     add_assoc_string(&event->value, "type", (char *)type);
@@ -774,7 +781,7 @@ static int h3_end_stream(nghttp3_conn *http, int64_t stream_id,
         || (stream->content_length_seen && stream->content_length != stream->body_len))
         return NGHTTP3_ERR_CALLBACK_FAILURE;
     stream->complete = 1;
-    event = emalloc(sizeof(*event));
+    event = ecalloc(1, sizeof(*event));
     event->buffered_bytes = stream->buffered_bytes;
     array_init(&value);
     add_assoc_string(&value, "type", "request");
@@ -993,6 +1000,51 @@ static int h3_reset_stream(nghttp3_conn *http, int64_t stream_id,
 
 /* Raw API буферизует входящее направление до FIN, независимо от отправки.
  * Он не разбирает HTTP/3 и пока не предоставляет streaming flow control. */
+/* В режиме streaming_receive событие владеет копией входящих байтов.
+ * До pollEvents() кредит не возвращается: очередь ограничена окнами QUIC. */
+static int quic_enqueue_stream_data(h3_connection *connection, h3_stream *stream,
+                                    uint32_t flags, uint64_t offset,
+                                    const uint8_t *data, size_t len)
+{
+    h3_endpoint *endpoint = connection->endpoint;
+    h3_event *event;
+    size_t charge;
+    zend_bool fin = (flags & NGTCP2_STREAM_DATA_FLAG_FIN) != 0;
+    if (stream->complete || offset != stream->raw_recv_offset
+        || len > UINT64_C(0x3fffffffffffffff) - offset
+        || connection->raw_pending_bytes > endpoint->max_buffer_bytes
+        || len > endpoint->max_buffer_bytes - connection->raw_pending_bytes
+        || len > SIZE_MAX - 256)
+        return NGTCP2_ERR_CALLBACK_FAILURE;
+    if (len == 0 && !fin) return 0;
+    charge = len + 256;
+    if (charge > H3_MAX_TOTAL_BUFFER_BYTES - endpoint->total_buffered_bytes)
+        return NGTCP2_ERR_CALLBACK_FAILURE;
+
+    event = ecalloc(1, sizeof(*event));
+    event->buffered_bytes = charge;
+    event->credit_connection_id = connection->id;
+    event->credit_stream_id = stream->id;
+    event->credit_bytes = len;
+    array_init(&event->value);
+    add_assoc_string(&event->value, "type", "stream_data");
+    add_assoc_long(&event->value, "connection_id", (zend_long)connection->id);
+    add_assoc_long(&event->value, "stream_id", (zend_long)stream->id);
+    add_assoc_bool(&event->value, "bidirectional", (stream->id & 2) == 0);
+    add_assoc_long(&event->value, "offset", (zend_long)offset);
+    add_assoc_bool(&event->value, "fin", fin);
+    add_assoc_stringl(&event->value, "data", len != 0 ? (const char *)data : "", len);
+    add_assoc_string(&event->value, "remote_address", connection->remote_text);
+    if (endpoint->event_tail != NULL) endpoint->event_tail->next = event;
+    else endpoint->event_head = event;
+    endpoint->event_tail = event;
+    endpoint->total_buffered_bytes += charge;
+    connection->raw_pending_bytes += len;
+    stream->raw_recv_offset += len;
+    stream->complete = fin;
+    return 0;
+}
+
 static int quic_recv_raw_stream(h3_connection *connection, uint32_t flags,
                                 int64_t stream_id, uint64_t offset,
                                 const uint8_t *data, size_t len)
@@ -1016,6 +1068,8 @@ static int quic_recv_raw_stream(h3_connection *connection, uint32_t flags,
         connection->streams = stream;
         connection->streams_seen++;
     }
+    if (endpoint->streaming_receive)
+        return quic_enqueue_stream_data(connection, stream, flags, offset, data, len);
     if (stream->complete || offset != stream->body_len || stream->body_len > cap
         || len > cap - stream->body_len
         || len > endpoint->max_buffer_bytes - connection->buffered_bytes
@@ -1041,7 +1095,7 @@ static int quic_recv_raw_stream(h3_connection *connection, uint32_t flags,
         endpoint->total_buffered_bytes += len;
     }
     if ((flags & NGTCP2_STREAM_DATA_FLAG_FIN) != 0) {
-        h3_event *event = emalloc(sizeof(*event));
+        h3_event *event = ecalloc(1, sizeof(*event));
         stream->complete = 1;
         /* В событие переносится только входящее тело. Буфер отправки может
          * оставаться занят до ACK/stream_close на локальном bidi-потоке. */
@@ -1322,6 +1376,13 @@ static int h3_create_connection(h3_endpoint *endpoint, const ngtcp2_pkt_hd *hd,
     params.initial_max_stream_data_bidi_local = endpoint->max_body_bytes;
     params.initial_max_stream_data_bidi_remote = endpoint->max_body_bytes;
     params.initial_max_stream_data_uni = endpoint->raw_mode ? endpoint->max_body_bytes : endpoint->max_header_bytes;
+    if (endpoint->streaming_receive) {
+        uint64_t window = endpoint->max_body_bytes < endpoint->max_buffer_bytes
+            ? endpoint->max_body_bytes : endpoint->max_buffer_bytes;
+        params.initial_max_stream_data_bidi_local = window;
+        params.initial_max_stream_data_bidi_remote = window;
+        params.initial_max_stream_data_uni = window;
+    }
     params.initial_max_streams_bidi = endpoint->max_streams;
     params.initial_max_streams_uni = endpoint->raw_mode ? endpoint->max_streams : 3;
     params.max_idle_timeout = endpoint->idle_timeout_ms * NGTCP2_MILLISECONDS;
@@ -1641,8 +1702,37 @@ PHP_METHOD(Http3Endpoint, pollEvents)
         if (endpoint->event_head == NULL) endpoint->event_tail = NULL;
         if (event->buffered_bytes <= endpoint->total_buffered_bytes)
             endpoint->total_buffered_bytes -= event->buffered_bytes;
+        if (event->credit_connection_id != 0 && event->credit_bytes != 0) {
+            h3_connection *connection = endpoint->connections;
+            while (connection != NULL && connection->id != event->credit_connection_id)
+                connection = connection->next;
+            if (connection != NULL) {
+                /* Извлечение события передаёт владение байтами приложению.
+                 * Закрытый stream не нуждается в новом stream credit. */
+                connection->raw_pending_bytes -= event->credit_bytes;
+                ngtcp2_conn_extend_max_offset(connection->quic, event->credit_bytes);
+                if (h3_stream_find(connection, event->credit_stream_id) != NULL
+                    && ngtcp2_conn_extend_max_stream_offset(connection->quic,
+                        event->credit_stream_id, event->credit_bytes) != 0)
+                    connection->closing = 1;
+                connection->raw_credit_changed = 1;
+            }
+        }
         add_next_index_zval(return_value, &event->value);
         efree(event);
+    }
+    if (endpoint->streaming_receive) {
+        h3_connection *connection = endpoint->connections;
+        while (connection != NULL) {
+            h3_connection *next = connection->next;
+            if (connection->raw_credit_changed) {
+                connection->raw_credit_changed = 0;
+                if (!connection->closing) h3_emit_packets(connection);
+                if (connection->closing)
+                    h3_close_connection(endpoint, connection, "stream_credit_error");
+            }
+            connection = next;
+        }
     }
 }
 
@@ -2041,7 +2131,7 @@ PHP_METHOD(QuicEndpoint, submitStream)
     while (connection != NULL && connection->id != (uint64_t)connection_id) connection = connection->next;
     stream = connection != NULL ? h3_stream_find(connection, (int64_t)stream_id) : NULL;
     if (stream == NULL || connection->closing || stream->response_submitted
-        || ((stream_id & 1) == 0 && !stream->complete)) {
+        || ((stream_id & 1) == 0 && !stream->complete && !endpoint->streaming_receive)) {
         zend_throw_exception(spl_ce_LogicException, "QUIC stream is unavailable for a buffered write.", 0);
         RETURN_THROWS();
     }
@@ -2091,6 +2181,8 @@ PHP_METHOD(Http3Endpoint, __construct)
     }
 
     if (endpoint->raw_mode) {
+        if (!h3_read_limit(options, "streaming_receive", sizeof("streaming_receive") - 1,
+                           &endpoint->streaming_receive, 0, 0, 1)) goto failed;
         if (!h3_read_string(options, "alpn", sizeof("alpn") - 1, &raw_alpn, 1)) goto failed;
         if (ZSTR_LEN(raw_alpn) > 255 || zend_string_equals_literal(raw_alpn, "h3")
             || (ZSTR_LEN(raw_alpn) >= 3 && memcmp(ZSTR_VAL(raw_alpn), "h3-", 3) == 0)) {
