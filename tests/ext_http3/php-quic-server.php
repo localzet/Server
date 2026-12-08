@@ -13,6 +13,36 @@ use localzet\Server;
 require dirname(__DIR__, 2) . '/vendor/autoload.php';
 
 [$script, $certificate, $key, $ready, $trace] = $argv;
+
+if (($argv[5] ?? '') === '--validate-listener') {
+    // Отдельный процесс: не оставляем заведомо неверные listener-ы в supervisor.
+    $context = [
+        'ssl' => ['local_cert' => $certificate, 'local_pk' => $key],
+        'quic' => ['alpn' => 'localzet-php-test/1'],
+    ];
+    foreach (['0.0.0.0', '[::]', '[0:0:0:0:0:0:0:0]', '[::ffff:0.0.0.0]', 'localhost'] as $host) {
+        $invalid = new Server("quic://{$host}:0", $context);
+        try {
+            $invalid->listen();
+            throw new RuntimeException("QUIC accepted unsupported local address {$host}.");
+        } catch (InvalidArgumentException $error) {
+            if (!str_contains($error->getMessage(), 'concrete numeric local IP address')
+                || is_resource($invalid->getMainSocket())) {
+                throw new RuntimeException("Unexpected QUIC validation result for {$host}.", 0, $error);
+            }
+        }
+    }
+    foreach (['127.0.0.1', '[::1]'] as $host) {
+        $valid = new Server("quic://{$host}:0", $context);
+        // Проверяем IPv6-конфигурацию независимо от поддержки IPv6 в CI.
+        $options = \\localzet\\Server\\Transport\\Quic\\QuicListener::options($valid, $context['ssl']);
+        if ($options['alpn'] !== 'localzet-php-test/1') {
+            throw new RuntimeException("Invalid QUIC options for {$host}.");
+        }
+    }
+    echo "QUIC_LISTENER_ADDRESS_VALIDATION=ok\n";
+    exit(0);
+}
 $onConnection = static function (QuicConnection $connection) use ($trace): void {
     if (!$connection->isIpV4() || $connection->getRemotePort() <= 0 || $connection->getLocalPort() <= 0) {
         throw new RuntimeException('Invalid QUIC connection address.');
