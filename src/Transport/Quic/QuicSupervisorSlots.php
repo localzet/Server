@@ -66,6 +66,7 @@ final class QuicSupervisorSlots
         ?Closure $onUdpError = null,
         ?string $routingKey = null,
         bool $packetInfo = false,
+        bool $allowScoped = false,
     ) {
         if ($count < 2 || $count > 65536) {
             throw new InvalidArgumentException('Invalid QUIC supervisor worker count.');
@@ -77,7 +78,7 @@ final class QuicSupervisorSlots
         if (method_exists(QuicEndpoint::class, 'markBrokerSocketCloseOnExec')) {
             QuicEndpoint::markBrokerSocketCloseOnExec($socket);
         }
-        $this->broker = new QuicSocketBroker($socket, $loop, array_fill(0, $count, null), $this->routingKey, $onError, $pmtuSocket, $onUdpError, $packetInfo);
+        $this->broker = new QuicSocketBroker($socket, $loop, array_fill(0, $count, null), $this->routingKey, $onError, $pmtuSocket, $onUdpError, $packetInfo, $allowScoped);
     }
 
     /** Только для приватного SCM_RIGHTS transfer, не для status/log.
