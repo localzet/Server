@@ -25,13 +25,20 @@ docker run --rm \
     }
     trap cleanup EXIT
     export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq
+    apt-get install -y --no-install-recommends $PHPIZE_DEPS pkg-config curl libnghttp2-dev nghttp2-client libngtcp2-dev libngtcp2-crypto-gnutls-dev libnghttp3-dev libgnutls28-dev
+    # Для проверки сигналов и настоящего multi-worker режима нужен pcntl.
+    if ! php -m | grep -qix pcntl; then
+      docker-php-ext-install -j2 pcntl
+    fi
+    if ! php -m | grep -qix posix; then
+      docker-php-ext-install -j2 posix
+    fi
     if [ "$HTTP3_TEST_UBSAN" = "1" ]; then
       export CFLAGS="-O2 -g -fsanitize=undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
       export LDFLAGS="-fsanitize=undefined"
       export UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1"
     fi
-    apt-get update -qq
-    apt-get install -y --no-install-recommends $PHPIZE_DEPS pkg-config curl libnghttp2-dev nghttp2-client libngtcp2-dev libngtcp2-crypto-gnutls-dev libnghttp3-dev libgnutls28-dev
     cd /workspace/ext/http2
     phpize
     ./configure --enable-localzet-http2

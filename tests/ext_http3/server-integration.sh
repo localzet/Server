@@ -15,6 +15,7 @@ TEST_DIR="$(mktemp -d "${TMPDIR:-/tmp}/localzet-http3.XXXXXX")"
 SERVER_PID=''
 PROXY_PID=''
 SLOW_CURL_PID=''
+STALLED_CURL_PID=''
 cleanup() {
     local result=$?
     php_with_extensions tests/ext_http3/live_server.php stop >/dev/null 2>&1 || true
@@ -30,7 +31,16 @@ cleanup() {
         kill "$SLOW_CURL_PID" >/dev/null 2>&1 || true
         wait "$SLOW_CURL_PID" >/dev/null 2>&1 || true
     fi
+    if [[ -n "$STALLED_CURL_PID" ]] && kill -0 "$STALLED_CURL_PID" >/dev/null 2>&1; then
+        kill "$STALLED_CURL_PID" >/dev/null 2>&1 || true
+        wait "$STALLED_CURL_PID" >/dev/null 2>&1 || true
+    fi
     if [[ "$result" -ne 0 ]]; then
+        [[ ! -f "$TEST_DIR/drain-curl.log" ]] || cat "$TEST_DIR/drain-curl.log" >&2
+        [[ ! -f "$TEST_DIR/stalled-curl.log" ]] || cat "$TEST_DIR/stalled-curl.log" >&2
+        [[ ! -f "$TEST_DIR/drain-response.body" ]] || wc -c "$TEST_DIR/drain-response.body" >&2
+        [[ ! -f "$TEST_DIR/drain-accepted.log" ]] || cat "$TEST_DIR/drain-accepted.log" >&2
+        [[ ! -f "$TEST_DIR/worker-exits.log" ]] || cat "$TEST_DIR/worker-exits.log" >&2
         [[ ! -f "$TEST_DIR/server-output.log" ]] || cat "$TEST_DIR/server-output.log" >&2
         [[ ! -f "$TEST_DIR/server.log" ]] || cat "$TEST_DIR/server.log" >&2
         [[ ! -f "$TEST_DIR/http2-client.log" ]] || cat "$TEST_DIR/http2-client.log" >&2
@@ -49,6 +59,10 @@ trap cleanup EXIT
 curl --version | grep -qw HTTP3 || { echo 'curl lacks HTTP/3 support.' >&2; exit 1; }
 echo 'HTTP3_CURL_SUPPORT=ok'
 
+# Без pcntl PHP CLI переходит в single-process режим и SIGTERM не дренирует worker.
+php_with_extensions -r 'if(!function_exists("pcntl_fork")||!function_exists("pcntl_async_signals")||!function_exists("posix_kill")){fwrite(STDERR,"Native integration requires pcntl and posix.\n");exit(1);}'
+echo 'HTTP3_PROCESS_CONTROL_AVAILABLE=ok'
+
 PORT="$(php -r '$s=stream_socket_server("udp://127.0.0.1:0",$e,$m,STREAM_SERVER_BIND); if(!$s)exit(1); echo substr(strrchr(stream_socket_get_name($s,false),":"),1); fclose($s);')"
 HTTP_PORT="$(php -r '$s=stream_socket_server("tcp://127.0.0.1:0",$e,$m,STREAM_SERVER_BIND|STREAM_SERVER_LISTEN); if(!$s)exit(1); echo substr(strrchr(stream_socket_get_name($s,false),":"),1); fclose($s);')"
 export LOCALZET_TEST_HTTP3_PORT="$PORT"
@@ -59,6 +73,9 @@ export LOCALZET_TEST_HTTP3_LOG_FILE="$TEST_DIR/server.log"
 export LOCALZET_TEST_HTTP3_NEGATIVE_FILE="$TEST_DIR/rejected-responses.log"
 export LOCALZET_TEST_HTTP3_HANDSHAKE_FILE="$TEST_DIR/handshakes.log"
 export LOCALZET_TEST_HTTP3_AUTHORITY_FILE="$TEST_DIR/invalid-authorities.log"
+export LOCALZET_TEST_HTTP3_DRAIN_FILE="$TEST_DIR/drain-accepted.log"
+export LOCALZET_TEST_HTTP3_STALLED_FILE="$TEST_DIR/drain-stalled.log"
+export LOCALZET_TEST_HTTP3_EXIT_FILE="$TEST_DIR/worker-exits.log"
 php -r '$k=openssl_pkey_new(["private_key_type"=>OPENSSL_KEYTYPE_RSA,"private_key_bits"=>2048]); $r=openssl_csr_new(["commonName"=>"localhost"],$k); $c=openssl_csr_sign($r,null,$k,1); if(!$k||!$r||!$c||!openssl_x509_export_to_file($c,$argv[1])||!openssl_pkey_export_to_file($k,$argv[2])){fwrite(STDERR,"Unable to create temporary TLS certificate.\n");exit(1);}' "$TEST_DIR/server.pem" "$TEST_DIR/server.key"
 export LOCALZET_TEST_HTTP3_CERT="$TEST_DIR/server.pem"
 export LOCALZET_TEST_HTTP3_KEY="$TEST_DIR/server.key"
@@ -80,6 +97,16 @@ for _ in $(seq 1 100); do
     sleep 0.05
 done
 if [[ "$READY" -ne 1 ]]; then cat "$TEST_DIR/server-output.log" >&2; echo 'HTTP/3 server did not become ready.' >&2; exit 1; fi
+# Убеждаемся, что в status есть реальные PID обоих HTTPS workers, а не только count=2.
+for _ in $(seq 1 100); do
+    if php -r '$s=json_decode(file_get_contents($argv[1]),true);foreach($s["servers"]??[] as $server){if($server["name"]==="integration-http3" && count($server["workers"])===2 && count(array_unique(array_column($server["workers"],"pid")))===2)exit(0);}exit(1);' "$LOCALZET_TEST_HTTP3_STATUS_FILE"; then
+        READY=2
+        break
+    fi
+    sleep 0.05
+done
+[[ "$READY" -eq 2 ]] || { cat "$LOCALZET_TEST_HTTP3_STATUS_FILE" >&2; echo 'HTTP/3 workers were not actually forked.' >&2; exit 1; }
+echo 'HTTP3_REAL_MULTIWORKER=ok'
 
 curl --http1.1 --insecure --silent --show-error --dump-header "$TEST_DIR/http1.headers" \
     --output "$TEST_DIR/http1.body" "https://127.0.0.1:$PORT/http1"
@@ -122,7 +149,7 @@ if [[ -f "$LOCALZET_TEST_HTTP3_AUTHORITY_FILE" ]]; then
 fi
 echo 'HTTP3_INVALID_AUTHORITY_REJECTED=ok'
 
-for path in /invalid-response-header /invalid-content-length; do
+for path in /invalid-response-header /invalid-content-length /invalid-header-name; do
     curl --http3-only --insecure --connect-timeout 2 --max-time 3 --silent --show-error \
         --output /dev/null "https://127.0.0.1:$PORT$path" >/dev/null 2>&1 || true
     for _ in $(seq 1 40); do
@@ -135,6 +162,18 @@ for path in /invalid-response-header /invalid-content-length; do
     }
 done
 echo 'HTTP3_INVALID_RESPONSE_HEADERS_AND_LENGTH_REJECTED=ok'
+
+# Проверяем точные имена и порядок повторяющихся значений после нормализации.
+curl --http3-only --insecure --connect-timeout 2 --max-time 5 --fail --silent --show-error \
+    --dump-header "$TEST_DIR/response-headers.txt" --output "$TEST_DIR/response-headers.body" \
+    "https://127.0.0.1:$PORT/response-headers"
+[[ "$(cat "$TEST_DIR/response-headers.body")" == 'headers-ok' ]]
+tr -d '\r' <"$TEST_DIR/response-headers.txt" >"$TEST_DIR/response-headers.normalized"
+grep -Fxq 'x-trace-alpha: alpha' "$TEST_DIR/response-headers.normalized"
+grep -Fxq 'x-trace-bravo: bravo' "$TEST_DIR/response-headers.normalized"
+[[ "$(grep '^x-trace-repeat:' "$TEST_DIR/response-headers.normalized")" == $'x-trace-repeat: first\nx-trace-repeat: second' ]]
+! grep -q '^x-trace-empty:' "$TEST_DIR/response-headers.normalized"
+echo 'HTTP3_RESPONSE_HEADER_NORMALIZATION=ok'
 
 RESULT="$(curl --http3-only --insecure --connect-timeout 2 --max-time 10 --silent --show-error --data-binary 'request-body' --output "$TEST_DIR/response.body" --write-out '%{http_version} %{http_code}' "https://127.0.0.1:$PORT/integration" 2>"$TEST_DIR/curl.log")"
 [[ "$RESULT" == '3 200' ]] || { echo "Expected HTTP/3 status 200; curl reported: $RESULT" >&2; exit 1; }
@@ -239,3 +278,53 @@ RESULT="$(curl --http3-only --insecure --connect-timeout 5 --max-time 12 --silen
 [[ "$(cat "$TEST_DIR/corrupt-response.body")" == 'POST:/corrupt-recovery:corrupt-recovery' ]] || { echo 'Unexpected HTTP/3 response after Initial corruption.' >&2; exit 1; }
 grep -Fqx 'CORRUPTED_FIRST_CLIENT_DATAGRAM' "$TEST_DIR/udp-proxy-corrupt.log" || { echo 'UDP corruption proxy did not corrupt the first datagram.' >&2; exit 1; }
 echo 'HTTP3_CORRUPTED_INITIAL_RECOVERED=ok'
+
+# Одновременно проверяем нормальное завершение медленного запроса и общий deadline.
+curl --http3-only --insecure --connect-timeout 2 --max-time 12 \
+    --fail --silent --show-error --output /dev/null \
+    "https://127.0.0.1:$PORT/drain-stalled" >"$TEST_DIR/stalled-curl.log" 2>&1 &
+STALLED_CURL_PID=$!
+for _ in $(seq 1 100); do
+    [[ -s "$LOCALZET_TEST_HTTP3_STALLED_FILE" ]] && break
+    kill -0 "$STALLED_CURL_PID" >/dev/null 2>&1 || { cat "$TEST_DIR/stalled-curl.log" >&2; exit 1; }
+    sleep 0.02
+done
+[[ -s "$LOCALZET_TEST_HTTP3_STALLED_FILE" ]] || { echo 'Stalled request was not accepted.' >&2; exit 1; }
+
+# SIGTERM приходит после принятия запроса, но до постановки ответа в QUIC.
+curl --http3-only --insecure --connect-timeout 2 --max-time 12 --limit-rate 512K \
+    --fail --silent --show-error --output "$TEST_DIR/drain-response.body" \
+    "https://127.0.0.1:$PORT/drain-response" >"$TEST_DIR/drain-curl.log" 2>&1 &
+SLOW_CURL_PID=$!
+for _ in $(seq 1 100); do
+    [[ -s "$LOCALZET_TEST_HTTP3_DRAIN_FILE" ]] && break
+    kill -0 "$SLOW_CURL_PID" >/dev/null 2>&1 || { cat "$TEST_DIR/drain-curl.log" >&2; exit 1; }
+    sleep 0.02
+done
+[[ -s "$LOCALZET_TEST_HTTP3_DRAIN_FILE" ]] || { echo 'Drain request was not accepted.' >&2; exit 1; }
+DRAIN_STARTED=$SECONDS
+kill -TERM "$(cat "$LOCALZET_TEST_HTTP3_PID_FILE")"
+sleep 0.25
+if curl --http3-only --insecure --connect-timeout 1 --max-time 2 --fail --silent \
+    --output /dev/null "https://127.0.0.1:$PORT/new-after-drain"; then
+    echo 'HTTP/3 accepted a new connection during graceful shutdown.' >&2
+    exit 1
+fi
+wait "$SLOW_CURL_PID" || { cat "$TEST_DIR/drain-curl.log" >&2; exit 1; }
+SLOW_CURL_PID=''
+php -r 'if(file_get_contents($argv[1]) !== str_repeat("d", 1024*1024))exit(1);' "$TEST_DIR/drain-response.body"
+# Незавершённый запрос удерживает worker до deadline, но не бесконечно.
+kill -0 "$SERVER_PID" || { echo 'Supervisor exited before the stalled request deadline.' >&2; exit 1; }
+wait "$SERVER_PID"
+SERVER_PID=''
+[[ "$((SECONDS - DRAIN_STARTED))" -le 10 ]] || { echo 'Graceful shutdown exceeded its configured deadline.' >&2; exit 1; }
+if wait "$STALLED_CURL_PID"; then
+    echo 'Stalled request unexpectedly completed successfully.' >&2
+    exit 1
+fi
+STALLED_CURL_PID=''
+echo 'HTTP3_GRACEFUL_DEADLINE_BOUNDED=ok'
+grep -Fqx 'response=1;stopping=1' "$LOCALZET_TEST_HTTP3_DRAIN_FILE"
+[[ "$(wc -l <"$LOCALZET_TEST_HTTP3_EXIT_FILE")" -eq 3 ]]
+[[ "$(sort -u "$LOCALZET_TEST_HTTP3_EXIT_FILE")" == 'clean' ]]
+echo 'HTTP3_GRACEFUL_SHUTDOWN_DRAINS_ACCEPTED_RESPONSE=ok'

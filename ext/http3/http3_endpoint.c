@@ -153,6 +153,7 @@ typedef struct _h3_endpoint {
     uint8_t retry_secret[32];
     uint64_t next_connection_id;
     zend_bool initialized;
+    zend_bool draining;
     zend_object std;
 } h3_endpoint;
 
@@ -413,6 +414,7 @@ static zend_bool h3_header_name_valid(zend_string *name)
     if (ZSTR_LEN(name) == 0) return 0;
     for (i = 0; i < ZSTR_LEN(name); i++) {
         unsigned char ch = (unsigned char)ZSTR_VAL(name)[i];
+        if (ch == 0) return 0;
         if (!(ch >= 'A' && ch <= 'Z') && !(ch >= 'a' && ch <= 'z')
             && !(ch >= '0' && ch <= '9') && strchr("!#$%&'*+-.^_`|~", ch) == NULL) return 0;
     }
@@ -888,6 +890,58 @@ static int h3_http_stream_close(nghttp3_conn *http, int64_t stream_id, uint64_t 
     return 0;
 }
 
+/* Передаём подтверждённые QUIC-байты в HTTP/3: буферы нельзя освобождать
+ * до подтверждения доставки или окончательного закрытия потока. */
+static int h3_acked_stream_data(ngtcp2_conn *conn, int64_t stream_id,
+                                uint64_t offset, uint64_t datalen,
+                                void *user_data, void *stream_user_data)
+{
+    h3_connection *connection = (h3_connection *)user_data;
+    (void)conn;
+    (void)offset;
+    (void)stream_user_data;
+    if (connection->http == NULL) return 0;
+    return nghttp3_conn_add_ack_offset(connection->http, stream_id, datalen) == 0
+        ? 0 : NGTCP2_ERR_CALLBACK_FAILURE;
+}
+
+static int h3_quic_stream_close(ngtcp2_conn *conn, uint32_t flags,
+                                int64_t stream_id, uint64_t app_error_code,
+                                void *user_data, void *stream_user_data)
+{
+    h3_connection *connection = (h3_connection *)user_data;
+    int rv;
+    (void)conn;
+    (void)stream_user_data;
+    if (connection->http == NULL) return 0;
+    if (!(flags & NGTCP2_STREAM_CLOSE_FLAG_APP_ERROR_CODE_SET) || app_error_code == 0)
+        app_error_code = NGHTTP3_H3_NO_ERROR;
+    rv = nghttp3_conn_close_stream(connection->http, stream_id, app_error_code);
+    return rv == 0 || rv == NGHTTP3_ERR_STREAM_NOT_FOUND ? 0 : NGTCP2_ERR_CALLBACK_FAILURE;
+}
+
+/* nghttp3 отклоняет новые запросы после GOAWAY через эти callbacks.
+ * Передаём отмену в QUIC отдельно для каждого направления потока. */
+static int h3_stop_sending(nghttp3_conn *http, int64_t stream_id,
+                           uint64_t app_error_code, void *user_data, void *stream_user_data)
+{
+    h3_connection *connection = (h3_connection *)user_data;
+    (void)http;
+    (void)stream_user_data;
+    return ngtcp2_conn_shutdown_stream_read(connection->quic, 0, stream_id, app_error_code) == 0
+        ? 0 : NGHTTP3_ERR_CALLBACK_FAILURE;
+}
+
+static int h3_reset_stream(nghttp3_conn *http, int64_t stream_id,
+                           uint64_t app_error_code, void *user_data, void *stream_user_data)
+{
+    h3_connection *connection = (h3_connection *)user_data;
+    (void)http;
+    (void)stream_user_data;
+    return ngtcp2_conn_shutdown_stream_write(connection->quic, 0, stream_id, app_error_code) == 0
+        ? 0 : NGHTTP3_ERR_CALLBACK_FAILURE;
+}
+
 static int h3_recv_stream_data(ngtcp2_conn *conn, uint32_t flags, int64_t stream_id,
                                uint64_t offset, const uint8_t *data, size_t len,
                                void *user_data, void *stream_user_data)
@@ -956,6 +1010,8 @@ static int h3_setup_http(h3_connection *connection)
     int rv;
     memset(&callbacks, 0, sizeof(callbacks));
     callbacks.stream_close = h3_http_stream_close;
+    callbacks.stop_sending = h3_stop_sending;
+    callbacks.reset_stream = h3_reset_stream;
     callbacks.recv_data = h3_recv_body;
     callbacks.deferred_consume = h3_deferred_consume;
     callbacks.begin_headers = h3_begin_headers;
@@ -1104,6 +1160,8 @@ static int h3_create_connection(h3_endpoint *endpoint, const ngtcp2_pkt_hd *hd,
     callbacks.recv_crypto_data = h3_recv_crypto;
     callbacks.handshake_completed = h3_handshake_completed;
     callbacks.recv_stream_data = h3_recv_stream_data;
+    callbacks.acked_stream_data_offset = h3_acked_stream_data;
+    callbacks.stream_close = h3_quic_stream_close;
     callbacks.extend_max_stream_data = h3_extend_max_stream_data;
     callbacks.encrypt = ngtcp2_crypto_encrypt_cb;
     callbacks.decrypt = ngtcp2_crypto_decrypt_cb;
@@ -1361,6 +1419,8 @@ PHP_METHOD(Http3Endpoint, receive)
     connection = h3_find_connection(endpoint, &remote, remote_len,
                                      version_cid.dcid, version_cid.dcidlen);
     if (connection == NULL) {
+        /* Во время остановки обрабатываем пакеты только известных соединений. */
+        if (endpoint->draining) RETURN_NULL();
         rv = ngtcp2_accept(&hd, (const uint8_t *)ZSTR_VAL(datagram), ZSTR_LEN(datagram));
         if (rv != 0 || hd.type != NGTCP2_PKT_INITIAL
             || ZSTR_LEN(datagram) < H3_MIN_INITIAL_DATAGRAM_BYTES) RETURN_NULL();
@@ -1405,10 +1465,14 @@ PHP_METHOD(Http3Endpoint, receive)
         h3_discard_connection(endpoint, connection);
         RETURN_NULL();
     }
-    if (rv != 0 && rv != NGTCP2_ERR_DISCARD_PKT) {
-        if (rv == NGTCP2_ERR_DRAINING || ngtcp2_err_is_fatal(rv)) {
+    if (rv == NGTCP2_ERR_DRAINING) {
+        /* Peer уже закрыл QUIC. Не посылаем встречный CONNECTION_CLOSE. */
+        h3_event_enqueue(endpoint, "closed", connection, "peer_close");
+        h3_discard_connection(endpoint, connection);
+        RETURN_NULL();
+    }
+    if (rv != 0 && rv != NGTCP2_ERR_DISCARD_PKT && ngtcp2_err_is_fatal(rv)) {
         connection->closing = 1;
-        }
     }
     h3_emit_packets(connection);
     if (atomic_load(&h3_random_failed)) {
@@ -1469,6 +1533,40 @@ PHP_METHOD(Http3Endpoint, drainOutput)
         efree(output->datagram);
         efree(output);
     }
+}
+
+/* GOAWAY фиксирует границу принятых запросов. Даже после ACK всех потоков
+ * клиент может ещё читать данные из своего буфера. Не отправляем
+ * CONNECTION_CLOSE по одному лишь признаку nghttp3_conn_is_drained:
+ * ждём закрытия со стороны клиента или общего срока остановки worker-а. */
+PHP_METHOD(Http3Endpoint, beginDrain)
+{
+    h3_endpoint *endpoint = Z_H3_ENDPOINT_P(ZEND_THIS);
+    h3_connection *connection, *next;
+    ZEND_PARSE_PARAMETERS_NONE();
+    if (endpoint->draining) RETURN_NULL();
+    endpoint->draining = 1;
+    for (connection = endpoint->connections; connection != NULL; connection = next) {
+        next = connection->next;
+        if (!connection->connected || connection->http == NULL) {
+            h3_close_connection(endpoint, connection, "graceful_handshake_cancel");
+            continue;
+        }
+        if (nghttp3_conn_shutdown(connection->http) != 0) {
+            h3_close_connection(endpoint, connection, "goaway_error");
+            continue;
+        }
+        h3_emit_packets(connection);
+        if (connection->closing)
+            h3_close_connection(endpoint, connection, "goaway_output_error");
+    }
+}
+
+PHP_METHOD(Http3Endpoint, hasPendingDrain)
+{
+    h3_endpoint *endpoint = Z_H3_ENDPOINT_P(ZEND_THIS);
+    ZEND_PARSE_PARAMETERS_NONE();
+    RETURN_BOOL(endpoint->draining && (endpoint->connections != NULL || endpoint->output_head != NULL));
 }
 
 PHP_METHOD(Http3Endpoint, nextTimeout)
@@ -1539,6 +1637,8 @@ PHP_METHOD(Http3Endpoint, submitResponse)
     h3_stream *stream;
     nghttp3_nv *nva;
     size_t nvlen = 1, field_count = 0, total_bytes = 0, index = 1;
+    size_t name_offset = 0;
+    uint8_t *name_storage;
     zend_bool response_cl_seen = 0;
     uint64_t response_cl = 0;
     zend_string *status_value;
@@ -1652,6 +1752,9 @@ PHP_METHOD(Http3Endpoint, submitResponse)
         RETURN_THROWS();
     }
     nva = ecalloc(nvlen, sizeof(*nva));
+    /* nghttp3 копирует поля только при submit_response. Храним нормализованные
+     * имена в одном ограниченном буфере, который живёт до завершения вызова. */
+    name_storage = emalloc(total_bytes > 0 ? total_bytes : 1);
     status_value = strpprintf(0, "%ld", status);
     nva[0].name = (uint8_t *)":status";
     nva[0].namelen = sizeof(":status") - 1;
@@ -1660,55 +1763,33 @@ PHP_METHOD(Http3Endpoint, submitResponse)
     nva[0].flags = NGHTTP3_NV_FLAG_NONE;
     ZEND_HASH_FOREACH_STR_KEY_VAL(headers, key, value) {
         zval *header_value;
-        zend_string *lower = zend_string_init(ZSTR_VAL(key), ZSTR_LEN(key), 0);
-        size_t i;
-        for (i = 0; i < ZSTR_LEN(lower); i++) {
-            unsigned char ch = (unsigned char)ZSTR_VAL(lower)[i];
-            if (ch >= 'A' && ch <= 'Z') ZSTR_VAL(lower)[i] = (char)(ch + ('a' - 'A'));
-            else if (!(ch >= 'a' && ch <= 'z') && !(ch >= '0' && ch <= '9')
-                     && strchr("!#$%&'*+-.^_`|~", ch) == NULL) {
-                zend_string_release(lower);
-                efree(nva);
-                zend_string_release(status_value);
-                zend_value_error("HTTP/3 response header name contains an invalid byte.");
-                RETURN_THROWS();
-            }
-        }
-        if (zend_string_equals_literal(lower, "connection")
-            || zend_string_equals_literal(lower, "proxy-connection")
-            || zend_string_equals_literal(lower, "keep-alive")
-            || zend_string_equals_literal(lower, "transfer-encoding")
-            || zend_string_equals_literal(lower, "upgrade")) {
-            zend_string_release(lower);
-            efree(nva);
-            zend_string_release(status_value);
-            zend_value_error("HTTP/3 response cannot contain connection-specific headers.");
-            RETURN_THROWS();
+        uint8_t *lower;
+        size_t i, name_len = ZSTR_LEN(key);
+        /* Все типы, имена и длины уже проверены первым проходом.
+         * Пустой список не создаёт полей и не занимает место в буфере. */
+        if (Z_TYPE_P(value) == IS_ARRAY && zend_hash_num_elements(Z_ARRVAL_P(value)) == 0)
+            continue;
+        lower = name_storage + name_offset;
+        name_offset += name_len;
+        for (i = 0; i < name_len; i++) {
+            unsigned char ch = (unsigned char)ZSTR_VAL(key)[i];
+            lower[i] = ch >= 'A' && ch <= 'Z' ? (uint8_t)(ch + ('a' - 'A')) : ch;
         }
         if (Z_TYPE_P(value) == IS_STRING) {
-            header_value = value;
-            nva[index].name = (uint8_t *)ZSTR_VAL(lower);
-            nva[index].namelen = ZSTR_LEN(lower);
-            nva[index].value = (uint8_t *)Z_STRVAL_P(header_value);
-            nva[index].valuelen = Z_STRLEN_P(header_value);
+            nva[index].name = lower;
+            nva[index].namelen = name_len;
+            nva[index].value = (uint8_t *)Z_STRVAL_P(value);
+            nva[index].valuelen = Z_STRLEN_P(value);
             nva[index++].flags = NGHTTP3_NV_FLAG_NONE;
         } else {
             ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(value), header_value) {
-                if (Z_TYPE_P(header_value) != IS_STRING) {
-                    zend_string_release(lower);
-                    efree(nva);
-                    zend_string_release(status_value);
-                    zend_value_error("HTTP/3 response header list items must be strings.");
-                    RETURN_THROWS();
-                }
-                nva[index].name = (uint8_t *)ZSTR_VAL(lower);
-                nva[index].namelen = ZSTR_LEN(lower);
+                nva[index].name = lower;
+                nva[index].namelen = name_len;
                 nva[index].value = (uint8_t *)Z_STRVAL_P(header_value);
                 nva[index].valuelen = Z_STRLEN_P(header_value);
                 nva[index++].flags = NGHTTP3_NV_FLAG_NONE;
             } ZEND_HASH_FOREACH_END();
         }
-        zend_string_release(lower);
     } ZEND_HASH_FOREACH_END();
     if (ZSTR_LEN(body) > 0) {
         stream->response_body = emalloc(ZSTR_LEN(body));
@@ -1721,12 +1802,15 @@ PHP_METHOD(Http3Endpoint, submitResponse)
         reader_ptr = &reader;
     }
     rv = nghttp3_conn_submit_response(connection->http, stream->id, nva, nvlen, reader_ptr);
+    efree(name_storage);
     efree(nva);
     zend_string_release(status_value);
     if (rv != 0) {
         if (stream->response_body != NULL) {
             connection->buffered_bytes -= stream->response_len;
             endpoint->total_buffered_bytes -= stream->response_len;
+            stream->buffered_bytes -= stream->response_len;
+            stream->response_offset = 0;
             efree(stream->response_body);
             stream->response_body = NULL;
             stream->response_len = 0;
@@ -1853,6 +1937,8 @@ static const zend_function_entry h3_endpoint_methods[] = {
     PHP_ME(Http3Endpoint, receive, arginfo_h3_receive, ZEND_ACC_PUBLIC)
     PHP_ME(Http3Endpoint, pollEvents, arginfo_h3_none, ZEND_ACC_PUBLIC)
     PHP_ME(Http3Endpoint, drainOutput, arginfo_h3_none, ZEND_ACC_PUBLIC)
+    PHP_ME(Http3Endpoint, beginDrain, arginfo_h3_none, ZEND_ACC_PUBLIC)
+    PHP_ME(Http3Endpoint, hasPendingDrain, arginfo_h3_none, ZEND_ACC_PUBLIC)
     PHP_ME(Http3Endpoint, nextTimeout, arginfo_h3_none, ZEND_ACC_PUBLIC)
     PHP_ME(Http3Endpoint, handleTimeout, arginfo_h3_none, ZEND_ACC_PUBLIC)
     PHP_ME(Http3Endpoint, closeConnection, arginfo_h3_close, ZEND_ACC_PUBLIC)

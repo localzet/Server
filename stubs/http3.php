@@ -39,6 +39,14 @@ final class Http3Endpoint
     {
     }
 
+    public function beginDrain(): void
+    {
+    }
+
+    public function hasPendingDrain(): bool
+    {
+    }
+
     public function nextTimeout(): ?float
     {
     }

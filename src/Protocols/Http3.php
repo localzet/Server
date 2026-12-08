@@ -285,6 +285,35 @@ final class Http3
     }
 
     /**
+     * Запрещает новые QUIC-соединения и запускает GOAWAY, не снимая UDP watcher.
+     * Старые сборки расширения не поддерживают эту операцию.
+     */
+    public static function beginDrain(Server $server): bool
+    {
+        $id = spl_object_id($server);
+        if (!isset(self::$states[$id])) {
+            return false;
+        }
+        $state = & self::$states[$id];
+        if (!method_exists($state['endpoint'], 'beginDrain')) {
+            return false;
+        }
+        $state['endpoint']->beginDrain();
+        self::processEvents($server);
+        self::flushOutput($server);
+        self::scheduleTimeout($server);
+        return true;
+    }
+
+    /** Проверяет также очередь датаграмм, оставшихся после закрытия последнего потока. */
+    public static function hasPendingDrain(Server $server): bool
+    {
+        $state = self::$states[spl_object_id($server)] ?? null;
+        return $state !== null && method_exists($state['endpoint'], 'hasPendingDrain')
+            && ($state['queue_bytes'] > 0 || $state['endpoint']->hasPendingDrain());
+    }
+
+    /**
      * Release endpoint timers, writable watchers, and live connections.
      *
      * @param Server $server Listener whose endpoint is being stopped.
