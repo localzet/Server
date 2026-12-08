@@ -71,6 +71,24 @@ final class BufferedTcpSmokeConnection extends TcpConnection
     }
 }
 
+final class RegistryUdpSmokeProtocol implements ProtocolInterface
+{
+    public static function input(string $buffer, \localzet\Server\Connection\ConnectionInterface $connection): int
+    {
+        return strlen($buffer);
+    }
+
+    public static function decode(string $buffer, \localzet\Server\Connection\ConnectionInterface $connection): mixed
+    {
+        return str_starts_with($buffer, 'registry:') ? substr($buffer, 9) : null;
+    }
+
+    public static function encode(mixed $data, \localzet\Server\Connection\ConnectionInterface $connection): string
+    {
+        return 'registry:' . $data;
+    }
+}
+
 final class WorkerPolicySmokeServer extends Server
 {
     public array $recycleReasons = [];
@@ -244,6 +262,35 @@ foreach ([
     ok($definition === ['scheme' => $scheme, 'transport' => $transport, 'protocol' => $protocol, 'socket' => "$socketScheme://$address"], "legacy $scheme listener unchanged");
 }
 ok($registry->resolveClient('text')['protocol'] === '\\localzet\\Server\\Protocols\\Text', 'legacy client protocol namespace unchanged');
+
+// Проверяем реальный UDP round trip с зарегистрированным сторонним кодеком.
+$registry->register('smoke-wire', 'udp', RegistryUdpSmokeProtocol::class, RegistryUdpSmokeProtocol::class);
+$previousLoop = Server::$globalEvent;
+$registryLoop = new Select();
+Server::$globalEvent = $registryLoop;
+$wireServer = new Server('smoke-wire://127.0.0.1:0');
+$wireServer->onMessage = static function (\localzet\Server\Connection\ConnectionInterface $connection, mixed $message): void {
+    $connection->send('echo:' . $message);
+};
+$wireServer->listen();
+$wireClient = new AsyncUdpConnection('smoke-wire://' . stream_socket_get_name($wireServer->getMainSocket(), false), [], $registryLoop);
+$wireResponse = null;
+$wireClient->onMessage = static function (AsyncUdpConnection $connection, mixed $message) use (&$wireResponse): void {
+    $wireResponse = $message;
+    $connection->close();
+};
+$wireClient->send('ping');
+$registryLoop->delay(1.0, static fn () => $registryLoop->stop());
+$registryLoop->repeat(0.001, static function () use (&$wireResponse, $registryLoop): void {
+    if ($wireResponse !== null) {
+        $registryLoop->stop();
+    }
+});
+$registryLoop->run();
+$wireClient->close();
+$wireServer->unlisten();
+Server::$globalEvent = $previousLoop;
+ok($wireResponse === 'echo:ping', 'registered UDP codec works over real sockets');
 
 // Совместимость TLS проверяется и без установленного нативного расширения.
 $http3 = \localzet\Server\Protocols\Http3::class;

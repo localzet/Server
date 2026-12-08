@@ -136,12 +136,7 @@ class Server
      *
      * @var array<string,string>
      */
-    public const BUILD_IN_TRANSPORTS = [
-        'tcp' => 'tcp',
-        'udp' => 'udp',
-        'unix' => 'unix',
-        'ssl' => 'tcp',
-    ];
+    public const BUILD_IN_TRANSPORTS = ProtocolRegistry::LISTENER_TRANSPORTS;
 
     /**
      * Соответствие Localzet environment variables параметрам PHP SSL stream context.

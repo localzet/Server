@@ -52,7 +52,8 @@ final class ProtocolRegistry
         'redis' => [Redis::class, 'tcp'],
     ];
 
-    private const LISTENER_TRANSPORTS = [
+    /** Источник соответствий транспортных URI и PHP stream wrappers. */
+    public const LISTENER_TRANSPORTS = [
         'tcp' => 'tcp',
         'udp' => 'udp',
         'unix' => 'unix',
