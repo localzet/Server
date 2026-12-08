@@ -59,3 +59,51 @@ final class Http3Endpoint
     {
     }
 }
+
+
+/** Экспериментальный raw QUIC endpoint с буферизацией потока до FIN. */
+final class QuicEndpoint
+{
+    /** @param array<string,int|string> $options */
+    public function __construct(array $options)
+    {
+    }
+
+    public function receive(string $datagram, string $remoteAddress, string $localAddress): void
+    {
+    }
+
+    /** @return list<array<string,mixed>> */
+    public function pollEvents(): array
+    {
+    }
+
+    /** @return list<array{address:string,datagram:string}> */
+    public function drainOutput(): array
+    {
+    }
+
+    public function submitStream(int $connectionId, int $streamId, string $data): void
+    {
+    }
+
+    public function beginDrain(): void
+    {
+    }
+
+    public function hasPendingDrain(): bool
+    {
+    }
+
+    public function nextTimeout(): ?float
+    {
+    }
+
+    public function handleTimeout(): void
+    {
+    }
+
+    public function closeConnection(int $connectionId): void
+    {
+    }
+}
