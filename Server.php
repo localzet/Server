@@ -252,6 +252,9 @@ class Server
     /** Диагностическая ошибка UDP-сокета, не привязанная к QUIC connection. @var ?callable */
     public $onQuicUdpError = null;
 
+    /** Успешная валидация нового пути QUIC. @var ?callable */
+    public $onQuicPathValidated = null;
+
     /** Закрытое QUIC-соединение. @var ?callable */
     public $onQuicClose = null;
 

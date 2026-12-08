@@ -71,6 +71,9 @@ abstract class QuicEngine implements PacketEngineInterface, QuicStreamEngine, Qu
                 || isset($options['pmtud']) || ($options['max_datagram_frame_size'] ?? 0) > 1200)) {
             throw new LogicException('Native QUIC path MTU options require a compatible extension.');
         }
+        if (($options['allow_rebinding'] ?? 0) !== 0 && !method_exists(QuicEndpoint::class, 'supportsRebinding')) {
+            throw new LogicException('Native QUIC rebinding is unavailable.');
+        }
         $this->endpoint = new QuicEndpoint(array_replace($options, [
             'client' => $localIsServer ? 0 : 1,
             'streaming_receive' => 1,
