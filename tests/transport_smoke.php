@@ -319,6 +319,108 @@ transportOk($receivedCount === 1, 'resumed listener dispatches queued datagram')
 transportOk($listener === null && $companion === null, 'listener close clears resources and is idempotent');
 fclose($connection);
 
+
+// Проверяем обе роли QUIC без native расширения. Заглушка хранит только
+// вызовы движка: управление направлениями, буфером и EOF проверяет PHP API.
+$quicEngine = new class implements \localzet\Server\Transport\Quic\QuicStreamEngine {
+    public array $calls = [];
+    public ?int $nextStream = null;
+
+    public function openStream(int $connectionId, bool $bidirectional): ?int
+    {
+        $this->calls[] = ['open', $connectionId, $bidirectional];
+        return $this->nextStream;
+    }
+
+    public function getWritableBytes(int $connectionId, int $streamId): int
+    {
+        return 3;
+    }
+
+    public function writeStream(int $connectionId, int $streamId, string $data): int
+    {
+        $this->calls[] = ['write', $connectionId, $streamId, substr($data, 0, 3)];
+        return min(3, strlen($data));
+    }
+
+    public function finishStream(int $connectionId, int $streamId): void
+    {
+        $this->calls[] = ['finish', $connectionId, $streamId];
+    }
+
+    public function resetStream(int $connectionId, int $streamId, int $applicationErrorCode): void
+    {
+        $this->calls[] = ['reset', $connectionId, $streamId, $applicationErrorCode];
+    }
+
+    public function stopReceiving(int $connectionId, int $streamId, int $applicationErrorCode): void
+    {
+        $this->calls[] = ['stop', $connectionId, $streamId, $applicationErrorCode];
+    }
+
+    public function consumeStream(int $connectionId, int $streamId, int $bytes): void
+    {
+        $this->calls[] = ['consume', $connectionId, $streamId, $bytes];
+    }
+
+    public function abortConnection(int $connectionId, int $applicationErrorCode): void
+    {
+        $this->calls[] = ['abort', $connectionId, $applicationErrorCode];
+    }
+
+    public function changed(): void
+    {
+    }
+};
+
+foreach ([false, true] as $isServer) {
+    $localBit = $isServer ? 1 : 0;
+    $remoteBit = $localBit ^ 1;
+    $quicEngine->calls = [];
+    $quic = new \localzet\Server\Transport\Quic\QuicConnection(
+        $quicEngine, 42, '127.0.0.1:1234', '127.0.0.1:4433', $isServer,
+    );
+    transportOk($quic->isServer() === $isServer, 'QUIC preserves local endpoint role');
+    $incoming = [];
+    $quic->onStream = static function ($stream) use (&$incoming): void {
+        $incoming[] = $stream->getId();
+    };
+    $quicEngine->nextStream = $localBit | 2;
+    $send = $quic->openStream(false);
+    transportOk($send !== null && $send->isLocallyInitiated() && $send->canSend() && !$send->canReceive(), 'local unidirectional QUIC stream permits only send');
+    transportOk($send->write('abcd') === 3, 'QUIC engine accepts a prefix');
+    $send->finish();
+    transportOk(!$send->canSend(), 'local FIN closes only send direction');
+
+    $remoteUni = $remoteBit | 2;
+    $quic->dispatch(['type' => 'stream_data', 'stream_id' => $remoteUni, 'data' => 'abc', 'offset' => 0, 'fin' => true]);
+    $receive = $quic->getStream($remoteUni);
+    transportOk($incoming === [$remoteUni] && $receive !== null && !$receive->isLocallyInitiated() && !$receive->canSend(), 'remote unidirectional QUIC stream permits only receive');
+    transportOk($receive->read(2) === 'ab' && $receive->read(2) === 'c' && $receive->read(1) === null, 'QUIC buffered input survives FIN and ends with EOF');
+    transportOk(in_array(['consume', 42, $remoteUni, 2], $quicEngine->calls, true)
+        && in_array(['consume', 42, $remoteUni, 1], $quicEngine->calls, true), 'QUIC returns receive credit for bytes actually read');
+
+    $quicEngine->nextStream = $localBit;
+    $bidi = $quic->openStream();
+    transportOk($bidi !== null && $bidi->canReceive() && $bidi->canSend(), 'local bidirectional QUIC stream supports both directions');
+    $bidi->reset(9);
+    transportOk(!$bidi->canSend() && $bidi->canReceive(), 'RESET_STREAM does not stop opposite direction');
+    $bidi->stopReceiving(10);
+    transportOk(!$bidi->canReceive(), 'STOP_SENDING stops receive direction');
+
+    $quic->dispatch(['type' => 'stream_data', 'stream_id' => $localBit + 4, 'data' => 'x', 'offset' => 0, 'fin' => false]);
+    transportOk($quic->getStream($localBit + 4) === null, 'unknown local stream is not created by peer events');
+    $quic->dispatch(['type' => 'stream_data', 'stream_id' => $remoteBit, 'data' => 'x', 'offset' => 0, 'fin' => false]);
+    $peerBidi = $quic->getStream($remoteBit);
+    transportOk($peerBidi !== null && $peerBidi->canSend() && $peerBidi->canReceive() && $incoming === [$remoteUni, $remoteBit], 'remote bidirectional stream is dispatched for either role');
+
+    $quicEngine->nextStream = null;
+    transportOk($quic->openStream() === null, 'QUIC preserves temporary stream credit exhaustion');
+    $quic->abort(11);
+    transportOk($quic->isClosed() && $quic->getStreams() === []
+        && in_array(['abort', 42, 11], $quicEngine->calls, true), 'QUIC abort closes all streams and forwards application error');
+}
+
 echo "TRANSPORT_CONTRACTS=ok\n";
 
 // quic:// разрешается в UDP carrier без подмены byte-stream кодеком.
