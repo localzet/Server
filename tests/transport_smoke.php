@@ -215,7 +215,7 @@ stream_set_blocking($runtimePeer, false);
 $runtimeLocal = stream_socket_get_name($runtimeSocket, false);
 $runtimeRemote = stream_socket_get_name($runtimePeer, false);
 $packetLoop = new Select();
-$engine = new class implements \localzet\Server\Transport\PacketEngineInterface {
+$engine = new class () implements \localzet\Server\Transport\PacketEngineInterface {
     public array $received = [];
     public array $output = [];
     public ?float $timeout = 0.001;
@@ -254,10 +254,18 @@ $packetRuntime = new \localzet\Server\Transport\DatagramTransportRuntime(
     $packetLoop,
     $runtimeSocket,
     $runtimeLocal,
-    static function () use (&$runtimeEvents): void { ++$runtimeEvents; },
-    static function (int $bytes) use (&$runtimeRead): void { $runtimeRead += $bytes; },
-    static function (int $bytes) use (&$runtimeWritten): void { $runtimeWritten += $bytes; },
-    static function (Throwable $e) use (&$runtimeErrors): void { $runtimeErrors[] = $e; },
+    static function () use (&$runtimeEvents): void {
+        ++$runtimeEvents;
+    },
+    static function (int $bytes) use (&$runtimeRead): void {
+        $runtimeRead += $bytes;
+    },
+    static function (int $bytes) use (&$runtimeWritten): void {
+        $runtimeWritten += $bytes;
+    },
+    static function (Throwable $e) use (&$runtimeErrors): void {
+        $runtimeErrors[] = $e;
+    },
 );
 try {
     $packetRuntime->receive('ping', $runtimeRemote);
