@@ -26,7 +26,7 @@ docker run --rm \
     trap cleanup EXIT
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq
-    apt-get install -y --no-install-recommends $PHPIZE_DEPS pkg-config curl libnghttp2-dev nghttp2-client libngtcp2-dev libngtcp2-crypto-gnutls-dev libnghttp3-dev libgnutls28-dev python3-aioquic
+    apt-get install -y --no-install-recommends $PHPIZE_DEPS pkg-config curl libnghttp2-dev nghttp2-client libngtcp2-dev libngtcp2-crypto-gnutls-dev libnghttp3-dev libgnutls28-dev python3-aioquic openssl
     # Для проверки сигналов и настоящего multi-worker режима нужен pcntl.
     if ! php -m | grep -qix pcntl; then
       docker-php-ext-install -j2 pcntl
@@ -54,6 +54,7 @@ docker run --rm \
     php -dextension=/workspace/ext/http3/modules/localzet_http3.so --ri localzet_http3 >/dev/null
     bash tests/ext_http3/server-integration.sh /workspace/ext/http3/modules/localzet_http3.so /workspace/ext/http2/modules/localzet_http2.so
     bash tests/ext_http3/raw-quic-integration.sh /workspace/ext/http3/modules/localzet_http3.so
+    bash tests/ext_http3/native-client-integration.sh /workspace/ext/http3/modules/localzet_http3.so
     LOCALZET_QUIC_STREAMING=1 bash tests/ext_http3/raw-quic-integration.sh /workspace/ext/http3/modules/localzet_http3.so
     LOCALZET_QUIC_STREAMING=1 LOCALZET_QUIC_MANUAL_CREDIT=1 bash tests/ext_http3/raw-quic-integration.sh /workspace/ext/http3/modules/localzet_http3.so
     LOCALZET_QUIC_PHP_API=1 bash tests/ext_http3/raw-quic-integration.sh /workspace/ext/http3/modules/localzet_http3.so

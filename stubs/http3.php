@@ -83,6 +83,11 @@ final class QuicEndpoint
     {
     }
 
+    /** Начинает исходящий handshake; ready только после события connected. */
+    public function connect(string $remoteAddress, string $localAddress, string $serverName): int
+    {
+    }
+
     public function openStream(int $connectionId, bool $bidirectional = true): ?int
     {
     }
