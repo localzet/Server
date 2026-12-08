@@ -41,7 +41,7 @@ use Throwable;
 
 /**
  * Связывает самостоятельный QUIC endpoint с UDP listener-ом Server.
- * Не владеет сокетом: master передаёт descriptor единственному worker-у.
+ * В broker режиме получает только IPC descriptor, в обычном — UDP listener.
  *
  * @internal
  */
@@ -59,15 +59,19 @@ final class QuicListener
         EventInterface $loop,
         private $socket,
         array $ssl,
+        private readonly ?QuicIpcChannel $channel = null,
+        ?string $boundAddress = null,
+        array $routingOptions = [],
     ) {
-        $local = stream_socket_get_name($socket, false);
+        $local = $boundAddress ?? stream_socket_get_name($socket, false);
         if (!is_string($local) || $local === '') {
             throw new RuntimeException('Unable to determine bound QUIC address.');
         }
         $options = self::options($server, $ssl);
         $pmtuSocket = ($options['pmtu_socket'] ?? 0) === 1;
         $this->udpErrorQueue = ($options['udp_error_queue'] ?? 0) === 1;
-        unset($options['pmtu_socket'], $options['udp_error_queue']);
+        unset($options['pmtu_socket'], $options['udp_error_queue'], $options['worker_broker']);
+        $options = array_replace($options, $routingOptions);
         if ($pmtuSocket) {
             QuicEndpoint::configurePmtuSocket($socket);
         }
@@ -85,9 +89,11 @@ final class QuicListener
                 ConnectionInterface::$statistics['bytes_written'] += $bytes;
             },
             fn (Throwable $error) => $this->reportError($error),
-            sender: $this->udpErrorQueue
+            sender: $channel !== null
+                ? static fn ($socket, string $address, string $data) => $channel->send($address, $data) ? strlen($data) : false
+                : ($this->udpErrorQueue
                 ? static fn ($socket, string $address, string $data) => QuicEndpoint::sendUdpPacket($socket, $address, $data, true)
-                : ($pmtuSocket ? QuicEndpoint::sendUdpPacket(...) : null),
+                : ($pmtuSocket ? QuicEndpoint::sendUdpPacket(...) : null)),
         );
         $this->engine->onProgress = function (): void {
             $this->runtime->flushOutput();
@@ -148,8 +154,20 @@ final class QuicListener
             || !method_exists(QuicEndpoint::class, 'getWritableBytes')) {
             throw new RuntimeException('quic:// requires the native QUIC stream extension.');
         }
-        if ($server->count !== 1 || $server->reusePort || $server->protocol !== null) {
-            throw new InvalidArgumentException('quic:// requires one worker, no reusePort and no byte-stream codec.');
+        $broker = $server->quicOptions['worker_broker'] ?? 0;
+        if (!is_int($broker) || ($broker !== 0 && $broker !== 1)
+            || $server->reusePort || $server->protocol !== null
+            || ($broker === 0 && $server->count !== 1)
+            || ($broker === 1 && ($server->count < 2 || $server->count > 64))) {
+            throw new InvalidArgumentException('quic:// requires one worker or worker_broker=1 with 2..64 workers, no reusePort and no byte-stream codec.');
+        }
+        if ($broker === 1 && (DIRECTORY_SEPARATOR !== '/' || !function_exists('pcntl_fork')
+            || !function_exists('posix_kill') || !method_exists(QuicEndpoint::class, 'routePacket'))) {
+            throw new RuntimeException('QUIC worker_broker requires Unix supervisor and native CID routing.');
+        }
+        if ($broker === 1 && (($server->quicOptions['pmtu_socket'] ?? 0) !== 0
+            || ($server->quicOptions['udp_error_queue'] ?? 0) !== 0)) {
+            throw new InvalidArgumentException('QUIC worker_broker does not yet support pmtu_socket or udp_error_queue.');
         }
         if ($server->maxRequests > 0) {
             throw new InvalidArgumentException('QUIC has no implicit message count for maxRequests; use application policy.');
@@ -252,7 +270,7 @@ final class QuicListener
         }
         $options['max_half_open_connections'] = $halfOpen;
         foreach (array_keys($options) as $key) {
-            if ($key !== 'alpn' && $key !== 'max_half_open_connections' && !isset($limits[$key]) && !isset($pathLimits[$key]) && $key !== 'pmtu_socket' && $key !== 'udp_error_queue') {
+            if ($key !== 'alpn' && $key !== 'max_half_open_connections' && !isset($limits[$key]) && !isset($pathLimits[$key]) && $key !== 'pmtu_socket' && $key !== 'udp_error_queue' && $key !== 'worker_broker') {
                 throw new InvalidArgumentException("Unknown QUIC option {$key}.");
             }
         }
@@ -274,7 +292,8 @@ final class QuicListener
             if ($this->closed) {
                 return false;
             }
-            $packet = $this->udpErrorQueue ? QuicEndpoint::receiveUdpPacket($this->socket) : DatagramSocketIo::receive($this->socket);
+            $packet = $this->channel !== null ? $this->channel->receive()
+                : ($this->udpErrorQueue ? QuicEndpoint::receiveUdpPacket($this->socket) : DatagramSocketIo::receive($this->socket));
             if ($packet === null || $packet['datagram'] === '') {
                 return false;
             }

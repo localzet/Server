@@ -1,0 +1,74 @@
+<?php
+
+declare(strict_types=1);
+
+use localzet\Server;
+use localzet\Server\Transport\Quic\QuicConnection;
+use localzet\Server\Transport\Quic\QuicStream;
+
+require dirname(__DIR__, 2) . '/vendor/autoload.php';
+
+[$script, $certificate, $key, $ready, $trace] = $argv;
+$server = new Server('quic://127.0.0.1:0', [
+    'ssl' => ['local_cert' => $certificate, 'local_pk' => $key],
+    'quic' => [
+        'alpn' => 'localzet-php-test/1',
+        'worker_broker' => 1,
+        'allow_rebinding' => 1,
+        'allow_ip_migration' => 1,
+        'max_body_bytes' => 65536,
+    ],
+]);
+$server->name = 'integration-quic-broker';
+$server->count = 2;
+$server->onServerStart = static function (Server $server) use ($ready): void {
+    $address = $server->getQuicBoundAddress();
+    if ($address === null || is_resource($server->getMainSocket())) {
+        throw new RuntimeException('QUIC broker worker must not own a UDP descriptor.');
+    }
+    $file = $ready . '.' . $server->id;
+    file_put_contents($file . '.tmp', getmypid() . ' ' . $address);
+    rename($file . '.tmp', $file);
+};
+$server->onQuicConnection = static function (QuicConnection $connection) use ($server, $trace): void {
+    file_put_contents($trace, "connect {$server->id} " . getmypid() . ' ' . $connection->getRemoteAddress() . "\n", FILE_APPEND | LOCK_EX);
+    $connection->onStream = static function (QuicStream $stream): void {
+        $pending = '';
+        $pump = static function (QuicStream $stream) use (&$pending): void {
+            if (!$stream->canSend()) {
+                return;
+            }
+            if ($pending === '' && ($capacity = $stream->getWritableBytes()) > 0) {
+                $data = $stream->read($capacity);
+                if (is_string($data)) {
+                    $pending = $data;
+                }
+            }
+            if ($pending !== '') {
+                $pending = substr($pending, $stream->write($pending));
+            }
+            if ($pending === '' && !$stream->canReceive() && $stream->getReadableBytes() === 0) {
+                $stream->finish();
+            }
+        };
+        $stream->onReadable($pump);
+        $stream->onWritable($pump);
+    };
+};
+$server->onQuicPathValidated = static function (QuicConnection $connection, string $previous) use ($server, $trace): void {
+    file_put_contents($trace . '.path', $previous . ' ' . $connection->getRemoteAddress() . "\n", FILE_APPEND | LOCK_EX);
+    file_put_contents($trace, "migrate {$server->id} " . getmypid() . ' ' . $connection->getRemoteAddress() . "\n", FILE_APPEND | LOCK_EX);
+};
+$server->onQuicError = static function (Throwable $error): void {
+    fwrite(STDERR, (string)$error . "\n");
+};
+$server->onServerStop = static function (Server $server) use ($trace): void {
+    file_put_contents($trace . '.stop', $server->id . ' ' . getmypid() . "\n", FILE_APPEND | LOCK_EX);
+};
+Server::$pidFile = $ready . '.pid';
+Server::$statusFile = $ready . '.status';
+Server::$logFile = $ready . '.log';
+Server::$stopTimeout = 3;
+$argv = [$script, 'start'];
+$_SERVER['argv'] = $argv;
+Server::runAll();

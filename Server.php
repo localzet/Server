@@ -45,6 +45,8 @@ use localzet\Server\Runtime\RuntimeSnapshotStore;
 use localzet\Server\Runtime\WorkerRestartPolicy;
 use localzet\Server\Transport\Quic\QuicConnection;
 use localzet\Server\Transport\Quic\QuicListener;
+use localzet\Server\Transport\Quic\QuicSupervisorSlots;
+use localzet\Server\Transport\Quic\QuicIpcChannel;
 use RuntimeException;
 use stdClass;
 use Throwable;
@@ -444,6 +446,11 @@ class Server
     /** @var resource|null */
     protected $http3Socket = null;
     private ?QuicListener $quicListener = null;
+    private ?QuicSupervisorSlots $quicSlots = null;
+    private ?QuicIpcChannel $quicWorkerChannel = null;
+    private ?string $quicBoundAddress = null;
+    /** @var array<string,int|string> */
+    private array $quicRoutingOptions = [];
     /** @var resource|null */
     protected $socketContext = null;
     public stdClass $context;
@@ -668,6 +675,11 @@ class Server
         if ($this->socketName === '') {
             return;
         }
+        if ($this->quicWorkerChannel !== null) {
+            $this->initializeQuicListener();
+            $this->resumeAccept();
+            return;
+        }
         if (is_resource($this->mainSocket)) {
             if ($this->socketScheme === 'quic') {
                 $this->validateListenerConfiguration();
@@ -763,7 +775,18 @@ class Server
     private function initializeQuicListener(): void
     {
         if ($this->socketScheme === 'quic' && $this->quicListener === null && self::$globalEvent !== null) {
-            $this->quicListener = new QuicListener($this, self::$globalEvent, $this->mainSocket, $this->sslOptions());
+            if (($this->quicOptions['worker_broker'] ?? 0) === 1 && $this->quicWorkerChannel === null) {
+                throw new RuntimeException('QUIC worker_broker requires Server::runAll() supervisor.');
+            }
+            $this->quicListener = new QuicListener(
+                $this,
+                self::$globalEvent,
+                $this->quicWorkerChannel?->socket() ?? $this->mainSocket,
+                $this->sslOptions(),
+                $this->quicWorkerChannel,
+                $this->quicBoundAddress,
+                $this->quicRoutingOptions
+            );
         }
     }
 
@@ -786,6 +809,8 @@ class Server
 
     public function unlisten(): void
     {
+        $this->quicSlots?->close();
+        $this->quicSlots = null;
         if ($this->quicListener !== null) {
             $listener = $this->quicListener;
             $this->quicListener = null;
@@ -794,18 +819,39 @@ class Server
         if ($this->usesHttp3Endpoint()) {
             Http3::shutdown($this);
         }
+        if ($this->quicWorkerChannel !== null) {
+            $ipc = $this->quicWorkerChannel->socket();
+            ListenerSocket::close($ipc, self::$globalEvent);
+            $this->quicWorkerChannel = null;
+            $this->quicRoutingOptions = [];
+        }
         ListenerSocket::close($this->http3Socket, self::$globalEvent);
         ListenerSocket::close($this->mainSocket, self::$globalEvent);
         $this->pauseAccept = true;
     }
 
+    /** @return resource|null */
+    private function acceptSocket()
+    {
+        return $this->quicWorkerChannel?->socket() ?? $this->mainSocket;
+    }
+
+    /** Фактический адрес UDP listener, в том числе в broker worker-е без UDP descriptor. */
+    public function getQuicBoundAddress(): ?string
+    {
+        if ($this->socketScheme !== 'quic') {
+            return null;
+        }
+        return $this->quicBoundAddress ?? (is_resource($this->mainSocket) ? (stream_socket_get_name($this->mainSocket, false) ?: null) : null);
+    }
+
     public function pauseAccept(): void
     {
-        if ($this->pauseAccept || !is_resource($this->mainSocket)) {
+        if ($this->pauseAccept || !is_resource($this->acceptSocket())) {
             return;
         }
         $this->pauseAccept = true;
-        ListenerSocket::pause($this->mainSocket, self::$globalEvent);
+        ListenerSocket::pause($this->acceptSocket(), self::$globalEvent);
         if ($this->isHttp3Worker()) {
             ListenerSocket::pause($this->http3Socket, self::$globalEvent);
         }
@@ -813,12 +859,12 @@ class Server
 
     public function resumeAccept(): void
     {
-        if ($this->stopping || !is_resource($this->mainSocket) || self::$globalEvent === null) {
+        if ($this->stopping || !is_resource($this->acceptSocket()) || self::$globalEvent === null) {
             return;
         }
         $this->pauseAccept = false;
         ListenerSocket::resume(
-            $this->mainSocket,
+            $this->acceptSocket(),
             self::$globalEvent,
             $this->transport === 'udp' ? $this->acceptUdpConnection(...) : $this->acceptTcpConnection(...),
         );
@@ -1167,7 +1213,7 @@ class Server
         }
         if ($drainingQuic) {
             // Новые QUIC соединения запрещены, но существующим ещё нужны ACK.
-            ListenerSocket::resume($server->mainSocket, self::$globalEvent, $server->acceptUdpConnection(...));
+            ListenerSocket::resume($server->acceptSocket(), self::$globalEvent, $server->acceptUdpConnection(...));
             $server->pauseAccept = true;
         } elseif ($drainingHttp3) {
             if ($server->protocol !== Http3::class) {
@@ -1964,6 +2010,12 @@ class Server
     protected static function performHotUpgrade(): void
     {
         self::$hotUpgradeRequested = false;
+        foreach (self::$servers as $server) {
+            if ($server->quicSlots !== null) {
+                self::log('Hot upgrade aborted: QUIC broker descriptor transfer is not supported.');
+                return;
+            }
+        }
 
         if (!HotUpgradeBroker::isSupported()) {
             self::log('Hot upgrade requested, but this runtime does not support SCM_RIGHTS/pcntl_exec.');
@@ -2087,6 +2139,12 @@ class Server
         $oldServers = is_array($metadata['servers'] ?? null) ? array_values($metadata['servers']) : [];
         $newServers = array_values(self::$servers);
         $topologyMatches = count($oldServers) === count($newServers);
+        foreach ($newServers as $server) {
+            if (($server->quicOptions['worker_broker'] ?? 0) === 1) {
+                // Старое поколение не передало broker topology: только restart.
+                $topologyMatches = false;
+            }
+        }
 
         if ($topologyMatches) {
             foreach ($newServers as $index => $server) {
@@ -2296,11 +2354,22 @@ class Server
 
     protected static function forkOne(self $server, int $id): void
     {
+        if ($server->socketScheme === 'quic' && ($server->quicOptions['worker_broker'] ?? 0) === 1) {
+            $server->quicSlots ??= new QuicSupervisorSlots(
+                $server->mainSocket,
+                new \localzet\Server\Events\Select(),
+                $server->count,
+                static fn (Throwable $e) => self::log($e)
+            );
+            $server->quicSlots->prepare($id);
+        }
         $pid = pcntl_fork();
         if ($pid < 0) {
+            $server->quicSlots?->cancel();
             throw new RuntimeException('pcntl_fork failed.');
         }
         if ($pid > 0) {
+            $server->quicSlots?->commitParent();
             self::$pidMap[$server->serverObjectId][$pid] = $pid;
             self::$childIdMap[$pid] = $id;
             self::$childStartedAt[$pid] = microtime(true);
@@ -2321,6 +2390,16 @@ class Server
             self::$pidLockHandle = null;
         }
         self::closeMasterControlChannelInWorker();
+
+        // Каждый worker наследует все master IPC ends, но оставляет только свой.
+        if ($server->quicSlots !== null) {
+            $server->quicBoundAddress = $server->getQuicBoundAddress();
+            $child = $server->quicSlots->takeChild();
+            $server->quicSlots = null;
+            $server->quicWorkerChannel = $child['channel'];
+            $server->quicRoutingOptions = $child['options'];
+            ListenerSocket::close($server->mainSocket, null);
+        }
 
         self::$masterPid = (int)(posix_getppid() ?: 0);
         self::$activeWorkerServerId = $server->serverObjectId;
@@ -2346,6 +2425,35 @@ class Server
         self::$status = self::STATUS_RUNNING;
         self::$globalEvent->run();
         exit(0);
+    }
+
+    /** Master multiplexes broker UDP/IPC descriptors alongside waitpid. */
+    private static function pollQuicBrokers(): void
+    {
+        $read = [];
+        $owners = [];
+        foreach (self::$servers as $server) {
+            $broker = $server->quicSlots?->broker();
+            if ($broker !== null) {
+                foreach ($broker->readableSockets() as $socket) {
+                    $read[] = $socket;
+                    $owners[(int)$socket] = $broker;
+                }
+            }
+        }
+        if ($read === []) {
+            usleep(50_000);
+            return;
+        }
+        $write = $except = [];
+        if (@stream_select($read, $write, $except, 0, 50_000) === false) {
+            // EINTR при сигнале; не создаём busy loop.
+            usleep(1_000);
+            return;
+        }
+        foreach ($read as $socket) {
+            $owners[(int)$socket]->dispatchReadable($socket);
+        }
     }
 
     protected static function monitorChildren(): void
@@ -2400,7 +2508,7 @@ class Server
                 break;
             }
 
-            usleep(50_000);
+            self::pollQuicBrokers();
         }
 
         // Забираем возможные SIGKILL-exits, чтобы master не оставлял zombies.
@@ -2443,6 +2551,7 @@ class Server
             return;
         }
 
+        $owner->quicSlots?->retire(self::$childIdMap[$pid] ?? 0);
         $callback = self::$onServerExit;
         if ($callback !== null) {
             try {
