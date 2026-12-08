@@ -258,6 +258,8 @@ The legacy `ConnectionInterface` abstract class and existing send/close callback
 - `ByteStreamInterface` — ordered bytes, raw send, read pause/resume, queue sizes and graceful end; implemented by TCP and async TCP (including TLS and Unix stream sockets).
 - `DatagramEndpointInterface` — explicit raw `sendDatagram(string): bool` and `getMaxDatagramSize()`; implemented by UDP and async UDP. Empty datagrams are valid. Async UDP discards oversized incoming datagrams in full instead of passing truncated data to a codec.
 
+- `MultiplexedConnectionInterface` and `MultiplexedStreamInterface` — contracts for independent logical streams, partial writes, read/write readiness, FIN, reset and receive cancellation. These are extension points, not a claim that the current native HTTP/3 endpoint implements generic QUIC. The QUIC stream ID helper models the four RFC 9000 stream types and requires 64-bit PHP.
+
 A successful send is not a delivery acknowledgment from the remote application. HTTP/3 exposes endpoint capabilities only; its response-oriented API does not claim support for generic QUIC streams or raw QUIC datagrams.
 
 ## Gateway

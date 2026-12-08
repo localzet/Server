@@ -268,6 +268,46 @@ ok(!$reloadPolicy::gracefulDeadlineExpired($reloadCurrent, 102.99, 3.0) && $relo
 ok(!$reloadPolicy::gracefulDeadlineExpired(array_replace($reloadCurrent, ['started_at' => PHP_FLOAT_MAX]), 200.0, 3.0), 'rolling reload escalates only once until worker reap');
 ok(!$reloadPolicy::gracefulDeadlineExpired(array_replace($reloadCurrent, ['graceful' => false]), 200.0, 3.0), 'non-graceful reload timeout policy is unchanged');
 
+// QUIC stream IDs: четыре независимых пространства и ограничения направления.
+$quicId = \localzet\Server\Transport\Quic\StreamId::class;
+foreach ([false, true] as $isServer) {
+    foreach ([true, false] as $bidirectional) {
+        $baseId = ($isServer ? 1 : 0) + ($bidirectional ? 0 : 2);
+        foreach ([0, 1, 17] as $ordinal) {
+            $id = $quicId::compose($ordinal, $isServer, $bidirectional);
+            ok($id === $baseId + 4 * $ordinal && $quicId::ordinal($id) === $ordinal, 'QUIC stream ID preserves ordinal and type');
+            ok($quicId::initiatedByServer($id) === $isServer && $quicId::isBidirectional($id) === $bidirectional, 'QUIC stream ID direction and initiator');
+            foreach ([false, true] as $localIsServer) {
+                $local = $localIsServer === $isServer;
+                ok($quicId::isLocallyInitiated($id, $localIsServer) === $local, 'QUIC local initiator classification');
+                ok($quicId::allowsSend($id, $localIsServer) === ($bidirectional || $local), 'QUIC stream send direction');
+                ok($quicId::allowsReceive($id, $localIsServer) === ($bidirectional || !$local), 'QUIC stream receive direction');
+            }
+            ok($quicId::next($id) === $id + 4, 'QUIC next stream ID preserves type');
+        }
+    }
+}
+if (PHP_INT_SIZE === 8) {
+    $lastId = $quicId::compose($quicId::MAX_ORDINAL, true, false);
+    ok($lastId === $quicId::MAX_ID, 'QUIC maximum 62-bit stream ID');
+    foreach ([-1, $quicId::MAX_ID + 1] as $invalidId) {
+        $rejected = false;
+        try {
+            $quicId::validate($invalidId);
+        } catch (InvalidArgumentException) {
+            $rejected = true;
+        }
+        ok($rejected, 'QUIC invalid stream ID rejected');
+    }
+    $rejected = false;
+    try {
+        $quicId::next($lastId);
+    } catch (OverflowException) {
+        $rejected = true;
+    }
+    ok($rejected, 'QUIC stream ID exhaustion does not wrap');
+}
+
 // Проверяем подключение внешних кодеков без копирования в namespace Server.
 $registry = \localzet\Server\Protocols\ProtocolRegistry::class;
 $registry::register('smoke+tcp', 'tcp', BatchSmokeProtocol::class, BatchSmokeProtocol::class);

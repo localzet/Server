@@ -203,6 +203,8 @@ Request::$maxMultipartParts = 256;
 - `ByteStreamInterface` — упорядоченные байты, raw send, пауза и возобновление чтения, размеры очередей и graceful end; реализован TCP и async TCP (включая TLS и Unix stream).
 - `DatagramEndpointInterface` — явная отправка без кодека `sendDatagram(string): bool` и `getMaxDatagramSize()`; реализован UDP и async UDP. Пустая датаграмма допустима, а AsyncUDP отбрасывает слишком большую входящую датаграмму целиком, не передавая кодеку усечённые данные.
 
+- `MultiplexedConnectionInterface` и `MultiplexedStreamInterface` — контракты независимых логических потоков, частичной записи, готовности чтения/записи, FIN, сброса и отмены приёма. Это точки расширения, а не утверждение о поддержке generic QUIC в текущем нативном HTTP/3 endpoint-е. Вспомогательный класс идентификаторов QUIC-потоков моделирует четыре типа потоков RFC 9000 и требует 64-битного PHP.
+
 Успешная отправка не означает подтверждения доставки удалённым приложением. HTTP/3 предоставляет только общий endpoint-контракт: его API ответов пока не является универсальным API QUIC streams или raw QUIC datagrams.
 
 ## Gateway
