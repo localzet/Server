@@ -10,7 +10,7 @@ from pathlib import Path
 
 from aioquic.asyncio import QuicConnectionProtocol, connect
 from aioquic.quic.configuration import QuicConfiguration
-from aioquic.quic.events import StreamDataReceived, StreamReset, StopSendingReceived
+from aioquic.quic.events import DatagramFrameReceived, StreamDataReceived, StreamReset, StopSendingReceived
 
 
 class ServerStreamClient(QuicConnectionProtocol):
@@ -18,8 +18,12 @@ class ServerStreamClient(QuicConnectionProtocol):
         super().__init__(*args, **kwargs)
         self.server_streams = {}
         self.server_finished = set()
+        self.datagrams = []
 
     def quic_event_received(self, event):
+        if isinstance(event, DatagramFrameReceived):
+            self.datagrams.append(event.data)
+            return
         if isinstance(event, StreamDataReceived) and event.stream_id & 1:
             stream_id = event.stream_id
             self.server_streams[stream_id] = self.server_streams.get(stream_id, b"") + event.data
@@ -38,6 +42,7 @@ async def run(address, trace):
         is_client=True,
         alpn_protocols=["localzet-raw-test/1"],
         verify_mode=ssl.CERT_NONE,  # Только временный сертификат тестового стенда.
+        max_datagram_frame_size=1200,
     )
     async with connect(host, int(port), configuration=config, create_protocol=ServerStreamClient) as client:
         async def echo(payload):
@@ -47,6 +52,18 @@ async def run(address, trace):
             answer = await asyncio.wait_for(reader.read(), 10)
             assert answer == payload, (len(answer), len(payload))
 
+        # Проверяем границы сообщений, в том числе пустой payload.
+        for payload in (b"\x00datagram", b"", bytes(range(250)) * 4):
+            client._quic.send_datagram_frame(payload)
+            client.transmit()
+            for _ in range(100):
+                await asyncio.sleep(0.02)
+                if client.datagrams:
+                    assert client.datagrams.pop(0) == payload
+                    break
+            else:
+                raise AssertionError("DATAGRAM echo missing")
+        print("NATIVE_RAW_QUIC_SERVER_DATAGRAM=ok")
         await echo(b"")
         await echo(bytes(range(256)) * 1024)
         await asyncio.gather(*(echo(bytes([i]) * (8192 + i)) for i in range(8)))
