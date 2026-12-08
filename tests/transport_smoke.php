@@ -251,6 +251,36 @@ foreach (['127.0.0.1:1234', '[::1]:65535'] as $ipcAddress) {
         transportOk($ipc::decode($frame) === ['address' => $ipcAddress, 'datagram' => $ipcData], 'IPC frame preserves binary payload and numeric address');
     }
 }
+// v1 сохраняет точное представление для hot upgrade старых worker-ов.
+transportOk($ipc::encode('127.0.0.1:1234', 'data') === "Q\x01" . pack('Cnn', 4, 1234, 4)
+    . "\x7f\0\0\x01" . str_repeat("\0", 12) . 'data', 'IPC v1 wire compatibility');
+foreach ([['127.0.0.1:1234', '127.0.0.2:443'], ['[::1]:65535', '[2001:db8::1]:443']] as [$remote, $local]) {
+    foreach (['', "bin\0ary", str_repeat('x', 65535)] as $ipcData) {
+        $frame = $ipc::encode($remote, $ipcData, $local);
+        transportOk(strlen($frame) === 42 + strlen($ipcData) && $ipc::decode($frame) === [
+            'address' => $remote, 'datagram' => $ipcData, 'local_address' => $local,
+        ], 'IPC v2 preserves both addresses and payload');
+    }
+}
+$v2 = $ipc::encode('127.0.0.1:1234', 'data', '127.0.0.2:443');
+$badFamily = $v2;
+$badFamily[23] = "\x06";
+$badPort = $v2;
+$badPort[24] = $badPort[25] = "\0";
+$badPadding = $v2;
+$badPadding[30] = "\x01";
+foreach ([substr($v2, 0, 41), substr($v2, 0, -1), $v2 . 'x', $badFamily, $badPort, $badPadding] as $invalidFrame) {
+    try {
+        $ipc::decode($invalidFrame);
+        throw new RuntimeException('Malformed IPC v2 frame accepted.');
+    } catch (UnexpectedValueException) {
+    }
+}
+try {
+    $ipc::encode('127.0.0.1:1234', 'data', '[::1]:443');
+    throw new RuntimeException('Mixed IPC address families accepted.');
+} catch (InvalidArgumentException) {
+}
 $frame = $ipc::encode('127.0.0.1:1234', 'data');
 foreach (['', substr($frame, 0, -1), $frame . 'x', 'X' . substr($frame, 1)] as $invalidFrame) {
     try {
@@ -277,6 +307,9 @@ try {
     }
     transportOk($right->receive() === null && $left->send('[::1]:443', "\0")
         && $right->receive() === ['address' => '[::1]:443', 'datagram' => "\0"], 'IPC recovers after pressure and preserves IPv6');
+    transportOk($left->send('127.0.0.1:1234', "\0", '127.0.0.2:443')
+        && $right->receive() === ['address' => '127.0.0.1:1234', 'datagram' => "\0", 'local_address' => '127.0.0.2:443'],
+        'IPC v2 real socket preserves local metadata');
 } finally {
     fclose($ipcLeft);
     fclose($ipcRight);
