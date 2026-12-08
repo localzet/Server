@@ -26,23 +26,35 @@ function scenario(string $remote, string $caFile, string $name, bool $success, ?
     $completed = 0;
     $reason = null;
     $datagramReceived = false;
-    $client->onDatagram = static function (QuicConnection $connection, string $data) use (&$datagramReceived, &$completed, $client): void {
+    $acknowledged = false;
+    $client->onDatagramStatus = static function (QuicConnection $connection, int $id, bool $ack) use ($client, &$acknowledged, &$completed, &$datagramReceived): void {
+        if ($id !== 42 || $connection !== $client->getConnection()) {
+            throw new RuntimeException('Unexpected asynchronous DATAGRAM status.');
+        }
+        if ($ack) {
+            $acknowledged = true;
+            if ($completed === 3 && $datagramReceived) {
+                $client->close();
+            }
+        }
+    };
+    $client->onDatagram = static function (QuicConnection $connection, string $data) use (&$datagramReceived, &$completed, &$acknowledged, $client): void {
         if ($data !== "async\x00datagram" || $datagramReceived || $connection !== $client->getConnection()) {
             throw new RuntimeException('Unexpected asynchronous DATAGRAM.');
         }
         $datagramReceived = true;
-        if ($completed === 3) {
+        if ($completed === 3 && $acknowledged) {
             $client->close();
         }
     };
     $client->onError = static function (Throwable $e): void {
         throw $e;
     };
-    $client->onConnect = static function (QuicConnection $connection) use ($client, $success, &$connected, &$completed, &$datagramReceived): void {
+    $client->onConnect = static function (QuicConnection $connection) use ($client, $success, &$connected, &$completed, &$datagramReceived, &$acknowledged): void {
         if (!$success || $connection->isServer() || ++$connected !== 1) {
             throw new RuntimeException('Unexpected asynchronous handshake.');
         }
-        if ($connection->getMaxDatagramSize() !== 1100 || !$connection->sendDatagram("async\x00datagram")) {
+        if ($connection->getMaxDatagramSize() !== 1100 || !$connection->sendTrackedDatagram("async\x00datagram", 42)) {
             throw new RuntimeException('Asynchronous DATAGRAM not accepted.');
         }
         foreach ([str_repeat('a', 8192), str_repeat("b\x00", 4096), ''] as $payload) {
@@ -52,14 +64,14 @@ function scenario(string $remote, string $caFile, string $name, bool $success, ?
             }
             $offset = 0;
             $received = '';
-            $stream->onReadable(static function (QuicStream $stream) use ($payload, &$received, &$completed, &$datagramReceived, $client): void {
+            $stream->onReadable(static function (QuicStream $stream) use ($payload, &$received, &$completed, &$datagramReceived, &$acknowledged, $client): void {
                 while (($chunk = $stream->read(1024)) !== '') {
                     if ($chunk === null) {
                         if ($received !== $payload) {
                             throw new RuntimeException('Unexpected asynchronous QUIC echo.');
                         }
                         $stream->onReadable(null);
-                        if (++$completed === 3 && $datagramReceived) {
+                        if (++$completed === 3 && $datagramReceived && $acknowledged) {
                             $client->close();
                         }
                         break;
@@ -100,7 +112,7 @@ function scenario(string $remote, string $caFile, string $name, bool $success, ?
         $client->close();
     }
     if ($closed !== 1 || $connected !== ($success ? 1 : 0)
-        || $datagramReceived !== $success
+        || $datagramReceived !== $success || $acknowledged !== $success
         || $completed !== ($success ? 3 : 0) || $loop->getTimerCount() !== 0
         || ($success && ($client->bytesRead <= 0 || $reason !== 'local_abort'))
         || ($expectedReason !== null && $reason !== $expectedReason)) {
@@ -111,6 +123,7 @@ function scenario(string $remote, string $caFile, string $name, bool $success, ?
 scenario($remote, $certificate, 'localhost', true);
 echo "ASYNC_QUIC_CLIENT_MULTIPLEX=ok\n";
 echo "ASYNC_QUIC_CLIENT_DATAGRAM=ok\n";
+echo "ASYNC_QUIC_CLIENT_DATAGRAM_ACK=ok\n";
 scenario($remote, $untrusted, 'localhost', false);
 echo "ASYNC_QUIC_CLIENT_TLS_REJECTED=ok\n";
 $blackhole = stream_socket_server('udp://127.0.0.1:0', $errno, $error, STREAM_SERVER_BIND);

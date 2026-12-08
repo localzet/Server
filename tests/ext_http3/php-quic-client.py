@@ -45,7 +45,15 @@ async def run(address, trace):
                 client._quic.send_datagram_frame(payload)
                 client.transmit()
                 assert await asyncio.wait_for(client.datagrams.get(), 5) == payload
+            ack_trace = Path(trace + ".datagram-ack")
+            for _ in range(250):
+                if ack_trace.exists() and set(ack_trace.read_text().splitlines()) >= {"1", "2", "3"}:
+                    break
+                await asyncio.sleep(0.02)
+            else:
+                raise AssertionError("PHP DATAGRAM ACK feedback missing")
             print("PHP_QUIC_DATAGRAM=ok")
+            print("PHP_QUIC_DATAGRAM_ACK=ok")
 
         async def echo(payload):
             reader, writer = await client.create_stream()

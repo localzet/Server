@@ -43,8 +43,14 @@ if (($argv[5] ?? '') === '--validate-listener') {
     echo "QUIC_LISTENER_ADDRESS_VALIDATION=ok\n";
     exit(0);
 }
-$onDatagram = static function (QuicConnection $connection, string $data): void {
-    if ($connection->getMaxDatagramSize() !== 1100 || !$connection->sendDatagram($data)) {
+$onDatagramStatus = static function (QuicConnection $connection, int $id, bool $ack) use ($trace): void {
+    if ($ack) {
+        file_put_contents($trace . '.datagram-ack', $id . "\n", FILE_APPEND);
+    }
+};
+$nextDatagramId = 0;
+$onDatagram = static function (QuicConnection $connection, string $data) use (&$nextDatagramId): void {
+    if ($connection->getMaxDatagramSize() !== 1100 || !$connection->sendTrackedDatagram($data, ++$nextDatagramId)) {
         throw new RuntimeException('PHP DATAGRAM echo failed.');
     }
 };
@@ -112,6 +118,7 @@ if (getenv('LOCALZET_QUIC_SERVER_LISTENER')) {
     $server->count = 1;
     $server->onQuicConnection = $onConnection;
     $server->onQuicDatagram = $onDatagram;
+    $server->onQuicDatagramStatus = $onDatagramStatus;
     $server->onQuicError = static function (Throwable $error): void {
         fwrite(STDERR, (string)$error . "\n");
     };
@@ -146,8 +153,9 @@ if (!is_resource($socket)) {
 stream_set_blocking($socket, false);
 $local = stream_socket_get_name($socket, false);
 $loop = new Select();
-$engine->onConnection = static function (QuicConnection $connection) use ($onConnection, $onDatagram): void {
+$engine->onConnection = static function (QuicConnection $connection) use ($onConnection, $onDatagram, $onDatagramStatus): void {
     $connection->onDatagram = $onDatagram;
+    $connection->onDatagramStatus = $onDatagramStatus;
     $onConnection($connection);
 };
 $runtime = new DatagramTransportRuntime(
