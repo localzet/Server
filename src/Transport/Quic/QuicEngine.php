@@ -74,6 +74,9 @@ abstract class QuicEngine implements PacketEngineInterface, QuicStreamEngine, Qu
         if (($options['allow_rebinding'] ?? 0) !== 0 && !method_exists(QuicEndpoint::class, 'supportsRebinding')) {
             throw new LogicException('Native QUIC rebinding is unavailable.');
         }
+        if (($options['allow_ip_migration'] ?? 0) !== 0 && !method_exists(QuicEndpoint::class, 'supportsPeerIpMigration')) {
+            throw new LogicException('Native QUIC peer IP migration is unavailable.');
+        }
         $this->endpoint = new QuicEndpoint(array_replace($options, [
             'client' => $localIsServer ? 0 : 1,
             'streaming_receive' => 1,
