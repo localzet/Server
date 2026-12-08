@@ -42,6 +42,7 @@ try {
     $failedPackets = 0;
     $validated = false;
     $failed = false;
+    $originalRetired = false;
     $deadline = hrtime(true) + 12_000_000_000;
     while (hrtime(true) < $deadline) {
         if ($stage === 'ready' && $received === 'before') {
@@ -69,8 +70,12 @@ try {
         }
         foreach ($endpoint->drainOutput() as $packet) {
             $source = $packet['local_address'] ?? '';
-            if ($packet['address'] !== $remote || !isset($sockets[$source])) {
+            if ($packet['address'] !== $remote || (!isset($sockets[$source]) && !($source === $original && $originalRetired))) {
                 throw new RuntimeException('Missing or unknown UDP output path.');
+            }
+            if ($source === $original && $originalRetired) {
+                // Уже закодированные пакеты старого пути после переключения не пересылаем.
+                continue;
             }
             if ($source === $blackhole) {
                 // Проверяем failure без поддельного PATH_RESPONSE.
@@ -119,6 +124,7 @@ try {
                     // После успешного события старый socket больше не нужен.
                     fclose($sockets[$original]);
                     unset($sockets[$original]);
+                    $originalRetired = true;
                     break;
                 case 'local_path_failed':
                     if ($stage !== 'failing' || $event['local_address'] !== $blackhole || $failed) {
