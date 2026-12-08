@@ -76,6 +76,7 @@ final class QuicSocketBroker
         private readonly Closure $onError,
         bool $pmtuSocket = false,
         private readonly ?Closure $onUdpError = null,
+        private readonly bool $packetInfo = false,
     ) {
         $this->ownerPid = (int)getmypid();
         if (!is_resource($socket) || !array_is_list($channels) || count($channels) < 1
@@ -86,7 +87,7 @@ final class QuicSocketBroker
         }
         $this->channels = $channels;
         $this->acceptingWorkers = implode('', array_map(static fn (?QuicIpcChannel $channel): string => $channel === null ? "\0" : "\1", $channels));
-        // Не принимаем wildcard: исходящий IP должен совпадать с входящим.
+        // Wildcard допускается только с явным source-aware UDP transport.
         $local = stream_socket_get_name($socket, false);
         if (!is_string($local)) {
             throw new InvalidArgumentException('QUIC broker requires a bound UDP socket.');
@@ -94,9 +95,12 @@ final class QuicSocketBroker
         QuicIpcChannel::encode($local, '');
         $host = trim(substr($local, 0, (int)strrpos($local, ':')), '[]');
         $packed = inet_pton($host);
-        if ($packed === false || $packed === str_repeat("\0", strlen($packed))
+        if ($packed === false || (!$this->packetInfo && $packed === str_repeat("\0", strlen($packed)))
             || $packed === inet_pton('::ffff:0.0.0.0') || !stream_set_blocking($socket, false)) {
             throw new InvalidArgumentException('QUIC broker requires a concrete nonblocking UDP address.');
+        }
+        if ($this->packetInfo) {
+            QuicEndpoint::configureUdpPacketInfo($socket, true);
         }
         if ($pmtuSocket) {
             QuicUdpSocket::requireSupport();
@@ -244,15 +248,17 @@ final class QuicSocketBroker
         try {
             $this->pollUdpErrors(true);
             for ($i = 0; $i < 32 && !$this->closed; ++$i) {
-                $packet = $this->onUdpError !== null
-                    ? QuicEndpoint::receiveUdpPacket($this->socket)
-                    : DatagramSocketIo::receive($this->socket);
+                $packet = $this->packetInfo
+                    ? QuicEndpoint::receiveUdpPacketInfo($this->socket)
+                    : ($this->onUdpError !== null
+                        ? QuicEndpoint::receiveUdpPacket($this->socket)
+                        : DatagramSocketIo::receive($this->socket));
                 if ($packet === null) {
                     break;
                 }
                 $worker = QuicEndpoint::routePacket($packet['datagram'], $this->routingKey, count($this->channels), $this->acceptingWorkers);
                 if ($worker === null || $this->channels[$worker] === null
-                    || !$this->channels[$worker]->send($packet['address'], $packet['datagram'])) {
+                    || !$this->channels[$worker]->send($packet['address'], $packet['datagram'], $packet['local_address'] ?? null)) {
                     ++$this->dropped;
                 } else {
                     ++$this->forwarded;
@@ -277,7 +283,19 @@ final class QuicSocketBroker
                     break;
                 }
                 // При EAGAIN/EMSGSIZE теряем отдельную датаграмму, а не весь worker.
-                $written = QuicEndpoint::sendUdpPacket($this->socket, $packet['address'], $packet['datagram'], true);
+                if ($this->packetInfo !== isset($packet['local_address'])) {
+                    ++$this->malformed;
+                    continue;
+                }
+                try {
+                    $written = $this->packetInfo
+                        ? QuicEndpoint::sendUdpPacketFrom($this->socket, $packet['address'], $packet['datagram'], $packet['local_address'], 0, true)
+                        : QuicEndpoint::sendUdpPacket($this->socket, $packet['address'], $packet['datagram'], true);
+                } catch (\ValueError) {
+                    // Неверный source/port из IPC не блокирует обработку следующих кадров.
+                    ++$this->malformed;
+                    continue;
+                }
                 if ($written === null || $written === false) {
                     ++$this->dropped;
                 } else {
@@ -308,6 +326,13 @@ final class QuicSocketBroker
         if ($this->onUdpError !== null && is_resource($this->socket)) {
             try {
                 QuicEndpoint::configureUdpErrorQueue($this->socket, false);
+            } catch (Throwable $error) {
+                ($this->onError)($error);
+            }
+        }
+        if ($this->packetInfo && is_resource($this->socket)) {
+            try {
+                QuicEndpoint::configureUdpPacketInfo($this->socket, false);
             } catch (Throwable $error) {
                 ($this->onError)($error);
             }

@@ -13,11 +13,14 @@ $certificate = getenv('LOCALZET_QUIC_TEST_CERT') ?: $argv[1];
 $key = getenv('LOCALZET_QUIC_TEST_KEY') ?: $argv[2];
 $ready = getenv('LOCALZET_QUIC_TEST_READY') ?: $argv[3];
 $trace = getenv('LOCALZET_QUIC_TEST_TRACE') ?: $argv[4];
-$server = new Server('quic://127.0.0.1:0', [
+$wildcard = getenv('LOCALZET_QUIC_BROKER_WILDCARD') ?: '0';
+$host = $wildcard === '6' ? '[::]' : ($wildcard === '1' ? '0.0.0.0' : '127.0.0.1');
+$server = new Server("quic://{$host}:0", [
     'ssl' => ['local_cert' => $certificate, 'local_pk' => $key],
     'quic' => [
         'alpn' => 'localzet-php-test/1',
         'worker_broker' => 1,
+        'udp_pktinfo' => $wildcard === '0' ? 0 : 1,
         'pmtu_socket' => 1,
         'udp_error_queue' => 1,
         'allow_rebinding' => 1,
@@ -37,7 +40,8 @@ $server->onServerStart = static function (Server $server) use ($ready): void {
     rename($file . '.tmp', $file);
 };
 $server->onQuicConnection = static function (QuicConnection $connection) use ($server, $trace): void {
-    file_put_contents($trace, "connect {$server->id} " . getmypid() . ' ' . $connection->getRemoteAddress() . "\n", FILE_APPEND | LOCK_EX);
+    file_put_contents($trace, "connect {$server->id} " . getmypid() . ' ' . $connection->getRemoteAddress() . ' ' . $connection->getLocalAddress() . "\n", FILE_APPEND | LOCK_EX);
+    file_put_contents($trace . '.local', $connection->getLocalAddress() . "\n", FILE_APPEND | LOCK_EX);
     $connection->onStream = static function (QuicStream $stream): void {
         $pending = '';
         $pump = static function (QuicStream $stream) use (&$pending): void {

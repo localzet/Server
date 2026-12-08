@@ -39,10 +39,16 @@ read -r FIRST ADDRESS < <(cat "$DIR/ready.0"; echo)
 read -r SECOND ADDRESS2 < <(cat "$DIR/ready.1"; echo)
 [[ "$FIRST" != "$SECOND" && "$ADDRESS" == "$ADDRESS2" && "$FIRST" != "$PID" && "$SECOND" != "$PID" ]]
 python3 tests/ext_http3/quic-ipc-client.py "$ADDRESS" "$DIR/trace"
-python3 tests/ext_http3/quic-rebinding.py "$ADDRESS" "$DIR/trace" --ip
-read -r OLD NEW < "$DIR/trace.path"
-awk -v old="$OLD" -v new="$NEW" '$1 == "connect" && $4 == old {owner=$2 ":" $3} $1 == "migrate" && $4 == new {if (owner != $2 ":" $3) exit 1; seen++} END {if (seen != 1) exit 1}' "$DIR/trace"
-echo SERVER_QUIC_BROKER_MIGRATION=ok
+if [[ "${LOCALZET_QUIC_BROKER_WILDCARD:-0}" != "6" ]]; then
+    MIGRATION_ADDRESS="$ADDRESS"
+    if [[ "${LOCALZET_QUIC_BROKER_WILDCARD:-0}" == "1" ]]; then
+        MIGRATION_ADDRESS="127.0.0.2:${ADDRESS##*:}"
+    fi
+    python3 tests/ext_http3/quic-rebinding.py "$MIGRATION_ADDRESS" "$DIR/trace" --ip
+    read -r OLD NEW < "$DIR/trace.path"
+    awk -v old="$OLD" -v new="$NEW" '$1 == "connect" && $4 == old {owner=$2 ":" $3} $1 == "migrate" && $4 == new {if (owner != $2 ":" $3) exit 1; seen++} END {if (seen != 1) exit 1}' "$DIR/trace"
+    echo SERVER_QUIC_BROKER_MIGRATION=ok
+fi
 python3 tests/ext_http3/quic-broker-reload.py "$ADDRESS" "$DIR/trace" "$DIR/ready" "$PID" "$FIRST" "$SECOND"
 read -r FIRST ADDRESS < <(cat "$DIR/ready.0"; echo)
 read -r SECOND ADDRESS2 < <(cat "$DIR/ready.1"; echo)
@@ -89,3 +95,6 @@ PID=''
 grep -Fxq "0 $REPLACEMENT" "$DIR/trace.stop"
 grep -Fxq "1 $SURVIVOR" "$DIR/trace.stop"
 echo SERVER_QUIC_BROKER_LIFECYCLE=ok
+if [[ "${LOCALZET_QUIC_BROKER_WILDCARD:-0}" != "0" ]]; then
+    echo SERVER_QUIC_BROKER_WILDCARD_LIFECYCLE=ok
+fi

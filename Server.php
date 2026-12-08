@@ -2006,6 +2006,7 @@ class Server
                     'pool' => $server->quicSlots->transferMetadata(),
                     'pmtu_socket' => $server->quicOptions['pmtu_socket'] ?? 0,
                     'udp_error_queue' => $server->quicOptions['udp_error_queue'] ?? 0,
+                    'udp_pktinfo' => $server->quicOptions['udp_pktinfo'] ?? 0,
                 ],
             ];
         }
@@ -2181,7 +2182,8 @@ class Server
                     || ($pool['slots'] ?? null) !== range(0, $server->count - 1)
                     || $ids !== $pool['slots']
                     || ($transferBroker['pmtu_socket'] ?? null) !== ($server->quicOptions['pmtu_socket'] ?? 0)
-                    || ($transferBroker['udp_error_queue'] ?? null) !== ($server->quicOptions['udp_error_queue'] ?? 0)) {
+                    || ($transferBroker['udp_error_queue'] ?? null) !== ($server->quicOptions['udp_error_queue'] ?? 0)
+                    || ($transferBroker['udp_pktinfo'] ?? 0) !== ($server->quicOptions['udp_pktinfo'] ?? 0)) {
                     $topologyMatches = false;
                     break;
                 }
@@ -2434,6 +2436,7 @@ class Server
                 }
             : null,
             routingKey: $routingKey,
+            packetInfo: ($this->quicOptions['udp_pktinfo'] ?? 0) === 1,
         );
     }
 
