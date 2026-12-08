@@ -77,6 +77,7 @@ final class QuicSocketBroker
         bool $pmtuSocket = false,
         private readonly ?Closure $onUdpError = null,
         private readonly bool $packetInfo = false,
+        private readonly bool $allowScoped = false,
     ) {
         $this->ownerPid = (int)getmypid();
         if (!is_resource($socket) || !array_is_list($channels) || count($channels) < 1
@@ -98,6 +99,10 @@ final class QuicSocketBroker
         if ($packed === false || (!$this->packetInfo && $packed === str_repeat("\0", strlen($packed)))
             || $packed === inet_pton('::ffff:0.0.0.0') || !stream_set_blocking($socket, false)) {
             throw new InvalidArgumentException('QUIC broker requires a concrete nonblocking UDP address.');
+        }
+        if ($this->allowScoped && (!$this->packetInfo || $packed !== inet_pton('::')
+            || (new \ReflectionMethod(QuicEndpoint::class, 'receiveUdpPacketInfo'))->getNumberOfParameters() < 2)) {
+            throw new InvalidArgumentException('Scoped QUIC broker requires IPv6 wildcard PKTINFO.');
         }
         if ($this->packetInfo) {
             QuicEndpoint::configureUdpPacketInfo($socket, true);
@@ -249,7 +254,7 @@ final class QuicSocketBroker
             $this->pollUdpErrors(true);
             for ($i = 0; $i < 32 && !$this->closed; ++$i) {
                 $packet = $this->packetInfo
-                    ? QuicEndpoint::receiveUdpPacketInfo($this->socket)
+                    ? ($this->allowScoped ? QuicEndpoint::receiveUdpPacketInfo($this->socket, true) : QuicEndpoint::receiveUdpPacketInfo($this->socket))
                     : ($this->onUdpError !== null
                         ? QuicEndpoint::receiveUdpPacket($this->socket)
                         : DatagramSocketIo::receive($this->socket));
@@ -283,7 +288,9 @@ final class QuicSocketBroker
                     break;
                 }
                 // При EAGAIN/EMSGSIZE теряем отдельную датаграмму, а не весь worker.
-                if ($this->packetInfo !== isset($packet['local_address'])) {
+                if ($this->packetInfo !== isset($packet['local_address'])
+                    || (!$this->allowScoped && (str_contains($packet['address'], '%')
+                        || str_contains($packet['local_address'] ?? '', '%')))) {
                     ++$this->malformed;
                     continue;
                 }

@@ -296,6 +296,16 @@ final class QuicConnection implements MultiplexedConnectionInterface
     {
         return (int)substr(strrchr($this->localAddress, ':') ?: ':0', 1);
     }
+    public function getRemoteScopeId(): int
+    {
+        return self::scope($this->remoteAddress);
+    }
+
+    public function getLocalScopeId(): int
+    {
+        return self::scope($this->localAddress);
+    }
+
     public function isIpV4(): bool
     {
         return filter_var($this->getRemoteIp(), FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false;
@@ -308,6 +318,15 @@ final class QuicConnection implements MultiplexedConnectionInterface
     private static function ip(string $address): string
     {
         $separator = strrpos($address, ':');
-        return $separator === false ? $address : trim(substr($address, 0, $separator), '[]');
+        $host = $separator === false ? $address : trim(substr($address, 0, $separator), '[]');
+        return explode('%', $host, 2)[0];
+    }
+
+    private static function scope(string $address): int
+    {
+        if (!str_contains($address, '%')) {
+            return 0;
+        }
+        return QuicAddress::parse($address)->scopeId;
     }
 }

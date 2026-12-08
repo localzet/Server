@@ -44,6 +44,7 @@ final class QuicIpcChannel
     private const MAX_PAYLOAD = 65535;
     private const HEADER_BYTES = 23; // v1: magic/version, family, port, length, IP
     private const HEADER_BYTES_V2 = 42; // v2: v1 + family/port/IP локального адреса
+    private const HEADER_BYTES_V3 = 50; // v3: v2 + remote/local scope uint32
 
     /** @param resource $socket */
     public function __construct(private $socket)
@@ -70,32 +71,23 @@ final class QuicIpcChannel
     }
 
     /** Бинарный адрес: family, port, 16 байт IP с нулевым padding для IPv4. */
-    private static function encodeAddress(string $address): string
+    private static function encodeAddress(QuicAddress $address): string
     {
-        if (!preg_match('/^(?:\[([0-9a-fA-F:.]+)\]|([0-9.]+)):([0-9]{1,5})$/D', $address, $parts)) {
-            throw new InvalidArgumentException('Invalid QUIC IPC address.');
-        }
-        $host = $parts[1] !== '' ? $parts[1] : $parts[2];
-        $ip = filter_var($host, FILTER_VALIDATE_IP) !== false ? inet_pton($host) : false;
-        $port = (int)$parts[3];
-        if ($ip === false || $port < 1 || $port > 65535 || (strlen($ip) === 16) !== ($parts[1] !== '')) {
-            throw new InvalidArgumentException('Invalid QUIC IPC address.');
-        }
-        return pack('Cn', strlen($ip) === 4 ? 4 : 6, $port) . str_pad($ip, 16, "\0");
+        return pack('Cn', $address->family(), $address->port) . str_pad($address->packed, 16, "\0");
     }
 
-    private static function decodeAddress(string $bytes): string
+    private static function decodeAddress(string $bytes, int $scope = 0): QuicAddress
     {
         $header = unpack('Cfamily/nport', substr($bytes, 0, 3));
         if (strlen($bytes) !== 19 || $header === false || !in_array($header['family'], [4, 6], true)
             || $header['port'] === 0 || ($header['family'] === 4 && substr($bytes, 7) !== str_repeat("\0", 12))) {
             throw new UnexpectedValueException('Invalid QUIC IPC address.');
         }
-        $ip = inet_ntop(substr($bytes, 3, $header['family'] === 4 ? 4 : 16));
-        if ($ip === false) {
-            throw new UnexpectedValueException('Invalid QUIC IPC IP address.');
+        try {
+            return QuicAddress::fromPacked(substr($bytes, 3, $header['family'] === 4 ? 4 : 16), $header['port'], $scope);
+        } catch (InvalidArgumentException $error) {
+            throw new UnexpectedValueException('Invalid QUIC IPC address or scope.', 0, $error);
         }
-        return ($header['family'] === 6 ? '[' . $ip . ']' : $ip) . ':' . $header['port'];
     }
 
     public static function encode(string $address, string $datagram, ?string $localAddress = null): string
@@ -103,17 +95,26 @@ final class QuicIpcChannel
         if (strlen($datagram) > self::MAX_PAYLOAD) {
             throw new InvalidArgumentException('Invalid QUIC IPC packet.');
         }
-        $peer = self::encodeAddress($address);
-        // v1 не меняем: старые worker-ы могут пережить exec master-а.
+        $remote = QuicAddress::parse($address);
+        $peer = self::encodeAddress($remote);
+        // v1/v2 остаются byte-for-byte совместимыми для unscoped путей.
         $header = substr($peer, 0, 3) . pack('n', strlen($datagram)) . substr($peer, 3);
         if ($localAddress === null) {
+            if ($remote->scopeId !== 0) {
+                throw new InvalidArgumentException('Scoped IPC requires local address.');
+            }
             return "Q\x01" . $header . $datagram;
         }
-        $local = self::encodeAddress($localAddress);
-        if ($local[0] !== $peer[0]) {
-            throw new InvalidArgumentException('QUIC IPC path address families differ.');
+        $local = QuicAddress::parse($localAddress);
+        if ($local->family() !== $remote->family()
+            || ($local->scopeId && $remote->scopeId && $local->scopeId !== $remote->scopeId)) {
+            throw new InvalidArgumentException('QUIC IPC path families or scopes differ.');
         }
-        return "Q\x02" . $header . $local . $datagram;
+        $header .= self::encodeAddress($local);
+        if ($local->scopeId || $remote->scopeId) {
+            return "Q\x03" . $header . pack('NN', $remote->scopeId, $local->scopeId) . $datagram;
+        }
+        return "Q\x02" . $header . $datagram;
     }
 
     /** @return array{address:string,datagram:string,local_address?:string} */
@@ -121,24 +122,39 @@ final class QuicIpcChannel
     {
         $length = strlen($frame);
         $version = substr($frame, 0, 2);
-        $headerBytes = $version === "Q\x02" ? self::HEADER_BYTES_V2 : self::HEADER_BYTES;
-        if ($length < $headerBytes || $length > $headerBytes + self::MAX_PAYLOAD
-            || ($version !== "Q\x01" && $version !== "Q\x02")) {
+        $headerBytes = match ($version) {
+            "Q\x01" => self::HEADER_BYTES,
+            "Q\x02" => self::HEADER_BYTES_V2,
+            "Q\x03" => self::HEADER_BYTES_V3,
+            default => throw new UnexpectedValueException('Invalid QUIC IPC frame version.'),
+        };
+        if ($length < $headerBytes || $length > $headerBytes + self::MAX_PAYLOAD) {
             throw new UnexpectedValueException('Invalid QUIC IPC frame header.');
         }
         $size = unpack('nlength', substr($frame, 5, 2));
         if ($size === false || $length !== $headerBytes + $size['length']) {
             throw new UnexpectedValueException('Invalid QUIC IPC frame length.');
         }
+        $remoteScope = $localScope = 0;
+        if ($version === "Q\x03") {
+            $scopes = unpack('Nremote/Nlocal', substr($frame, self::HEADER_BYTES_V2, 8));
+            if ($scopes === false || (!$scopes['remote'] && !$scopes['local'])
+                || ($scopes['remote'] && $scopes['local'] && $scopes['remote'] !== $scopes['local'])
+                || $scopes['remote'] > 2147483647 || $scopes['local'] > 2147483647) {
+                throw new UnexpectedValueException('Invalid QUIC IPC scopes.');
+            }
+            $remoteScope = $scopes['remote'];
+            $localScope = $scopes['local'];
+        }
         $packet = [
-            'address' => self::decodeAddress(substr($frame, 2, 3) . substr($frame, 7, 16)),
+            'address' => (string)self::decodeAddress(substr($frame, 2, 3) . substr($frame, 7, 16), $remoteScope),
             'datagram' => substr($frame, $headerBytes),
         ];
-        if ($version === "Q\x02") {
+        if ($version !== "Q\x01") {
             if ($frame[2] !== $frame[self::HEADER_BYTES]) {
                 throw new UnexpectedValueException('QUIC IPC path address families differ.');
             }
-            $packet['local_address'] = self::decodeAddress(substr($frame, self::HEADER_BYTES, 19));
+            $packet['local_address'] = (string)self::decodeAddress(substr($frame, self::HEADER_BYTES, 19), $localScope);
         }
         return $packet;
     }
@@ -163,7 +179,7 @@ final class QuicIpcChannel
     public function receive(): ?array
     {
         // Дополнительный байт позволяет обнаружить oversized/truncated frame.
-        $frame = @stream_socket_recvfrom($this->socket, self::HEADER_BYTES_V2 + self::MAX_PAYLOAD + 1);
+        $frame = @stream_socket_recvfrom($this->socket, self::HEADER_BYTES_V3 + self::MAX_PAYLOAD + 1);
         return $frame === false ? null : self::decode($frame);
     }
 }

@@ -52,6 +52,7 @@ final class QuicListener
     private bool $closed = false;
     private readonly bool $udpErrorQueue;
     private readonly bool $packetInfo;
+    private readonly bool $allowScoped;
     private ?QuicUdpErrorMonitor $errorMonitor = null;
 
     /** @param resource $socket @param array<string,mixed> $ssl */
@@ -70,7 +71,8 @@ final class QuicListener
         }
         $options = self::options($server, $ssl);
         $this->packetInfo = ($options['udp_pktinfo'] ?? 0) === 1;
-        unset($options['udp_pktinfo'], $options['udp_dual_stack']);
+        $this->allowScoped = ($options['udp_ipv6_scope'] ?? 0) === 1;
+        unset($options['udp_pktinfo'], $options['udp_dual_stack'], $options['udp_ipv6_scope']);
         if ($this->packetInfo) {
             if ($channel === null) {
                 QuicEndpoint::configureUdpPacketInfo($socket, true);
@@ -205,6 +207,16 @@ final class QuicListener
             || !method_exists(QuicEndpoint::class, 'sendUdpPacketFrom'))) {
             throw new RuntimeException('QUIC udp_pktinfo requires a compatible Linux native extension.');
         }
+        $scoped = $server->quicOptions['udp_ipv6_scope'] ?? 0;
+        if (!is_int($scoped) || ($scoped !== 0 && $scoped !== 1)) {
+            throw new InvalidArgumentException('Invalid QUIC udp_ipv6_scope option.');
+        }
+        if ($scoped === 1 && ($packetInfo !== 1 || $packedHost !== inet_pton('::'))) {
+            throw new InvalidArgumentException('QUIC udp_ipv6_scope requires IPv6 wildcard bind and udp_pktinfo=1.');
+        }
+        if ($scoped === 1 && (new \ReflectionMethod(QuicEndpoint::class, 'receiveUdpPacketInfo'))->getNumberOfParameters() < 2) {
+            throw new RuntimeException('Native QUIC scoped UDP is unavailable.');
+        }
         $dualStack = $server->quicOptions['udp_dual_stack'] ?? 0;
         if (!is_int($dualStack) || ($dualStack !== 0 && $dualStack !== 1)) {
             throw new InvalidArgumentException('Invalid QUIC udp_dual_stack option.');
@@ -318,7 +330,7 @@ final class QuicListener
         }
         $options['max_half_open_connections'] = $halfOpen;
         foreach (array_keys($options) as $key) {
-            if ($key !== 'alpn' && $key !== 'max_half_open_connections' && !isset($limits[$key]) && !isset($pathLimits[$key]) && $key !== 'pmtu_socket' && $key !== 'udp_error_queue' && $key !== 'worker_broker' && $key !== 'udp_pktinfo' && $key !== 'udp_dual_stack') {
+            if ($key !== 'alpn' && $key !== 'max_half_open_connections' && !isset($limits[$key]) && !isset($pathLimits[$key]) && $key !== 'pmtu_socket' && $key !== 'udp_error_queue' && $key !== 'worker_broker' && $key !== 'udp_pktinfo' && $key !== 'udp_dual_stack' && $key !== 'udp_ipv6_scope') {
                 throw new InvalidArgumentException("Unknown QUIC option {$key}.");
             }
         }
@@ -341,13 +353,17 @@ final class QuicListener
                 return false;
             }
             $packet = $this->channel !== null ? $this->channel->receive()
-                : ($this->packetInfo ? QuicEndpoint::receiveUdpPacketInfo($this->socket)
+                : ($this->packetInfo ? ($this->allowScoped ? QuicEndpoint::receiveUdpPacketInfo($this->socket, true) : QuicEndpoint::receiveUdpPacketInfo($this->socket))
                     : ($this->udpErrorQueue ? QuicEndpoint::receiveUdpPacket($this->socket) : DatagramSocketIo::receive($this->socket)));
             if ($packet === null || $packet['datagram'] === '') {
                 return false;
             }
             if ($this->packetInfo !== isset($packet['local_address'])) {
                 throw new RuntimeException('Unexpected QUIC packet path metadata.');
+            }
+            if (!$this->allowScoped && (str_contains($packet['address'], '%')
+                || str_contains($packet['local_address'] ?? '', '%'))) {
+                throw new RuntimeException('Unexpected scoped QUIC path.');
             }
             $this->runtime->receive($packet['datagram'], $packet['address'], $packet['local_address'] ?? null);
             return true;

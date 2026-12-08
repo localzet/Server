@@ -262,6 +262,42 @@ foreach ([['127.0.0.1:1234', '127.0.0.2:443'], ['[::1]:65535', '[2001:db8::1]:44
         ], 'IPC v2 preserves both addresses and payload');
     }
 }
+$scoped = \localzet\Server\Transport\Quic\QuicAddress::parse('[fe80:0:0:0:0:0:0:1%2147483647]:443');
+transportOk($scoped->ip === 'fe80::1' && $scoped->scopeId === 2147483647
+    && (string)$scoped === '[fe80::1%2147483647]:443' && $scoped->family() === 6, 'Numeric scoped address canonicalization');
+foreach (['[fe80::1]:443', '[fe80::1%0]:443', '[fe80::1%03]:443', '[fe80::1%2147483648]:443',
+    '[fe80::1%eth0]:443', '[::1%3]:443', '127.0.0.1%3:443'] as $badAddress) {
+    try {
+        \localzet\Server\Transport\Quic\QuicAddress::parse($badAddress);
+        throw new RuntimeException('Invalid scoped address accepted.');
+    } catch (InvalidArgumentException) {
+    }
+}
+foreach ([
+    ['[fe80::1%3]:1234', '[fe80::2%3]:443'],
+    ['[fe80::1%2147483647]:1234', '[2001:db8::1]:443'],
+    ['[2001:db8::1]:1234', '[fe80::2%7]:443'],
+] as [$remote, $local]) {
+    foreach (['', "bin\0ary", str_repeat('x', 65535)] as $ipcData) {
+        $frame = $ipc::encode($remote, $ipcData, $local);
+        transportOk(
+            substr($frame, 0, 2) === "Q\x03" && strlen($frame) === 50 + strlen($ipcData)
+            && $ipc::decode($frame) === ['address' => $remote, 'datagram' => $ipcData, 'local_address' => $local],
+            'IPC v3 preserves scoped path and binary payload'
+        );
+    }
+}
+$v3 = $ipc::encode('[fe80::1%3]:1234', 'data', '[fe80::2%3]:443');
+foreach ([substr($v3, 0, 49), substr($v3, 0, -1), $v3 . 'x',
+    substr_replace($v3, pack('NN', 3, 4), 42, 8),
+    substr_replace($v3, pack('NN', 0, 0), 42, 8),
+    substr_replace($v3, pack('NN', 0x80000000, 3), 42, 8)] as $invalidFrame) {
+    try {
+        $ipc::decode($invalidFrame);
+        throw new RuntimeException('Malformed IPC v3 frame accepted.');
+    } catch (UnexpectedValueException) {
+    }
+}
 $v2 = $ipc::encode('127.0.0.1:1234', 'data', '127.0.0.2:443');
 $badFamily = $v2;
 $badFamily[23] = "\x06";
