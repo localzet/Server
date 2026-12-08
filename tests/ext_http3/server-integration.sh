@@ -31,6 +31,8 @@ cleanup() {
         wait "$SLOW_CURL_PID" >/dev/null 2>&1 || true
     fi
     if [[ "$result" -ne 0 ]]; then
+        [[ ! -f "$TEST_DIR/drain-accepted.log" ]] || cat "$TEST_DIR/drain-accepted.log" >&2
+        [[ ! -f "$TEST_DIR/worker-exits.log" ]] || cat "$TEST_DIR/worker-exits.log" >&2
         [[ ! -f "$TEST_DIR/server-output.log" ]] || cat "$TEST_DIR/server-output.log" >&2
         [[ ! -f "$TEST_DIR/server.log" ]] || cat "$TEST_DIR/server.log" >&2
         [[ ! -f "$TEST_DIR/http2-client.log" ]] || cat "$TEST_DIR/http2-client.log" >&2
@@ -49,6 +51,10 @@ trap cleanup EXIT
 curl --version | grep -qw HTTP3 || { echo 'curl lacks HTTP/3 support.' >&2; exit 1; }
 echo 'HTTP3_CURL_SUPPORT=ok'
 
+# Без pcntl PHP CLI переходит в single-process режим и SIGTERM не дренирует worker.
+php_with_extensions -r 'if(!function_exists("pcntl_fork")||!function_exists("pcntl_async_signals")||!function_exists("posix_kill")){fwrite(STDERR,"Native integration requires pcntl and posix.\n");exit(1);}'
+echo 'HTTP3_PROCESS_CONTROL_AVAILABLE=ok'
+
 PORT="$(php -r '$s=stream_socket_server("udp://127.0.0.1:0",$e,$m,STREAM_SERVER_BIND); if(!$s)exit(1); echo substr(strrchr(stream_socket_get_name($s,false),":"),1); fclose($s);')"
 HTTP_PORT="$(php -r '$s=stream_socket_server("tcp://127.0.0.1:0",$e,$m,STREAM_SERVER_BIND|STREAM_SERVER_LISTEN); if(!$s)exit(1); echo substr(strrchr(stream_socket_get_name($s,false),":"),1); fclose($s);')"
 export LOCALZET_TEST_HTTP3_PORT="$PORT"
@@ -60,6 +66,7 @@ export LOCALZET_TEST_HTTP3_NEGATIVE_FILE="$TEST_DIR/rejected-responses.log"
 export LOCALZET_TEST_HTTP3_HANDSHAKE_FILE="$TEST_DIR/handshakes.log"
 export LOCALZET_TEST_HTTP3_AUTHORITY_FILE="$TEST_DIR/invalid-authorities.log"
 export LOCALZET_TEST_HTTP3_DRAIN_FILE="$TEST_DIR/drain-accepted.log"
+export LOCALZET_TEST_HTTP3_EXIT_FILE="$TEST_DIR/worker-exits.log"
 php -r '$k=openssl_pkey_new(["private_key_type"=>OPENSSL_KEYTYPE_RSA,"private_key_bits"=>2048]); $r=openssl_csr_new(["commonName"=>"localhost"],$k); $c=openssl_csr_sign($r,null,$k,1); if(!$k||!$r||!$c||!openssl_x509_export_to_file($c,$argv[1])||!openssl_pkey_export_to_file($k,$argv[2])){fwrite(STDERR,"Unable to create temporary TLS certificate.\n");exit(1);}' "$TEST_DIR/server.pem" "$TEST_DIR/server.key"
 export LOCALZET_TEST_HTTP3_CERT="$TEST_DIR/server.pem"
 export LOCALZET_TEST_HTTP3_KEY="$TEST_DIR/server.key"
@@ -81,6 +88,16 @@ for _ in $(seq 1 100); do
     sleep 0.05
 done
 if [[ "$READY" -ne 1 ]]; then cat "$TEST_DIR/server-output.log" >&2; echo 'HTTP/3 server did not become ready.' >&2; exit 1; fi
+# Убеждаемся, что в status есть реальные PID обоих HTTPS workers, а не только count=2.
+for _ in $(seq 1 100); do
+    if php -r '$s=json_decode(file_get_contents($argv[1]),true);foreach($s["servers"]??[] as $server){if($server["name"]==="integration-http3" && count($server["workers"])===2 && count(array_unique(array_column($server["workers"],"pid")))===2)exit(0);}exit(1);' "$LOCALZET_TEST_HTTP3_STATUS_FILE"; then
+        READY=2
+        break
+    fi
+    sleep 0.05
+done
+[[ "$READY" -eq 2 ]] || { cat "$LOCALZET_TEST_HTTP3_STATUS_FILE" >&2; echo 'HTTP/3 workers were not actually forked.' >&2; exit 1; }
+echo 'HTTP3_REAL_MULTIWORKER=ok'
 
 curl --http1.1 --insecure --silent --show-error --dump-header "$TEST_DIR/http1.headers" \
     --output "$TEST_DIR/http1.body" "https://127.0.0.1:$PORT/http1"
@@ -264,4 +281,7 @@ SLOW_CURL_PID=''
 php -r 'if(file_get_contents($argv[1]) !== str_repeat("d", 1024*1024))exit(1);' "$TEST_DIR/drain-response.body"
 wait "$SERVER_PID"
 SERVER_PID=''
+grep -Fqx 'response=1;stopping=1' "$LOCALZET_TEST_HTTP3_DRAIN_FILE"
+[[ "$(wc -l <"$LOCALZET_TEST_HTTP3_EXIT_FILE")" -eq 3 ]]
+[[ "$(sort -u "$LOCALZET_TEST_HTTP3_EXIT_FILE")" == 'clean' ]]
 echo 'HTTP3_GRACEFUL_SHUTDOWN_DRAINS_ACCEPTED_RESPONSE=ok'

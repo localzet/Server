@@ -20,6 +20,14 @@ Server::$pidFile = (string)getenv('LOCALZET_TEST_HTTP3_PID_FILE');
 Server::$statusFile = (string)getenv('LOCALZET_TEST_HTTP3_STATUS_FILE');
 Server::$logFile = (string)getenv('LOCALZET_TEST_HTTP3_LOG_FILE');
 Server::$stopTimeout = 8;
+// Проверяем, что supervisor дождался штатного выхода каждого worker-а.
+Server::$onServerExit = static function (Server $server, int $status): void {
+    file_put_contents(
+        (string)getenv('LOCALZET_TEST_HTTP3_EXIT_FILE'),
+        pcntl_wifexited($status) && pcntl_wexitstatus($status) === 0 ? "clean\n" : "abnormal:$status\n",
+        FILE_APPEND | LOCK_EX,
+    );
+};
 
 $server = new Server('https://0.0.0.0:' . (int)getenv('LOCALZET_TEST_HTTP3_PORT'), [
     'ssl' => [
@@ -48,8 +56,14 @@ $handleRequest = static function (HttpRequestInterface $request, \localzet\Serve
     }
     if ($request->getPath() === '/drain-response') {
         // Ответ сознательно откладывается до начала остановки worker-а.
-        \localzet\Timer::delay(1.0, static function () use ($request): void {
-            $request->respond(200, ['content-type' => 'application/octet-stream'], str_repeat('d', 1024 * 1024));
+        \localzet\Timer::delay(1.0, static function () use ($request, $connection): void {
+            $stopping = (int)($connection->server?->stopping ?? false);
+            $accepted = (int)$request->respond(200, ['content-type' => 'application/octet-stream'], str_repeat('d', 1024 * 1024));
+            file_put_contents(
+                (string)getenv('LOCALZET_TEST_HTTP3_DRAIN_FILE'),
+                "response=$accepted;stopping=$stopping\n",
+                FILE_APPEND | LOCK_EX,
+            );
         });
         file_put_contents((string)getenv('LOCALZET_TEST_HTTP3_DRAIN_FILE'), "accepted\n");
         return;
