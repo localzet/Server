@@ -100,6 +100,14 @@ final class QuicEndpoint
     {
     }
 
+    public function resetStream(int $connectionId, int $streamId, int $applicationErrorCode = 0): void
+    {
+    }
+
+    public function stopReceiving(int $connectionId, int $streamId, int $applicationErrorCode = 0): void
+    {
+    }
+
     public function beginDrain(): void
     {
     }

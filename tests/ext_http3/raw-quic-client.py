@@ -10,7 +10,7 @@ from pathlib import Path
 
 from aioquic.asyncio import QuicConnectionProtocol, connect
 from aioquic.quic.configuration import QuicConfiguration
-from aioquic.quic.events import StreamDataReceived
+from aioquic.quic.events import StreamDataReceived, StreamReset, StopSendingReceived
 
 
 class ServerStreamClient(QuicConnectionProtocol):
@@ -80,6 +80,22 @@ async def run(address, trace):
     print("NATIVE_RAW_QUIC_SERVER_INITIATED_STREAMS=ok")
 
 
+class CancellationClient(QuicConnectionProtocol):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.resets = {}
+        self.stops = {}
+
+    def quic_event_received(self, event):
+        if isinstance(event, StreamReset):
+            self.resets[event.stream_id] = event.error_code
+            return
+        if isinstance(event, StopSendingReceived):
+            self.stops[event.stream_id] = event.error_code
+            return
+        super().quic_event_received(event)
+
+
 async def run_streaming(address, trace):
     host, port = address.rsplit(":", 1)
     config = QuicConfiguration(
@@ -87,7 +103,7 @@ async def run_streaming(address, trace):
         alpn_protocols=["localzet-raw-test/1"],
         verify_mode=ssl.CERT_NONE,
     )
-    async with connect(host, int(port), configuration=config) as client:
+    async with connect(host, int(port), configuration=config, create_protocol=CancellationClient) as client:
         reader, writer = await client.create_stream()
         payload = bytes(range(256)) * 512
         writer.write(payload[:16384])
@@ -118,6 +134,52 @@ async def run_streaming(address, trace):
         writer.write(b"download")
         writer.write_eof()
         assert await asyncio.wait_for(reader.read(), 15) == payload
+
+        # RESET_STREAM сервера; код ошибки относится только к этому потоку.
+        _, writer = await client.create_stream()
+        reset_id = writer.get_extra_info("stream_id")
+        writer.write(b"reset-write")
+        writer.write_eof()
+        for _ in range(250):
+            await asyncio.sleep(0.02)
+            if client.resets.get(reset_id) == 42:
+                break
+        else:
+            raise AssertionError("server RESET_STREAM not received")
+
+        # STOP_SENDING сервера не закрывает направление ответа.
+        reader, writer = await client.create_stream()
+        stop_id = writer.get_extra_info("stream_id")
+        writer.write(b"stop-read")
+        assert await asyncio.wait_for(reader.read(), 5) == b"read-stopped"
+        for _ in range(250):
+            await asyncio.sleep(0.02)
+            if client.stops.get(stop_id) == 77:
+                break
+        else:
+            raise AssertionError("server STOP_SENDING not received")
+
+        # Peer сбрасывает входящее направление после первых байтов.
+        reader, writer = await client.create_stream()
+        peer_id = writer.get_extra_info("stream_id")
+        writer.write(b"before-reset")
+        for _ in range(250):
+            await asyncio.sleep(0.02)
+            events = [json.loads(line) for line in Path(trace).read_text().splitlines()]
+            if any(e["id"] == peer_id for e in events):
+                break
+        else:
+            raise AssertionError("peer stream was not received before reset")
+        client._quic.reset_stream(peer_id, 55)
+        client.transmit()
+        assert await asyncio.wait_for(reader.read(), 5) == b"reset-observed"
+
+        # Соединение и остальные потоки продолжают работать.
+        reader, writer = await client.create_stream()
+        writer.write(b"still-alive")
+        writer.write_eof()
+        assert await asyncio.wait_for(reader.read(), 5) == b"received"
+    print("NATIVE_RAW_QUIC_STREAM_CANCELLATION=ok")
     print("NATIVE_RAW_QUIC_INCREMENTAL_RECEIVE=ok bytes=131072 window=4096")
     print("NATIVE_RAW_QUIC_INCREMENTAL_WRITE=ok bytes=131072 buffer=4096")
 
