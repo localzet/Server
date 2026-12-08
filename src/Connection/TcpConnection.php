@@ -42,7 +42,7 @@ use Throwable;
  * Класс держит транспортную механику отдельно от протокола приложения. Протокол
  * получает байты через input/decode и отдаёт наружу данные через encode.
  */
-class TcpConnection extends ConnectionInterface implements JsonSerializable
+class TcpConnection extends ConnectionInterface implements JsonSerializable, \localzet\Server\Transport\ByteStreamInterface
 {
     public const STATUS_INITIAL = 0;
     public const STATUS_CONNECTING = 1;

@@ -182,6 +182,16 @@ Request::$maxMultipartParts = 256;
 обрабатывает `Expect: 100-continue`, проверяет HTTP/1.1 `Host`, отклоняет неоднозначный framing и принимает корректные
 дополнительные методы, включая WebDAV.
 
+## Транспортные контракты
+
+Исторический абстрактный класс `ConnectionInterface` и существующие callbacks send/close сохраняются. Прикладные модули могут использовать интерфейсы возможностей в `localzet\Server\Transport`:
+
+- `EndpointInterface` — адреса и закрытие endpoint-а; общий для TCP, UDP и HTTP/3.
+- `ByteStreamInterface` — упорядоченные байты, raw send, пауза и возобновление чтения, размеры очередей и graceful end; реализован TCP и async TCP (включая TLS и Unix stream).
+- `DatagramEndpointInterface` — явная отправка без кодека `sendDatagram(string): bool` и `getMaxDatagramSize()`; реализован UDP и async UDP. Пустая датаграмма допустима, а слишком большая входящая датаграмма отбрасывается целиком, не передаваясь кодеку в усечённом виде.
+
+Успешная отправка не означает подтверждения доставки удалённым приложением. HTTP/3 предоставляет только общий endpoint-контракт: его API ответов пока не является универсальным API QUIC streams или raw QUIC datagrams.
+
 ## Gateway
 
 Начиная с линии 6.4 отдельный программируемый шлюз предоставляет:

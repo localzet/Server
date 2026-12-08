@@ -42,7 +42,7 @@ use Throwable;
  * connected UDP socket: ОС фиксирует peer, а sendto() вызывается без адреса.
  * Прикладной protocol scheme (например text://) при этом не влияет на транспорт.
  */
-class AsyncUdpConnection extends ConnectionInterface implements JsonSerializable
+class AsyncUdpConnection extends ConnectionInterface implements JsonSerializable, \localzet\Server\Transport\DatagramEndpointInterface
 {
     public const MAX_UDP_PACKAGE_SIZE = 65535;
 
@@ -159,17 +159,37 @@ class AsyncUdpConnection extends ConnectionInterface implements JsonSerializable
         if ($data === null || $data === '') {
             return null;
         }
-        $data = (string)$data;
-        if (strlen($data) > $this->maxPackageSize) {
+        return $this->sendDatagram((string)$data);
+    }
+
+    public function getMaxDatagramSize(): int
+    {
+        return $this->maxPackageSize;
+    }
+
+    public function sendDatagram(string $payload): bool
+    {
+        if ($this->closed) {
+            return false;
+        }
+        // Проверяем размер до обращения к сокету; нулевая датаграмма допустима.
+        if (strlen($payload) > $this->maxPackageSize) {
             self::$statistics['send_fail']++;
             $this->emitError(self::SEND_FAIL, 'UDP datagram exceeds maxPackageSize.');
             return false;
         }
 
+        if (!$this->connected) {
+            $this->connect();
+        }
+        if ($this->closed || !is_resource($this->socket)) {
+            return false;
+        }
+
         // На connected UDP socket destination передавать нельзя: на BSD/macOS
         // это, в частности, может завершиться EISCONN.
-        $written = @stream_socket_sendto($this->socket, $data);
-        if ($written !== strlen($data)) {
+        $written = @stream_socket_sendto($this->socket, $payload);
+        if ($written !== strlen($payload)) {
             self::$statistics['send_fail']++;
             $this->emitError(self::SEND_FAIL, 'Unable to send complete UDP datagram.');
             return false;
@@ -180,8 +200,14 @@ class AsyncUdpConnection extends ConnectionInterface implements JsonSerializable
     /** @internal */
     public function baseRead($socket): void
     {
-        $data = @stream_socket_recvfrom($socket, min(self::MAX_UDP_PACKAGE_SIZE, $this->maxPackageSize));
-        if ($data === false || $data === '') {
+        // Читаем целую датаграмму, иначе ОС отбросит хвост сверх лимита и
+        // кодек получит усечённый пакет, не отличимый от корректного сообщения.
+        $data = @stream_socket_recvfrom($socket, self::MAX_UDP_PACKAGE_SIZE);
+        if ($data === false) {
+            return;
+        }
+        if (strlen($data) > $this->maxPackageSize) {
+            $this->emitError(0, 'Received UDP datagram exceeds maxPackageSize.');
             return;
         }
 
