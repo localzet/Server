@@ -39,6 +39,7 @@ use localzet\Server\Protocols\Http2;
 use localzet\Server\Protocols\Http3;
 use localzet\Server\Protocols\ProtocolRegistry;
 use localzet\Server\Runtime\HotUpgradeBroker;
+use localzet\Server\Runtime\ListenerSocket;
 use RuntimeException;
 use stdClass;
 use Throwable;
@@ -640,7 +641,6 @@ class Server
         $this->configureSocketAlpn();
         $this->bindMainSocket();
         $this->bindOptionalHttp3Socket();
-        stream_set_blocking($this->mainSocket, false);
         $this->initializeHttp3Endpoint();
         $this->pauseAccept = false;
         $this->resumeAccept();
@@ -672,28 +672,14 @@ class Server
     /** Bind the listener's primary TCP or UDP socket. */
     private function bindMainSocket(): void
     {
-        $flags = STREAM_SERVER_BIND;
-        if ($this->transport !== 'udp') {
-            $flags |= STREAM_SERVER_LISTEN;
-        }
-
-        $errno = 0;
-        $errstr = '';
-        if ($this->reusePort && is_resource($this->socketContext)) {
-            @stream_context_set_option($this->socketContext, 'socket', 'so_reuseport', true);
-        }
-
-        $this->mainSocket = @stream_socket_server(
+        $this->mainSocket = ListenerSocket::bind(
             $this->localSocket,
-            $errno,
-            $errstr,
-            $flags,
-            $this->socketContext ?: stream_context_create(['socket' => ['backlog' => self::DEFAULT_BACKLOG]])
+            $this->socketName,
+            $this->transport === 'udp',
+            $this->socketContext,
+            self::DEFAULT_BACKLOG,
+            $this->reusePort,
         );
-
-        if (!is_resource($this->mainSocket)) {
-            throw new RuntimeException("Unable to listen on {$this->socketName}: [{$errno}] {$errstr}");
-        }
     }
 
     /** Bind the optional QUIC socket and release TCP if the paired bind fails. */
@@ -703,8 +689,7 @@ class Server
             try {
                 $this->bindHttp3Socket();
             } catch (Throwable $e) {
-                @fclose($this->mainSocket);
-                $this->mainSocket = null;
+                ListenerSocket::close($this->mainSocket, self::$globalEvent);
                 throw $e;
             }
         }
@@ -734,17 +719,8 @@ class Server
         if ($this->usesHttp3Endpoint()) {
             Http3::shutdown($this);
         }
-        if (is_resource($this->http3Socket)) {
-            self::$globalEvent?->offReadable($this->http3Socket);
-            @fclose($this->http3Socket);
-            $this->http3Socket = null;
-        }
-        if (!is_resource($this->mainSocket)) {
-            return;
-        }
-        self::$globalEvent?->offReadable($this->mainSocket);
-        @fclose($this->mainSocket);
-        $this->mainSocket = null;
+        ListenerSocket::close($this->http3Socket, self::$globalEvent);
+        ListenerSocket::close($this->mainSocket, self::$globalEvent);
         $this->pauseAccept = true;
     }
 
@@ -754,25 +730,25 @@ class Server
             return;
         }
         $this->pauseAccept = true;
-        self::$globalEvent?->offReadable($this->mainSocket);
-        if (is_resource($this->http3Socket) && $this->isHttp3Worker()) {
-            self::$globalEvent?->offReadable($this->http3Socket);
+        ListenerSocket::pause($this->mainSocket, self::$globalEvent);
+        if ($this->isHttp3Worker()) {
+            ListenerSocket::pause($this->http3Socket, self::$globalEvent);
         }
     }
 
     public function resumeAccept(): void
     {
-        if (!is_resource($this->mainSocket) || self::$globalEvent === null) {
+        if ($this->stopping || !is_resource($this->mainSocket) || self::$globalEvent === null) {
             return;
         }
         $this->pauseAccept = false;
-        if ($this->transport === 'udp') {
-            self::$globalEvent->onReadable($this->mainSocket, $this->acceptUdpConnection(...));
-        } else {
-            self::$globalEvent->onReadable($this->mainSocket, $this->acceptTcpConnection(...));
-        }
-        if (is_resource($this->http3Socket) && $this->isHttp3Worker()) {
-            self::$globalEvent->onReadable($this->http3Socket, $this->acceptHttp3Datagram(...));
+        ListenerSocket::resume(
+            $this->mainSocket,
+            self::$globalEvent,
+            $this->transport === 'udp' ? $this->acceptUdpConnection(...) : $this->acceptTcpConnection(...),
+        );
+        if ($this->isHttp3Worker()) {
+            ListenerSocket::resume($this->http3Socket, self::$globalEvent, $this->acceptHttp3Datagram(...));
         }
     }
 
@@ -1103,10 +1079,17 @@ class Server
             }
         }
         if ($drainingHttp3) {
-            if ($server->protocol !== Http3::class && is_resource($server->mainSocket)) {
-                self::$globalEvent?->offReadable($server->mainSocket);
-                @fclose($server->mainSocket);
-                $server->mainSocket = null;
+            if ($server->protocol !== Http3::class) {
+                ListenerSocket::close($server->mainSocket, self::$globalEvent);
+            }
+            // До остановки пользователь мог приостановить accept. Для уже
+            // принятых QUIC streams восстанавливаем только UDP watcher.
+            if ($server->pauseAccept && $server->isHttp3Worker()) {
+                if ($server->protocol === Http3::class) {
+                    ListenerSocket::resume($server->mainSocket, self::$globalEvent, $server->acceptUdpConnection(...));
+                } else {
+                    ListenerSocket::resume($server->http3Socket, self::$globalEvent, $server->acceptHttp3Datagram(...));
+                }
             }
             $server->pauseAccept = true;
         } else {
@@ -1383,25 +1366,7 @@ class Server
     /** Bind UDP to the address and port already assigned to the HTTPS TCP socket. */
     private function bindHttp3Socket(): void
     {
-        $address = stream_socket_get_name($this->mainSocket, false);
-        if (!is_string($address) || $address === '') {
-            throw new RuntimeException('Unable to determine the bound HTTPS address for the HTTP/3 socket.');
-        }
-
-        $errno = 0;
-        $errstr = '';
-        $socket = @stream_socket_server(
-            'udp://' . $address,
-            $errno,
-            $errstr,
-            STREAM_SERVER_BIND,
-            stream_context_create(['socket' => []]),
-        );
-        if (!is_resource($socket)) {
-            throw new RuntimeException("Unable to bind the HTTP/3 UDP socket for {$this->socketName}: [{$errno}] {$errstr}");
-        }
-        stream_set_blocking($socket, false);
-        $this->http3Socket = $socket;
+        $this->http3Socket = ListenerSocket::bindCompanionUdp($this->mainSocket, $this->socketName);
     }
 
     /** Selects ALPN defaults from the configured HTTP listener and available native transports. */
