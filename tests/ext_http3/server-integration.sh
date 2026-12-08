@@ -66,6 +66,9 @@ php_with_extensions -r 'require "vendor/autoload.php"; try{$s=new localzet\Serve
 echo 'HTTP3_CERTIFICATE_REQUIRED=ok'
 php_with_extensions -r 'require "vendor/autoload.php"; $s=new localzet\Server("https://127.0.0.1:0",["ssl"=>["local_cert"=>getenv("LOCALZET_TEST_HTTP3_CERT"),"local_pk"=>getenv("LOCALZET_TEST_HTTP3_KEY")]]); $s->count=2; $s->listen(); if($s->getHttp3AltSvcHeader()===null)exit(1); $s->unlisten();'
 echo 'HTTP3_SHARED_HTTPS_LISTENER_AND_MULTIWORKER=ok'
+# При несовместимой TLS-политике остаётся только TCP listener.
+php_with_extensions -r 'require "vendor/autoload.php"; $s=new localzet\Server("https://127.0.0.1:0",["ssl"=>["local_cert"=>getenv("LOCALZET_TEST_HTTP3_CERT"),"local_pk"=>getenv("LOCALZET_TEST_HTTP3_KEY"),"verify_peer"=>true,"cafile"=>getenv("LOCALZET_TEST_HTTP3_CERT")]]); $s->listen(); if($s->getHttp3AltSvcHeader()!==null)exit(1); $s->unlisten();'
+echo 'HTTPS_TLS_POLICY_COMPATIBILITY=ok'
 php_with_extensions tests/ext_http3/native-smoke.php "$TEST_DIR/server.pem" "$TEST_DIR/server.key"
 
 php_with_extensions tests/ext_http3/live_server.php start >"$TEST_DIR/server-output.log" 2>&1 &

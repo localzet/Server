@@ -43,6 +43,35 @@ final class Http3
     }
 
     /**
+     * Проверяет, может ли нативный QUIC endpoint соблюдать заданную TLS-политику.
+     * Пока перенос параметров OpenSSL в GnuTLS не реализован, неизвестные
+     * параметры запрещают автоматическое включение HTTP/3. Отсутствие
+     * проверки клиентского сертификата нельзя считать эквивалентом mTLS.
+     *
+     * @param array<string,mixed> $options Параметры TLS listener-а.
+     */
+    public static function supportsTlsOptions(array $options): bool
+    {
+        foreach ($options as $name => $value) {
+            if (in_array($name, ['local_cert', 'local_pk', 'passphrase', 'alpn_protocols'], true)) {
+                continue;
+            }
+            if (in_array($name, ['verify_peer', 'verify_peer_name', 'allow_self_signed', 'capture_peer_cert', 'capture_peer_cert_chain'], true)
+                && $value === false) {
+                continue;
+            }
+            if ($name === 'disable_compression' && $value === true) {
+                continue;
+            }
+            if ($name === 'SNI_server_certs' && ($value === [] || $value === null)) {
+                continue;
+            }
+            return false;
+        }
+        return true;
+    }
+
+    /**
      * Validate the TLS files required by an HTTP/3 listener.
      *
      * @param array<string,mixed> $options Stream context SSL options.
@@ -50,6 +79,9 @@ final class Http3
      */
     public static function validateTlsOptions(array $options): void
     {
+        if (!self::supportsTlsOptions($options)) {
+            throw new InvalidArgumentException('The native HTTP/3 endpoint cannot enforce the configured TLS policy.');
+        }
         $certificate = $options['local_cert'] ?? null;
         $privateKey = $options['local_pk'] ?? $certificate;
         if (!is_string($certificate) || $certificate === '' || !is_file($certificate) || !is_readable($certificate)) {
