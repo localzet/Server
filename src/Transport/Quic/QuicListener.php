@@ -72,7 +72,9 @@ final class QuicListener
         $this->packetInfo = ($options['udp_pktinfo'] ?? 0) === 1;
         unset($options['udp_pktinfo']);
         if ($this->packetInfo) {
-            QuicEndpoint::configureUdpPacketInfo($socket, true);
+            if ($channel === null) {
+                QuicEndpoint::configureUdpPacketInfo($socket, true);
+            }
             $options['local_address_metadata'] = 1;
         }
         $pmtuSocket = $channel === null && ($options['pmtu_socket'] ?? 0) === 1;
@@ -103,9 +105,14 @@ final class QuicListener
                 : ($pmtuSocket ? QuicEndpoint::sendUdpPacket(...) : null)),
             sharedSocketPaths: $this->packetInfo,
             packetSender: $this->packetInfo
-                ? static fn ($socket, array $packet) => isset($packet['local_address'])
-                    ? QuicEndpoint::sendUdpPacketFrom($socket, $packet['address'], $packet['datagram'], $packet['local_address'], 0, true)
-                    : false
+                ? static function ($socket, array $packet) use ($channel): int|false|null {
+                    if (!isset($packet['local_address'])) {
+                        return false;
+                    }
+                    return $channel !== null
+                        ? ($channel->send($packet['address'], $packet['datagram'], $packet['local_address']) ? strlen($packet['datagram']) : false)
+                        : QuicEndpoint::sendUdpPacketFrom($socket, $packet['address'], $packet['datagram'], $packet['local_address'], 0, true);
+                }
                 : null,
         );
         $this->engine->onProgress = function (): void {
@@ -191,12 +198,12 @@ final class QuicListener
         if (!is_int($packetInfo) || ($packetInfo !== 0 && $packetInfo !== 1)) {
             throw new InvalidArgumentException('Invalid QUIC udp_pktinfo option.');
         }
-        if ($packetInfo === 1 && ($broker === 1 || PHP_OS_FAMILY !== 'Linux'
+        if ($packetInfo === 1 && (PHP_OS_FAMILY !== 'Linux'
             || !method_exists(QuicEndpoint::class, 'supportsLocalAddressMetadata')
             || !method_exists(QuicEndpoint::class, 'configureUdpPacketInfo')
             || !method_exists(QuicEndpoint::class, 'receiveUdpPacketInfo')
             || !method_exists(QuicEndpoint::class, 'sendUdpPacketFrom'))) {
-            throw new RuntimeException('QUIC udp_pktinfo requires a single worker and compatible Linux native extension.');
+            throw new RuntimeException('QUIC udp_pktinfo requires a compatible Linux native extension.');
         }
         if ($packedHost === false || ($packetInfo === 0 && $packedHost === str_repeat("\0", strlen($packedHost)))
             || $packedHost === inet_pton('::ffff:0.0.0.0')) {
@@ -326,6 +333,9 @@ final class QuicListener
                     : ($this->udpErrorQueue ? QuicEndpoint::receiveUdpPacket($this->socket) : DatagramSocketIo::receive($this->socket)));
             if ($packet === null || $packet['datagram'] === '') {
                 return false;
+            }
+            if ($this->packetInfo !== isset($packet['local_address'])) {
+                throw new RuntimeException('Unexpected QUIC packet path metadata.');
             }
             $this->runtime->receive($packet['datagram'], $packet['address'], $packet['local_address'] ?? null);
             return true;
