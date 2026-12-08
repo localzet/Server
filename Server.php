@@ -34,14 +34,10 @@ use localzet\Server\Connection\TcpConnection;
 use localzet\Server\Connection\UdpConnection;
 use localzet\Server\Events\EventInterface;
 use localzet\Server\Events\EventLoopFactory;
-use localzet\Server\Protocols\Frame;
 use localzet\Server\Protocols\Http;
 use localzet\Server\Protocols\Http2;
 use localzet\Server\Protocols\Http3;
-use localzet\Server\Protocols\ProtocolInterface;
-use localzet\Server\Protocols\Redis;
-use localzet\Server\Protocols\Text;
-use localzet\Server\Protocols\Websocket;
+use localzet\Server\Protocols\ProtocolRegistry;
 use localzet\Server\Runtime\HotUpgradeBroker;
 use RuntimeException;
 use stdClass;
@@ -140,12 +136,7 @@ class Server
      *
      * @var array<string,string>
      */
-    public const BUILD_IN_TRANSPORTS = [
-        'tcp' => 'tcp',
-        'udp' => 'udp',
-        'unix' => 'unix',
-        'ssl' => 'tcp',
-    ];
+    public const BUILD_IN_TRANSPORTS = ProtocolRegistry::LISTENER_TRANSPORTS;
 
     /**
      * Соответствие Localzet environment variables параметрам PHP SSL stream context.
@@ -1359,49 +1350,11 @@ class Server
         if ($this->socketName === '') {
             return;
         }
-        $scheme = parse_url($this->socketName, PHP_URL_SCHEME);
-        if (!is_string($scheme) || $scheme === '') {
-            throw new \InvalidArgumentException('Socket name must include a scheme, e.g. tcp://0.0.0.0:8080.');
-        }
-        $scheme = strtolower($scheme);
-        $this->socketScheme = $scheme;
-
-        $protocolMap = [
-            'http' => [Http::class, 'tcp'],
-            'https' => [Http::class, 'ssl'],
-            'h2' => [Http2::class, 'ssl'],
-            'websocket' => [Websocket::class, 'tcp'],
-            'ws' => [Websocket::class, 'tcp'],
-            'wss' => [Websocket::class, 'ssl'],
-            'text' => [Text::class, 'tcp'],
-            'frame' => [Frame::class, 'tcp'],
-            'redis' => [Redis::class, 'tcp'],
-        ];
-
-        $address = substr($this->socketName, strlen($scheme) + 3);
-        if (isset($protocolMap[$scheme])) {
-            [$defaultProtocol, $transport] = $protocolMap[$scheme];
-            $this->protocol ??= $defaultProtocol;
-            $this->transport = $transport;
-            $this->localSocket = ($transport === 'udp' ? 'udp://' : 'tcp://') . $address;
-            return;
-        }
-
-        if (isset(self::BUILD_IN_TRANSPORTS[$scheme])) {
-            $this->transport = $scheme;
-            $transport = self::BUILD_IN_TRANSPORTS[$scheme];
-            $this->localSocket = $transport . '://' . $address;
-            return;
-        }
-
-        // Пользовательский protocol scheme: localzet\Server\Protocols\Foo.
-        $class = 'localzet\\Server\\Protocols\\' . ucfirst($scheme);
-        if (!class_exists($class) || !is_a($class, ProtocolInterface::class, true)) {
-            throw new \InvalidArgumentException("Unknown socket protocol '{$scheme}'.");
-        }
-        $this->protocol ??= $class;
-        $this->transport = 'tcp';
-        $this->localSocket = 'tcp://' . $address;
+        $definition = ProtocolRegistry::resolveListener($this->socketName);
+        $this->socketScheme = $definition['scheme'];
+        $this->protocol ??= $definition['protocol'];
+        $this->transport = $definition['transport'];
+        $this->localSocket = $definition['socket'];
     }
 
     /** Whether this HTTPS listener can enable its optional QUIC socket. */

@@ -71,6 +71,24 @@ final class BufferedTcpSmokeConnection extends TcpConnection
     }
 }
 
+final class RegistryUdpSmokeProtocol implements ProtocolInterface
+{
+    public static function input(string $buffer, \localzet\Server\Connection\ConnectionInterface $connection): int
+    {
+        return strlen($buffer);
+    }
+
+    public static function decode(string $buffer, \localzet\Server\Connection\ConnectionInterface $connection): mixed
+    {
+        return str_starts_with($buffer, 'registry:') ? substr($buffer, 9) : null;
+    }
+
+    public static function encode(mixed $data, \localzet\Server\Connection\ConnectionInterface $connection): string
+    {
+        return 'registry:' . $data;
+    }
+}
+
 final class WorkerPolicySmokeServer extends Server
 {
     public array $recycleReasons = [];
@@ -185,6 +203,130 @@ $pipeSource->pipe($pipeDestination);
 ok($pipeSource->getStatus() === TcpConnection::STATUS_CLOSED && $pipeDestination->getStatus() === TcpConnection::STATUS_CLOSED, 'pipe aborts both endpoints after rejected data');
 fclose($sourcePeer);
 fclose($destinationPeer);
+
+// Проверяем подключение внешних кодеков без копирования в namespace Server.
+$registry = \localzet\Server\Protocols\ProtocolRegistry::class;
+$registry::register('smoke+tcp', 'tcp', BatchSmokeProtocol::class, BatchSmokeProtocol::class);
+$registry::register('smoke+tcp', 'tcp', BatchSmokeProtocol::class, BatchSmokeProtocol::class);
+$registry::register('smoke+udp', 'udp', BatchSmokeProtocol::class, BatchSmokeProtocol::class);
+$registry::register('smoke-tls', 'ssl', BatchSmokeProtocol::class, BatchSmokeProtocol::class);
+$registry::register('smoke-listener', 'tcp', BatchSmokeProtocol::class);
+$registry::register('smoke-client', 'tcp', null, BatchSmokeProtocol::class);
+foreach (['smoke+tcp' => 'tcp', 'smoke+udp' => 'udp', 'smoke-tls' => 'ssl'] as $scheme => $transport) {
+    $registeredServer = new Server($scheme . '://127.0.0.1:0');
+    ok($registeredServer->transport === $transport && $registeredServer->protocol === BatchSmokeProtocol::class, "registered $transport listener resolves codec");
+}
+$registeredTcp = new \localzet\Server\Connection\AsyncTcpConnection('smoke+tcp://127.0.0.1:1234', [], new Select());
+$registeredTls = new \localzet\Server\Connection\AsyncTcpConnection('smoke-tls://127.0.0.1:1234', [], new Select());
+$registeredUdp = new AsyncUdpConnection('smoke+udp://127.0.0.1:1234', [], new Select());
+ok($registeredTcp->protocol === BatchSmokeProtocol::class && $registeredTcp->transport === 'tcp', 'registered TCP client resolves codec');
+ok($registeredTls->protocol === BatchSmokeProtocol::class && $registeredTls->transport === 'ssl', 'registered TLS client resolves codec');
+ok($registeredUdp->protocol === BatchSmokeProtocol::class, 'registered UDP client resolves codec');
+$registeredTcp->destroy();
+$registeredTls->destroy();
+$registeredUdp->close();
+foreach ([
+    static fn () => $registry::register('https', 'tcp', BatchSmokeProtocol::class),
+    static fn () => $registry::register('smoke+tcp', 'udp', BatchSmokeProtocol::class),
+    static fn () => $registry::register('invalid', 'quic', BatchSmokeProtocol::class),
+    static fn () => $registry::register('invalid', 'tcp', stdClass::class),
+    static fn () => $registry::resolveListener('smoke-client://127.0.0.1:0'),
+    static fn () => $registry::resolveClient('smoke-listener'),
+    static fn () => $registry::resolveClient('smoke+udp'),
+    static fn () => $registry::resolveClient('smoke+tcp', true),
+] as $invalidRegistration) {
+    $rejected = false;
+    try {
+        $invalidRegistration();
+    } catch (InvalidArgumentException|RuntimeException) {
+        $rejected = true;
+    }
+    ok($rejected, 'registry rejects conflicting scheme, role or transport');
+}
+foreach ([
+    'tcp' => ['tcp', null, 'tcp'],
+    'udp' => ['udp', null, 'udp'],
+    'unix' => ['unix', null, 'unix'],
+    'ssl' => ['ssl', null, 'tcp'],
+    'http' => ['tcp', Http::class, 'tcp'],
+    'https' => ['ssl', Http::class, 'tcp'],
+    'h2' => ['ssl', \localzet\Server\Protocols\Http2::class, 'tcp'],
+    'ws' => ['tcp', Websocket::class, 'tcp'],
+    'wss' => ['ssl', Websocket::class, 'tcp'],
+    'text' => ['tcp', \localzet\Server\Protocols\Text::class, 'tcp'],
+    'frame' => ['tcp', Frame::class, 'tcp'],
+    'redis' => ['tcp', Redis::class, 'tcp'],
+] as $scheme => [$transport, $protocol, $socketScheme]) {
+    $address = $scheme === 'unix' ? '/tmp/localzet-registry.sock' : '127.0.0.1:0';
+    $definition = $registry::resolveListener("$scheme://$address");
+    ok($definition === ['scheme' => $scheme, 'transport' => $transport, 'protocol' => $protocol, 'socket' => "$socketScheme://$address"], "legacy $scheme listener unchanged");
+}
+ok($registry::resolveClient('text')['protocol'] === '\\localzet\\Server\\Protocols\\Text', 'legacy client protocol namespace unchanged');
+
+// Проверяем реальный UDP round trip с зарегистрированным сторонним кодеком.
+$registry::register('smoke-wire', 'udp', RegistryUdpSmokeProtocol::class, RegistryUdpSmokeProtocol::class);
+$previousLoop = Server::$globalEvent;
+$registryLoop = new Select();
+Server::$globalEvent = $registryLoop;
+$wireServer = new Server('smoke-wire://127.0.0.1:0');
+$wireServer->onMessage = static function (\localzet\Server\Connection\ConnectionInterface $connection, mixed $message): void {
+    $connection->send('echo:' . $message);
+};
+$wireServer->listen();
+$wireClient = new AsyncUdpConnection('smoke-wire://' . stream_socket_get_name($wireServer->getMainSocket(), false), [], $registryLoop);
+$wireResponse = null;
+$wireClient->onMessage = static function (AsyncUdpConnection $connection, mixed $message) use (&$wireResponse): void {
+    $wireResponse = $message;
+    $connection->close();
+};
+$wireClient->send('ping');
+$registryLoop->delay(1.0, static fn () => $registryLoop->stop());
+$registryLoop->repeat(0.001, static function () use (&$wireResponse, $registryLoop): void {
+    if ($wireResponse !== null) {
+        $registryLoop->stop();
+    }
+});
+$registryLoop->run();
+$wireClient->close();
+$wireServer->unlisten();
+Server::$globalEvent = $previousLoop;
+ok($wireResponse === 'echo:ping', 'registered UDP codec works over real sockets');
+
+// Абсолютный Unix URI должен работать в обеих ролях, а не только разбираться.
+if (DIRECTORY_SEPARATOR === '/' && in_array('unix', stream_get_transports(), true)) {
+    $unixPath = sys_get_temp_dir() . '/localzet-unix-' . bin2hex(random_bytes(6)) . '.sock';
+    $unixLoop = new Select();
+    $previousLoop = Server::$globalEvent;
+    Server::$globalEvent = $unixLoop;
+    $unixServer = new Server('unix://' . $unixPath);
+    $unixServer->onMessage = static function (\localzet\Server\Connection\ConnectionInterface $connection, mixed $message): void {
+        $connection->send('echo:' . $message, true);
+    };
+    $unixClient = null;
+    $unixResponse = '';
+    try {
+        $unixServer->listen();
+        $unixClient = new \localzet\Server\Connection\AsyncTcpConnection('unix://' . $unixPath, [], $unixLoop);
+        $unixClient->onMessage = static function (TcpConnection $connection, string $message) use (&$unixResponse, $unixLoop): void {
+            $unixResponse .= $message;
+            if (strlen($unixResponse) >= 9) {
+                $unixLoop->stop();
+            }
+        };
+        $unixClient->send('ping', true);
+        $unixLoop->delay(1.0, static fn () => $unixLoop->stop());
+        $unixLoop->run();
+        ok($unixResponse === 'echo:ping' && $unixClient->getRemoteAddress() === $unixPath, 'absolute Unix URI supports real client/server round trip');
+    } finally {
+        $unixClient?->destroy();
+        foreach ($unixServer->connections as $unixConnection) {
+            $unixConnection->destroy();
+        }
+        $unixServer->unlisten();
+        @unlink($unixPath);
+        Server::$globalEvent = $previousLoop;
+    }
+}
 
 // Совместимость TLS проверяется и без установленного нативного расширения.
 $http3 = \localzet\Server\Protocols\Http3::class;

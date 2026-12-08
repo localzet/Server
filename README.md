@@ -166,6 +166,19 @@ runs only after a successful handshake. Protect the server private key and distr
 normal secret-management process. This verifies the certificate chain; map client certificates to application
 identities and permissions separately.
 
+## External protocol registration
+
+Register external codecs during bootstrap with `localzet\Server\Protocols\ProtocolRegistry`. The registry separates listener and client roles and the transport (`tcp`, `ssl`, `udp`, or `unix` for listeners). It does not implement a protocol automatically.
+
+```php
+use localzet\Server\Protocols\ProtocolRegistry;
+
+ProtocolRegistry::register('my-protocol', 'tcp', MyServerCodec::class, MyClientCodec::class);
+$server = new \localzet\Server('my-protocol://127.0.0.1:9000');
+```
+
+Codecs registered explicitly must implement `ProtocolInterface`. Existing built-in schemes and legacy class discovery remain available. Register before constructing endpoints and before forking workers. A client role on `unix` is not supported by registered aliases yet; use `unix://` and assign the codec explicitly. QUIC requires its own transport implementation.
+
 ## Process control
 
 Use the same entry file to control the master process:
