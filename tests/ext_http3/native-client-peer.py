@@ -19,7 +19,7 @@ class EchoProtocol(QuicConnectionProtocol):
 
 
 async def run(certificate, key, ready):
-    config = QuicConfiguration(is_client=False, alpn_protocols=["localzet-native-client/1"], max_datagram_frame_size=1200)
+    config = QuicConfiguration(is_client=False, alpn_protocols=["localzet-native-client/1"], max_datagram_frame_size=1452, max_datagram_size=1452)
     config.load_cert_chain(certificate, key)
     # Обязательный Retry проверяет повторную установку initial keys.
     server = await serve("127.0.0.1", 0, configuration=config, create_protocol=EchoProtocol, retry=True)

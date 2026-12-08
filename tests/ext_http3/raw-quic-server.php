@@ -22,7 +22,7 @@ foreach (['', 'h3', 'h3-29', str_repeat('a', 256)] as $invalid) {
     } catch (ValueError) {
     }
 }
-foreach ([-1, 1201] as $invalidLimit) {
+foreach ([-1, 1453] as $invalidLimit) {
     try {
         new QuicEndpoint(array_replace($options, ['max_datagram_frame_size' => $invalidLimit]));
         throw new RuntimeException('Invalid DATAGRAM frame size accepted.');

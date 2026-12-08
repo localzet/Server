@@ -78,6 +78,12 @@ final class QuicConnection implements MultiplexedConnectionInterface
     }
 
     /** Ноль означает, что обмен DATAGRAM недоступен. */
+    public function getPathMaxUdpPayloadSize(): int
+    {
+        return !$this->closed && $this->engine instanceof QuicPathEngine
+            ? $this->engine->getPathMaxUdpPayloadSize($this->id) : 0;
+    }
+
     public function getMaxDatagramSize(): int
     {
         return !$this->closed && $this->engine instanceof QuicDatagramEngine
