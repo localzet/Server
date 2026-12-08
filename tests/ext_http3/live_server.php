@@ -19,6 +19,7 @@ use localzet\Server\Protocols\HttpRequestInterface;
 Server::$pidFile = (string)getenv('LOCALZET_TEST_HTTP3_PID_FILE');
 Server::$statusFile = (string)getenv('LOCALZET_TEST_HTTP3_STATUS_FILE');
 Server::$logFile = (string)getenv('LOCALZET_TEST_HTTP3_LOG_FILE');
+Server::$stopTimeout = 8;
 
 $server = new Server('https://0.0.0.0:' . (int)getenv('LOCALZET_TEST_HTTP3_PORT'), [
     'ssl' => [
@@ -44,6 +45,14 @@ $handleRequest = static function (HttpRequestInterface $request, \localzet\Serve
     if (($connection->server->connections[$connection->id] ?? null) !== $connection
         || ($request->getProtocolVersion() === '3') !== ($connection instanceof Http3Connection)) {
         throw new RuntimeException('Request connection registry mismatch.');
+    }
+    if ($request->getPath() === '/drain-response') {
+        // Ответ сознательно откладывается до начала остановки worker-а.
+        \localzet\Timer::delay(1.0, static function () use ($request): void {
+            $request->respond(200, ['content-type' => 'application/octet-stream'], str_repeat('d', 1024 * 1024));
+        });
+        file_put_contents((string)getenv('LOCALZET_TEST_HTTP3_DRAIN_FILE'), "accepted\n");
+        return;
     }
     if ($request->getPath() === '/slow-response') {
         $request->respond(200, ['content-type' => 'application/octet-stream'], str_repeat('x', 1024 * 1024));

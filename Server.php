@@ -977,7 +977,7 @@ class Server
     /** Returns the automatic HTTP/3 Alt-Svc value for this HTTPS listener. */
     public function getHttp3AltSvcHeader(): ?string
     {
-        if ($this->socketScheme !== 'https' || !is_resource($this->http3Socket)) {
+        if ($this->stopping || $this->socketScheme !== 'https' || !is_resource($this->http3Socket)) {
             return null;
         }
 
@@ -1101,13 +1101,31 @@ class Server
     private static function stopServer(self $server): void
     {
         $server->stopping = true;
-        if ($server->protocol === Http3::class) {
-            $server->pauseAccept();
+        // TCP listener больше не принимает соединения; QUIC должен продолжать
+        // получать ACK и обновления flow control до завершения принятых запросов.
+        $drainingHttp3 = false;
+        if (self::$gracefulStop && $server->usesHttp3Endpoint()) {
+            try {
+                $drainingHttp3 = Http3::beginDrain($server);
+            } catch (Throwable $e) {
+                self::log($e);
+            }
+        }
+        if ($drainingHttp3) {
+            if ($server->protocol !== Http3::class && is_resource($server->mainSocket)) {
+                self::$globalEvent?->offReadable($server->mainSocket);
+                @fclose($server->mainSocket);
+                $server->mainSocket = null;
+            }
+            $server->pauseAccept = true;
         } else {
             $server->unlisten();
         }
 
         foreach ($server->connections as $connection) {
+            if ($drainingHttp3 && $connection instanceof \localzet\Server\Connection\Http3Connection) {
+                continue;
+            }
             self::stopConnection($server, $connection);
         }
     }
@@ -1180,7 +1198,7 @@ class Server
     protected static function hasOpenConnections(): bool
     {
         foreach (self::currentProcessServers() as $server) {
-            if ($server->connections) {
+            if ($server->connections || Http3::hasPendingDrain($server)) {
                 return true;
             }
         }
@@ -1221,7 +1239,7 @@ class Server
                     self::log($e);
                 }
             }
-            if ($server->protocol === Http3::class) {
+            if ($server->usesHttp3Endpoint()) {
                 $server->unlisten();
             }
             self::emitLifecycleEvent('Server::Stop', $server);

@@ -77,6 +77,7 @@ The QUIC library enforces packet anti-amplification before address validation. I
 
 ## Supported scope and limits
 
+- Graceful process shutdown stops new QUIC connections, sends HTTP/3 GOAWAY, and drains accepted streams while the UDP socket remains active, bounded by `Server::$stopTimeout`. Rebuild the extension to enable this behavior.
 - One worker handles HTTP/3 on each `https://` listener because QUIC connection state belongs to one process. Other configured workers continue handling TCP-based HTTP on that listener.
 - TLS is restricted to TLS 1.3 with ALPN `h3`; session resumption and 0-RTT are not supported.
 - Request and response bodies are buffered. Streaming bodies are not implemented.

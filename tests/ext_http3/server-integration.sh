@@ -59,6 +59,7 @@ export LOCALZET_TEST_HTTP3_LOG_FILE="$TEST_DIR/server.log"
 export LOCALZET_TEST_HTTP3_NEGATIVE_FILE="$TEST_DIR/rejected-responses.log"
 export LOCALZET_TEST_HTTP3_HANDSHAKE_FILE="$TEST_DIR/handshakes.log"
 export LOCALZET_TEST_HTTP3_AUTHORITY_FILE="$TEST_DIR/invalid-authorities.log"
+export LOCALZET_TEST_HTTP3_DRAIN_FILE="$TEST_DIR/drain-accepted.log"
 php -r '$k=openssl_pkey_new(["private_key_type"=>OPENSSL_KEYTYPE_RSA,"private_key_bits"=>2048]); $r=openssl_csr_new(["commonName"=>"localhost"],$k); $c=openssl_csr_sign($r,null,$k,1); if(!$k||!$r||!$c||!openssl_x509_export_to_file($c,$argv[1])||!openssl_pkey_export_to_file($k,$argv[2])){fwrite(STDERR,"Unable to create temporary TLS certificate.\n");exit(1);}' "$TEST_DIR/server.pem" "$TEST_DIR/server.key"
 export LOCALZET_TEST_HTTP3_CERT="$TEST_DIR/server.pem"
 export LOCALZET_TEST_HTTP3_KEY="$TEST_DIR/server.key"
@@ -239,3 +240,28 @@ RESULT="$(curl --http3-only --insecure --connect-timeout 5 --max-time 12 --silen
 [[ "$(cat "$TEST_DIR/corrupt-response.body")" == 'POST:/corrupt-recovery:corrupt-recovery' ]] || { echo 'Unexpected HTTP/3 response after Initial corruption.' >&2; exit 1; }
 grep -Fqx 'CORRUPTED_FIRST_CLIENT_DATAGRAM' "$TEST_DIR/udp-proxy-corrupt.log" || { echo 'UDP corruption proxy did not corrupt the first datagram.' >&2; exit 1; }
 echo 'HTTP3_CORRUPTED_INITIAL_RECOVERED=ok'
+
+# SIGTERM приходит после принятия запроса, но до постановки ответа в QUIC.
+curl --http3-only --insecure --connect-timeout 2 --max-time 12 --limit-rate 512K \
+    --fail --silent --show-error --output "$TEST_DIR/drain-response.body" \
+    "https://127.0.0.1:$PORT/drain-response" >"$TEST_DIR/drain-curl.log" 2>&1 &
+SLOW_CURL_PID=$!
+for _ in $(seq 1 100); do
+    [[ -s "$LOCALZET_TEST_HTTP3_DRAIN_FILE" ]] && break
+    kill -0 "$SLOW_CURL_PID" >/dev/null 2>&1 || { cat "$TEST_DIR/drain-curl.log" >&2; exit 1; }
+    sleep 0.02
+done
+[[ -s "$LOCALZET_TEST_HTTP3_DRAIN_FILE" ]] || { echo 'Drain request was not accepted.' >&2; exit 1; }
+kill -TERM "$(cat "$LOCALZET_TEST_HTTP3_PID_FILE")"
+sleep 0.25
+if curl --http3-only --insecure --connect-timeout 1 --max-time 2 --fail --silent \
+    --output /dev/null "https://127.0.0.1:$PORT/new-after-drain"; then
+    echo 'HTTP/3 accepted a new connection during graceful shutdown.' >&2
+    exit 1
+fi
+wait "$SLOW_CURL_PID" || { cat "$TEST_DIR/drain-curl.log" >&2; exit 1; }
+SLOW_CURL_PID=''
+php -r 'if(file_get_contents($argv[1]) !== str_repeat("d", 1024*1024))exit(1);' "$TEST_DIR/drain-response.body"
+wait "$SERVER_PID"
+SERVER_PID=''
+echo 'HTTP3_GRACEFUL_SHUTDOWN_DRAINS_ACCEPTED_RESPONSE=ok'
