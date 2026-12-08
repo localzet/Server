@@ -442,9 +442,11 @@ class AsyncTcpConnection extends TcpConnection
         $this->cancelConnectTimer();
         $this->connecting = false;
         $this->status = self::STATUS_ESTABLISHED;
-        $this->remoteAddress = $this->remoteHost !== ''
-            ? $this->remoteHost . ':' . $this->remotePort
-            : (string)@stream_socket_get_name($socket, true);
+        $this->remoteAddress = $this->transport === 'unix'
+            ? $this->remoteHost
+            : ($this->remoteHost !== ''
+                ? $this->formatHostPort($this->remoteHost, $this->remotePort)
+                : (string)@stream_socket_get_name($socket, true));
         $this->localAddress = null;
 
         $this->eventLoop->onReadable($socket, $this->baseRead(...));
@@ -663,24 +665,27 @@ class AsyncTcpConnection extends TcpConnection
             $remoteAddress = 'tcp://' . $remoteAddress;
         }
 
-        $info = parse_url($remoteAddress);
-        if ($info === false || !isset($info['scheme'])) {
-            throw new RuntimeException("Invalid remote address: {$remoteAddress}");
-        }
-
-        $this->scheme = strtolower($info['scheme']);
-
-        if ($this->scheme === 'unix') {
-            $path = $info['path'] ?? preg_replace('~^unix://~i', '', $remoteAddress);
-            if (!is_string($path) || $path === '') {
+        // Unix stream принимает путь целиком; parse_url не поддерживает
+        // абсолютные пути в URI вида unix:///tmp/server.sock.
+        if (strncasecmp($remoteAddress, 'unix://', 7) === 0) {
+            $path = substr($remoteAddress, 7);
+            if ($path === '') {
                 throw new RuntimeException('Unix socket path is missing.');
             }
+            $this->scheme = 'unix';
             $this->remoteHost = $path;
+            $this->remoteAddress = $path;
             $this->remotePort = 0;
             $this->remoteURI = '/';
             $this->transport = 'unix';
             return;
         }
+
+        $info = parse_url($remoteAddress);
+        if ($info === false || !isset($info['scheme'])) {
+            throw new RuntimeException("Invalid remote address: {$remoteAddress}");
+        }
+        $this->scheme = strtolower($info['scheme']);
 
         $host = $info['host'] ?? '';
         if ($host === '') {

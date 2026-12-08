@@ -292,6 +292,42 @@ $wireServer->unlisten();
 Server::$globalEvent = $previousLoop;
 ok($wireResponse === 'echo:ping', 'registered UDP codec works over real sockets');
 
+// Абсолютный Unix URI должен работать в обеих ролях, а не только разбираться.
+if (DIRECTORY_SEPARATOR === '/' && in_array('unix', stream_get_transports(), true)) {
+    $unixPath = sys_get_temp_dir() . '/localzet-unix-' . bin2hex(random_bytes(6)) . '.sock';
+    $unixLoop = new Select();
+    $previousLoop = Server::$globalEvent;
+    Server::$globalEvent = $unixLoop;
+    $unixServer = new Server('unix://' . $unixPath);
+    $unixServer->onMessage = static function (\localzet\Server\Connection\ConnectionInterface $connection, mixed $message): void {
+        $connection->send('echo:' . $message, true);
+    };
+    $unixClient = null;
+    $unixResponse = '';
+    try {
+        $unixServer->listen();
+        $unixClient = new \localzet\Server\Connection\AsyncTcpConnection('unix://' . $unixPath, [], $unixLoop);
+        $unixClient->onMessage = static function (TcpConnection $connection, string $message) use (&$unixResponse, $unixLoop): void {
+            $unixResponse .= $message;
+            if (strlen($unixResponse) >= 9) {
+                $unixLoop->stop();
+            }
+        };
+        $unixClient->send('ping', true);
+        $unixLoop->delay(1.0, static fn () => $unixLoop->stop());
+        $unixLoop->run();
+        ok($unixResponse === 'echo:ping' && $unixClient->getRemoteAddress() === $unixPath, 'absolute Unix URI supports real client/server round trip');
+    } finally {
+        $unixClient?->destroy();
+        foreach ($unixServer->connections as $unixConnection) {
+            $unixConnection->destroy();
+        }
+        $unixServer->unlisten();
+        @unlink($unixPath);
+        Server::$globalEvent = $previousLoop;
+    }
+}
+
 // Совместимость TLS проверяется и без установленного нативного расширения.
 $http3 = \localzet\Server\Protocols\Http3::class;
 ok($http3::supportsTlsOptions(['local_cert' => 'cert.pem', 'verify_peer' => false]), 'HTTP/3 accepts basic TLS policy');

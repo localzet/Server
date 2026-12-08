@@ -112,7 +112,11 @@ final class ProtocolRegistry
      */
     public static function resolveListener(string $socketName): array
     {
-        $scheme = parse_url($socketName, PHP_URL_SCHEME);
+        // Unix URI содержит путь файловой системы, а не authority.
+        // parse_url() отвергает корректную форму unix:///absolute/path.
+        $scheme = strncasecmp($socketName, 'unix://', 7) === 0 && strlen($socketName) > 7
+            ? 'unix'
+            : parse_url($socketName, PHP_URL_SCHEME);
         if (!is_string($scheme) || $scheme === '') {
             throw new InvalidArgumentException('Socket name must include a scheme, e.g. tcp://0.0.0.0:8080.');
         }
