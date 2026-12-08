@@ -13,11 +13,19 @@ $options = [
     'streaming_receive' => getenv('LOCALZET_QUIC_STREAMING') ? 1 : 0,
     'manual_receive_credit' => getenv('LOCALZET_QUIC_MANUAL_CREDIT') ? 1 : 0,
     'max_streams' => 32,
+    'max_datagram_frame_size' => getenv('LOCALZET_QUIC_STREAMING') ? 0 : 1200,
 ];
 foreach (['', 'h3', 'h3-29', str_repeat('a', 256)] as $invalid) {
     try {
         new QuicEndpoint(array_replace($options, ['alpn' => $invalid]));
         throw new RuntimeException('Invalid raw ALPN was accepted.');
+    } catch (ValueError) {
+    }
+}
+foreach ([-1, 1201] as $invalidLimit) {
+    try {
+        new QuicEndpoint(array_replace($options, ['max_datagram_frame_size' => $invalidLimit]));
+        throw new RuntimeException('Invalid DATAGRAM frame size accepted.');
     } catch (ValueError) {
     }
 }
@@ -83,6 +91,12 @@ while (hrtime(true) < $deadline) {
         $heldCredits = [];
     }
     foreach ($endpoint->pollEvents() as $event) {
+        if ($event['type'] === 'datagram') {
+            if (!$endpoint->sendDatagram($event['connection_id'], $event['data'])) {
+                throw new RuntimeException('DATAGRAM echo not accepted.');
+            }
+            continue;
+        }
         if ($event['type'] === 'stream_reset' || $event['type'] === 'stream_closed') {
             if ($event['type'] === 'stream_reset' && $event['error_code'] === 55) {
                 $endpoint->submitStream($event['connection_id'], $event['stream_id'], 'reset-observed');
@@ -179,6 +193,12 @@ while (hrtime(true) < $deadline) {
                     throw new RuntimeException('Receive-only stream accepted a write operation.');
                 } catch (ValueError) {
                 }
+            }
+        }
+        if ($event['data'] === 'datagram-no-peer') {
+            if ($endpoint->getMaxDatagramSize($event['connection_id']) !== 0
+                || $endpoint->sendDatagram($event['connection_id'], 'invalid')) {
+                throw new RuntimeException('DATAGRAM accepted without peer negotiation.');
             }
         }
         if ($event['bidirectional'] && ($event['stream_id'] & 1) === 0) {
