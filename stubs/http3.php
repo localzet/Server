@@ -88,6 +88,16 @@ final class QuicEndpoint
     {
     }
 
+    /** Консервативный предел payload; 0 означает отсутствие поддержки. */
+    public function getMaxDatagramSize(int $connectionId): int
+    {
+    }
+
+    /** true означает принятие пакета encoder-ом, а не доставку peer-у. */
+    public function sendDatagram(int $connectionId, string $data): bool
+    {
+    }
+
     public function openStream(int $connectionId, bool $bidirectional = true): ?int
     {
     }
