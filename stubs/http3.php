@@ -98,6 +98,11 @@ final class QuicEndpoint
     {
     }
 
+    /** Положительный ID возрастает после каждого принятого tracked DATAGRAM. */
+    public function sendTrackedDatagram(int $connectionId, string $data, int $datagramId): bool
+    {
+    }
+
     public function openStream(int $connectionId, bool $bidirectional = true): ?int
     {
     }

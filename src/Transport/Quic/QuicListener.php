@@ -95,6 +95,11 @@ final class QuicListener
                     ($this->server->onQuicDatagram)($connection, $data);
                 }
             };
+            $connection->onDatagramStatus = function (QuicConnection $connection, int $id, bool $acknowledged): void {
+                if ($this->server->onQuicDatagramStatus !== null) {
+                    ($this->server->onQuicDatagramStatus)($connection, $id, $acknowledged);
+                }
+            };
             if ($this->server->onQuicConnection !== null) {
                 ($this->server->onQuicConnection)($connection);
             }

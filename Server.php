@@ -246,6 +246,9 @@ class Server
     /** Ненадёжное QUIC-сообщение. @var ?callable */
     public $onQuicDatagram = null;
 
+    /** ACK или оценка потери отслеживаемого QUIC-сообщения. @var ?callable */
+    public $onQuicDatagramStatus = null;
+
     /** Закрытое QUIC-соединение. @var ?callable */
     public $onQuicClose = null;
 

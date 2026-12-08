@@ -28,13 +28,45 @@ function verifyClient(string $remote, string $caFile, string $name, string $alpn
         $firstOutput = true;
         $datagramSent = false;
         $datagramReceived = false;
+        $lostSent = false;
+        $lostObserved = false;
+        $ackObserved = false;
+        $probeId = 2;
         $echoReceived = false;
         $message = "datagram\x00binary";
         $payload = str_repeat("quic-client\x00", 256);
         $deadline = hrtime(true) + 8_000_000_000;
         while (hrtime(true) < $deadline) {
-            if ($connected && $datagrams && !$datagramSent) {
-                $datagramSent = $endpoint->sendDatagram($id, $message);
+            // Ждём echo надёжного потока, чтобы не выбросить handshake.
+            if ($echoReceived && $datagrams && !$lostSent) {
+                foreach ($endpoint->drainOutput() as $output) {
+                    fwrite($socket, $output['datagram']);
+                }
+                $lostSent = $endpoint->sendTrackedDatagram($id, 'must-not-arrive', 1);
+                $packets = $endpoint->drainOutput();
+                if ($lostSent) {
+                    if (count($packets) !== 1) {
+                        throw new RuntimeException('Expected exactly one intentionally lost UDP packet.');
+                    }
+                    // Имитация потери в сети: не отправляем закодированный пакет.
+                    try {
+                        $endpoint->sendTrackedDatagram($id, 'duplicate-id', 1);
+                        throw new RuntimeException('Duplicate tracked DATAGRAM ID accepted.');
+                    } catch (ValueError) {
+                    }
+                } else {
+                    foreach ($packets as $output) {
+                        fwrite($socket, $output['datagram']);
+                    }
+                }
+            } elseif ($lostSent && !$lostObserved && $probeId < 16) {
+                // Последующие ACK позволяют обнаружить потерянный пакет.
+                if ($endpoint->sendTrackedDatagram($id, $message, $probeId)) {
+                    $datagramSent = true;
+                    ++$probeId;
+                }
+            } elseif ($lostSent && !$datagramSent) {
+                $datagramSent = $endpoint->sendTrackedDatagram($id, $message, $probeId);
             }
             $packets = $endpoint->drainOutput();
             if ($firstOutput) {
@@ -94,6 +126,15 @@ function verifyClient(string $remote, string $caFile, string $name, string $alpn
                         throw new RuntimeException('Verified client closed before echo: ' . json_encode($event));
                     }
                     return;
+                } elseif ($event['type'] === 'datagram_lost') {
+                    if ($event['datagram_id'] === 1) {
+                        $lostObserved = true;
+                    }
+                } elseif ($event['type'] === 'datagram_acknowledged') {
+                    if ($event['datagram_id'] === 1) {
+                        throw new RuntimeException('Dropped DATAGRAM was acknowledged.');
+                    }
+                    $ackObserved = true;
                 } elseif ($event['type'] === 'datagram') {
                     if (!$datagrams || $event['data'] !== $message) {
                         throw new RuntimeException('Invalid native DATAGRAM echo.');
@@ -105,7 +146,7 @@ function verifyClient(string $remote, string $caFile, string $name, string $alpn
                     }
                     $echoReceived = true;
                 }
-                if ($echoReceived && (!$datagrams || $datagramReceived)) {
+                if ($echoReceived && (!$datagrams || ($datagramReceived && $lostObserved && $ackObserved))) {
                     $endpoint->abortConnection($id);
                     foreach ($endpoint->drainOutput() as $output) {
                         fwrite($socket, $output['datagram']);
@@ -124,6 +165,7 @@ verifyClient($remote, $certificate, 'localhost', 'localzet-native-client/1', tru
 echo "NATIVE_QUIC_CLIENT_RETRY_ECHO=ok\n";
 verifyClient($remote, $certificate, 'localhost', 'localzet-native-client/1', true, true);
 echo "NATIVE_QUIC_CLIENT_DATAGRAM=ok\n";
+echo "NATIVE_QUIC_DATAGRAM_ACK_AND_LOSS=ok\n";
 verifyClient($remote, $certificate, 'wrong.example', 'localzet-native-client/1', false);
 echo "NATIVE_QUIC_CLIENT_HOSTNAME_REJECTED=ok\n";
 verifyClient($remote, $untrusted, 'localhost', 'localzet-native-client/1', false);
