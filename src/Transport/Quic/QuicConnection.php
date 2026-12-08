@@ -164,14 +164,38 @@ final class QuicConnection implements MultiplexedConnectionInterface
         }
     }
 
-    public function getRemoteAddress(): string { return $this->remoteAddress; }
-    public function getLocalAddress(): string { return $this->localAddress; }
-    public function getRemoteIp(): string { return self::ip($this->remoteAddress); }
-    public function getLocalIp(): string { return self::ip($this->localAddress); }
-    public function getRemotePort(): int { return (int)substr(strrchr($this->remoteAddress, ':') ?: ':0', 1); }
-    public function getLocalPort(): int { return (int)substr(strrchr($this->localAddress, ':') ?: ':0', 1); }
-    public function isIpV4(): bool { return filter_var($this->getRemoteIp(), FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false; }
-    public function isIpV6(): bool { return filter_var($this->getRemoteIp(), FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false; }
+    public function getRemoteAddress(): string
+    {
+        return $this->remoteAddress;
+    }
+    public function getLocalAddress(): string
+    {
+        return $this->localAddress;
+    }
+    public function getRemoteIp(): string
+    {
+        return self::ip($this->remoteAddress);
+    }
+    public function getLocalIp(): string
+    {
+        return self::ip($this->localAddress);
+    }
+    public function getRemotePort(): int
+    {
+        return (int)substr(strrchr($this->remoteAddress, ':') ?: ':0', 1);
+    }
+    public function getLocalPort(): int
+    {
+        return (int)substr(strrchr($this->localAddress, ':') ?: ':0', 1);
+    }
+    public function isIpV4(): bool
+    {
+        return filter_var($this->getRemoteIp(), FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false;
+    }
+    public function isIpV6(): bool
+    {
+        return filter_var($this->getRemoteIp(), FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false;
+    }
 
     private static function ip(string $address): string
     {

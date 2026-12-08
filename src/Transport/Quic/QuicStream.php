@@ -57,10 +57,22 @@ final class QuicStream implements MultiplexedStreamInterface
         StreamId::validate($id);
     }
 
-    public function getId(): int { return $this->id; }
-    public function getConnection(): QuicConnection { return $this->connection; }
-    public function isBidirectional(): bool { return StreamId::isBidirectional($this->id); }
-    public function isLocallyInitiated(): bool { return StreamId::isLocallyInitiated($this->id, true); }
+    public function getId(): int
+    {
+        return $this->id;
+    }
+    public function getConnection(): QuicConnection
+    {
+        return $this->connection;
+    }
+    public function isBidirectional(): bool
+    {
+        return StreamId::isBidirectional($this->id);
+    }
+    public function isLocallyInitiated(): bool
+    {
+        return StreamId::isLocallyInitiated($this->id, true);
+    }
 
     public function canSend(): bool
     {

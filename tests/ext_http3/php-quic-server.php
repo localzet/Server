@@ -79,11 +79,18 @@ $engine->onConnection = static function (QuicConnection $connection) use ($trace
     };
 };
 $runtime = new DatagramTransportRuntime(
-    $engine, $loop, $socket, $local,
+    $engine,
+    $loop,
+    $socket,
+    $local,
     static fn () => $engine->dispatchEvents(),
-    static function (int $bytes): void {},
-    static function (int $bytes): void {},
-    static function (Throwable $e): void { throw $e; },
+    static function (int $bytes): void {
+    },
+    static function (int $bytes): void {
+    },
+    static function (Throwable $e): void {
+        throw $e;
+    },
 );
 $engine->onProgress = static function () use ($runtime): void {
     $runtime->flushOutput();
