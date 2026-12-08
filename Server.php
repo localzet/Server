@@ -249,6 +249,9 @@ class Server
     /** ACK или оценка потери отслеживаемого QUIC-сообщения. @var ?callable */
     public $onQuicDatagramStatus = null;
 
+    /** Диагностическая ошибка UDP-сокета, не привязанная к QUIC connection. @var ?callable */
+    public $onQuicUdpError = null;
+
     /** Закрытое QUIC-соединение. @var ?callable */
     public $onQuicClose = null;
 

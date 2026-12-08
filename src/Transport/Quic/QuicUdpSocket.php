@@ -34,6 +34,16 @@ use RuntimeException;
 /** Проверка доступности опциональной Linux UDP PMTU policy. @internal */
 final class QuicUdpSocket
 {
+    public static function requireErrorQueueSupport(): void
+    {
+        self::requireSupport();
+        if (!method_exists(QuicEndpoint::class, 'configureUdpErrorQueue')
+            || !method_exists(QuicEndpoint::class, 'pollUdpErrors')
+            || !method_exists(QuicEndpoint::class, 'receiveUdpPacket')) {
+            throw new RuntimeException('QUIC udp_error_queue requires a compatible native extension.');
+        }
+    }
+
     public static function requireSupport(): void
     {
         if (PHP_OS_FAMILY !== 'Linux' || !method_exists(QuicEndpoint::class, 'configurePmtuSocket')
