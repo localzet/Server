@@ -22,6 +22,13 @@ foreach (['', 'h3', 'h3-29', str_repeat('a', 256)] as $invalid) {
     } catch (ValueError) {
     }
 }
+foreach ([-1, 1201] as $invalidLimit) {
+    try {
+        new QuicEndpoint(array_replace($options, ['max_datagram_frame_size' => $invalidLimit]));
+        throw new RuntimeException('Invalid DATAGRAM frame size accepted.');
+    } catch (ValueError) {
+    }
+}
 $endpoint = new QuicEndpoint($options);
 if (method_exists($endpoint, 'submitResponse')) {
     throw new RuntimeException('Raw endpoint exposes HTTP response API.');
@@ -186,6 +193,12 @@ while (hrtime(true) < $deadline) {
                     throw new RuntimeException('Receive-only stream accepted a write operation.');
                 } catch (ValueError) {
                 }
+            }
+        }
+        if ($event['data'] === 'datagram-no-peer') {
+            if ($endpoint->getMaxDatagramSize($event['connection_id']) !== 0
+                || $endpoint->sendDatagram($event['connection_id'], 'invalid')) {
+                throw new RuntimeException('DATAGRAM accepted without peer negotiation.');
             }
         }
         if ($event['bidirectional'] && ($event['stream_id'] & 1) === 0) {
