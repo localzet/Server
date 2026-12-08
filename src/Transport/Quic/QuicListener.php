@@ -68,8 +68,8 @@ final class QuicListener
             throw new RuntimeException('Unable to determine bound QUIC address.');
         }
         $options = self::options($server, $ssl);
-        $pmtuSocket = ($options['pmtu_socket'] ?? 0) === 1;
-        $this->udpErrorQueue = ($options['udp_error_queue'] ?? 0) === 1;
+        $pmtuSocket = $channel === null && ($options['pmtu_socket'] ?? 0) === 1;
+        $this->udpErrorQueue = $channel === null && ($options['udp_error_queue'] ?? 0) === 1;
         unset($options['pmtu_socket'], $options['udp_error_queue'], $options['worker_broker']);
         $options = array_replace($options, $routingOptions);
         if ($pmtuSocket) {
@@ -164,10 +164,6 @@ final class QuicListener
         if ($broker === 1 && (DIRECTORY_SEPARATOR !== '/' || !function_exists('pcntl_fork')
             || !function_exists('posix_kill') || !method_exists(QuicEndpoint::class, 'routePacket'))) {
             throw new RuntimeException('QUIC worker_broker requires Unix supervisor and native CID routing.');
-        }
-        if ($broker === 1 && (($server->quicOptions['pmtu_socket'] ?? 0) !== 0
-            || ($server->quicOptions['udp_error_queue'] ?? 0) !== 0)) {
-            throw new InvalidArgumentException('QUIC worker_broker does not yet support pmtu_socket or udp_error_queue.');
         }
         if ($server->maxRequests > 0) {
             throw new InvalidArgumentException('QUIC has no implicit message count for maxRequests; use application policy.');

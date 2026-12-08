@@ -47,6 +47,12 @@ final class QuicSocketBroker
 {
     private bool $started = false;
     private bool $closed = false;
+    private readonly int $ownerPid;
+    private ?int $errorTimer = null;
+    private bool $pollingErrors = false;
+    private float $nextErrorPoll = 0.0;
+    public int $udpErrors = 0;
+    public int $packetTooBig = 0;
     /** @var list<QuicIpcChannel|null> */
     private array $channels;
     public int $forwarded = 0;
@@ -58,6 +64,7 @@ final class QuicSocketBroker
      * @param resource $socket
      * @param list<QuicIpcChannel|null> $channels Фиксированные worker IDs 0..N-1.
      * @param Closure(Throwable):void $onError
+     * @param null|Closure(array<string,mixed>):void $onUdpError
      */
     public function __construct(
         private $socket,
@@ -65,7 +72,10 @@ final class QuicSocketBroker
         array $channels,
         private readonly string $routingKey,
         private readonly Closure $onError,
+        bool $pmtuSocket = false,
+        private readonly ?Closure $onUdpError = null,
     ) {
+        $this->ownerPid = (int)getmypid();
         if (!is_resource($socket) || !array_is_list($channels) || count($channels) < 1
             || count($channels) > 65536 || strlen($routingKey) !== 32
             || !method_exists(QuicEndpoint::class, 'routePacket')) {
@@ -84,6 +94,62 @@ final class QuicSocketBroker
             || $packed === inet_pton('::ffff:0.0.0.0') || !stream_set_blocking($socket, false)) {
             throw new InvalidArgumentException('QUIC broker requires a concrete nonblocking UDP address.');
         }
+        if ($pmtuSocket) {
+            QuicUdpSocket::requireSupport();
+            QuicEndpoint::configurePmtuSocket($socket);
+        }
+        if ($this->onUdpError !== null) {
+            QuicUdpSocket::requireErrorQueueSupport();
+            QuicEndpoint::configureUdpErrorQueue($socket, true);
+        }
+    }
+
+    /**
+     * Ограниченный опрос error queue на UDP descriptor master-а.
+     * Запись диагностическая, не привязана к CID или IPC worker-у.
+     * Резервный опрос не чаще 50 мс, readable событие позволяет читать сразу.
+     */
+    public function pollUdpErrors(bool $readable = false): void
+    {
+        if ($this->closed || $this->ownerPid !== (int)getmypid()
+            || $this->onUdpError === null || $this->pollingErrors) {
+            return;
+        }
+        $now = microtime(true);
+        if (!$readable && $now < $this->nextErrorPoll) {
+            return;
+        }
+        $this->nextErrorPoll = $now + 0.05;
+        $this->pollingErrors = true;
+        try {
+            foreach (QuicEndpoint::pollUdpErrors($this->socket, 32) as $record) {
+                if ($this->closed) {
+                    break;
+                }
+                ++$this->udpErrors;
+                if ($record['packet_too_big']) {
+                    ++$this->packetTooBig;
+                }
+                ($this->onUdpError)($record);
+            }
+        } catch (Throwable $error) {
+            ($this->onError)($error);
+        } finally {
+            $this->pollingErrors = false;
+        }
+    }
+
+    /** @return array{forwarded:int,sent:int,dropped:int,malformed:int,udp_errors:int,packet_too_big:int} */
+    public function statistics(): array
+    {
+        return [
+            'forwarded' => $this->forwarded,
+            'sent' => $this->sent,
+            'dropped' => $this->dropped,
+            'malformed' => $this->malformed,
+            'udp_errors' => $this->udpErrors,
+            'packet_too_big' => $this->packetTooBig,
+        ];
     }
 
     public function start(): void
@@ -93,6 +159,9 @@ final class QuicSocketBroker
         }
         $this->started = true;
         try {
+            if ($this->onUdpError !== null) {
+                $this->errorTimer = $this->loop->repeat(0.05, $this->pollUdpErrors(...));
+            }
             $this->loop->onReadable($this->socket, $this->readUdp(...));
             foreach ($this->channels as $channel) {
                 if ($channel !== null) {
@@ -154,8 +223,11 @@ final class QuicSocketBroker
     private function readUdp(): void
     {
         try {
+            $this->pollUdpErrors(true);
             for ($i = 0; $i < 32 && !$this->closed; ++$i) {
-                $packet = DatagramSocketIo::receive($this->socket);
+                $packet = $this->onUdpError !== null
+                    ? QuicEndpoint::receiveUdpPacket($this->socket)
+                    : DatagramSocketIo::receive($this->socket);
                 if ($packet === null) {
                     break;
                 }
@@ -205,6 +277,22 @@ final class QuicSocketBroker
             return;
         }
         $this->closed = true;
+        // После fork это тот же open-file description. Child закрывает лишь
+        // свою ссылку, не меняет socket options и не снимает master watchers.
+        if ($this->ownerPid !== (int)getmypid()) {
+            return;
+        }
+        if ($this->errorTimer !== null) {
+            $this->loop->offRepeat($this->errorTimer);
+            $this->errorTimer = null;
+        }
+        if ($this->onUdpError !== null && is_resource($this->socket)) {
+            try {
+                QuicEndpoint::configureUdpErrorQueue($this->socket, false);
+            } catch (Throwable $error) {
+                ($this->onError)($error);
+            }
+        }
         if ($this->started) {
             $this->loop->offReadable($this->socket);
             foreach ($this->channels as $channel) {
