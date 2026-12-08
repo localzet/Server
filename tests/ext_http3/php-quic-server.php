@@ -35,7 +35,7 @@ if (($argv[5] ?? '') === '--validate-listener') {
     foreach (['127.0.0.1', '[::1]'] as $host) {
         $valid = new Server("quic://{$host}:0", $context);
         // Проверяем IPv6-конфигурацию независимо от поддержки IPv6 в CI.
-        $options = \\localzet\\Server\\Transport\\Quic\\QuicListener::options($valid, $context['ssl']);
+        $options = \localzet\Server\Transport\Quic\QuicListener::options($valid, $context['ssl']);
         if ($options['alpn'] !== 'localzet-php-test/1') {
             throw new RuntimeException("Invalid QUIC options for {$host}.");
         }
