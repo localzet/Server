@@ -35,47 +35,40 @@ $engine->onConnection = static function (QuicConnection $connection) use ($trace
             throw new RuntimeException('Unexpected incoming stream state.');
         }
         $pending = '';
-        $eof = false;
-        $pump = static function (QuicStream $stream) use (&$pending, &$eof): void {
-            if ($pending !== '') {
+        $pump = static function (QuicStream $stream) use (&$pending, $trace): void {
+            if (!$stream->canSend()) {
+                return;
+            }
+            $capacity = $stream->getWritableBytes();
+            if ($pending === '' && $capacity > 0) {
+                // Возвращаем кредит только за данные, которые помещаются
+                // в очередной локальный блок отправки.
+                $data = $stream->read($capacity);
+                if ($data !== null && $data !== '') {
+                    $pending = $data;
+                    file_put_contents($trace, "read {$stream->getId()} " . strlen($data) . "\n", FILE_APPEND);
+                }
+            }
+            if ($pending !== '' && $capacity > 0) {
                 $written = $stream->write($pending);
                 $pending = substr($pending, $written);
+                file_put_contents($trace, "write {$stream->getId()} $written\n", FILE_APPEND);
                 if ($written > 4096 || ($written > 0 && $stream->getWritableBytes() !== 0)) {
                     throw new RuntimeException('Invalid writable capacity.');
                 }
             }
-            if ($pending === '' && $eof && $stream->canSend()) {
+            // FIN не требует свободной очереди записи: ставим его после
+            // принятия последнего байта, не ожидая ACK последнего блока.
+            if ($pending === '' && !$stream->canReceive() && $stream->getReadableBytes() === 0) {
+                if ($stream->read(1) !== null) {
+                    throw new RuntimeException('Expected stream EOF.');
+                }
                 $stream->finish();
+                file_put_contents($trace, "finish {$stream->getId()}\n", FILE_APPEND);
             }
         };
+        $stream->onReadable($pump);
         $stream->onWritable($pump);
-        $stream->onReadable(static function (QuicStream $stream) use (&$pending, &$eof, $pump, $trace): void {
-            // Не накапливаем данные всего сообщения: читаем только свободное место
-            // в одном локальном блоке и возвращаем кредит после read().
-            if ($pending === '' && $stream->getWritableBytes() > 0) {
-                $data = $stream->read(4096);
-                if ($data === null) {
-                    $eof = true;
-                } elseif ($data !== '') {
-                    $pending = $data;
-                    file_put_contents($trace, (string)strlen($data) . "\n", FILE_APPEND);
-                }
-                $pump($stream);
-            }
-        });
-        // ACK может освободить место при уже ожидающем входном буфере.
-        $stream->onWritable(static function (QuicStream $stream) use (&$pending, &$eof, $pump, $trace): void {
-            if ($pending === '') {
-                $data = $stream->read(4096);
-                if ($data === null) {
-                    $eof = true;
-                } elseif ($data !== '') {
-                    $pending = $data;
-                    file_put_contents($trace, (string)strlen($data) . "\n", FILE_APPEND);
-                }
-            }
-            $pump($stream);
-        });
     };
 };
 $runtime = new DatagramTransportRuntime(

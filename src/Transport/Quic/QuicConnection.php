@@ -147,6 +147,9 @@ final class QuicConnection implements MultiplexedConnectionInterface
             case 'stream_data':
                 $stream->receiveData($event['data'], $event['offset'], $event['fin']);
                 break;
+            case 'stream_writable':
+                $stream->writableAgain();
+                break;
             case 'stream_reset':
                 $stream->peerReset($event['error_code']);
                 break;

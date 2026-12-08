@@ -18,11 +18,34 @@ async def run(address, trace):
             reader, writer = await client.create_stream()
             writer.write(payload)
             writer.write_eof()
-            answer = await asyncio.wait_for(reader.read(), 15)
-            assert answer == payload, (len(answer), len(payload))
+            stream_id = writer.get_extra_info("stream_id")
+            answer = bytearray()
+            while True:
+                try:
+                    chunk = await asyncio.wait_for(reader.read(8192), 5)
+                except TimeoutError as exc:
+                    raise AssertionError(f"stream {stream_id}: received {len(answer)}/{len(payload)} bytes; missing data or FIN") from exc
+                if not chunk:
+                    break
+                answer.extend(chunk)
+            assert answer == payload, (stream_id, len(answer), len(payload))
+            return stream_id, len(payload)
 
-        await asyncio.gather(echo(bytes(range(256)) * 512), echo(b"other-stream" * 2048), echo(b""))
-        assert sum(map(int, Path(trace).read_text().splitlines())) == 131072 + 12 * 2048
+        expected = dict(await asyncio.gather(echo(bytes(range(256)) * 512), echo(b"other-stream" * 2048), echo(b"")))
+        reads = dict.fromkeys(expected, 0)
+        writes = dict.fromkeys(expected, 0)
+        finished = []
+        for line in Path(trace).read_text().splitlines():
+            kind, stream_id, *rest = line.split()
+            stream_id = int(stream_id)
+            if kind == "read":
+                reads[stream_id] += int(rest[0])
+            elif kind == "write":
+                writes[stream_id] += int(rest[0])
+            elif kind == "finish":
+                finished.append(stream_id)
+        assert reads == expected and writes == expected, (reads, writes, expected)
+        assert sorted(finished) == sorted(expected), (finished, expected)
     print("PHP_QUIC_MULTIPLEXED_STREAMS=ok")
 
 

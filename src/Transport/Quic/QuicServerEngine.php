@@ -97,8 +97,13 @@ final class QuicServerEngine implements PacketEngineInterface
     /** @internal */
     public function changed(): void
     {
-        if (!$this->dispatching && $this->onProgress !== null) {
-            ($this->onProgress)();
+        if (!$this->dispatching) {
+            // Операция из пользовательского таймера может создать closed
+            // без последующего сетевого события.
+            $this->dispatchEvents();
+            if ($this->onProgress !== null) {
+                ($this->onProgress)();
+            }
         }
     }
 
@@ -130,45 +135,55 @@ final class QuicServerEngine implements PacketEngineInterface
         }
         $this->dispatching = true;
         try {
-            $events = $this->endpoint->pollEvents();
-            $closed = [];
-            foreach ($events as $event) {
-                if ($event['type'] === 'closed') {
-                    $closed[$event['connection_id']] = true;
-                }
-            }
-            foreach ($events as $event) {
-                $id = $event['connection_id'];
-                $connection = $this->connections[$id] ?? null;
-                if ($event['type'] === 'closed') {
-                    if ($connection !== null) {
-                        unset($this->connections[$id]);
-                        $connection->nativeClosed();
-                        if ($this->onClose !== null) {
-                            ($this->onClose)($connection);
-                        }
-                    }
-                    continue;
-                }
-                if (isset($closed[$id])) {
-                    continue;
-                }
-                if ($event['type'] === 'connected' && $connection === null) {
-                    $connection = new QuicConnection($this, $id, $event['remote_address'], $this->localAddress ?? '');
-                    $this->connections[$id] = $connection;
-                    if ($this->onConnection !== null) {
-                        ($this->onConnection)($connection);
-                    }
-                } elseif ($connection !== null && !$connection->isClosed()) {
-                    $connection->dispatch($event);
-                }
-            }
-            // Общий бюджет может освободиться при ACK другого потока.
-            foreach ($this->connections as $connection) {
-                $connection->notifyWritable();
-            }
+            do {
+                $events = $this->endpoint->pollEvents();
+                $this->dispatchBatch($events);
+                // Вызовы приложения внутри callback могут создать новые
+                // lifecycle events. Забираем их до обновления deadline.
+            } while ($events !== []);
         } finally {
             $this->dispatching = false;
+        }
+    }
+
+    /** @param list<array<string,mixed>> $events */
+    private function dispatchBatch(array $events): void
+    {
+        $closed = [];
+        foreach ($events as $event) {
+            if ($event['type'] === 'closed') {
+                $closed[$event['connection_id']] = true;
+            }
+        }
+        foreach ($events as $event) {
+            $id = $event['connection_id'];
+            $connection = $this->connections[$id] ?? null;
+            if ($event['type'] === 'closed') {
+                if ($connection !== null) {
+                    unset($this->connections[$id]);
+                    $connection->nativeClosed();
+                    if ($this->onClose !== null) {
+                        ($this->onClose)($connection);
+                    }
+                }
+                continue;
+            }
+            if (isset($closed[$id])) {
+                continue;
+            }
+            if ($event['type'] === 'connected' && $connection === null) {
+                $connection = new QuicConnection($this, $id, $event['remote_address'], $this->localAddress ?? '');
+                $this->connections[$id] = $connection;
+                if ($this->onConnection !== null) {
+                    ($this->onConnection)($connection);
+                }
+            } elseif ($connection !== null && !$connection->isClosed()) {
+                $connection->dispatch($event);
+            }
+        }
+        // Общий бюджет может освободиться при ACK другого потока.
+        foreach ($this->connections as $connection) {
+            $connection->notifyWritable();
         }
     }
 }

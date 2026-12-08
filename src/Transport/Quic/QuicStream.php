@@ -102,7 +102,10 @@ final class QuicStream implements MultiplexedStreamInterface
     {
         $this->requireSend();
         $written = $this->connection->engine()->native()->writeStream($this->connection->getId(), $this->id, $data);
-        $this->writableNotified = false;
+        // Пустая запись не создаёт новый переход готовности.
+        if ($written > 0 || $this->getWritableBytes() === 0) {
+            $this->writableNotified = false;
+        }
         $this->connection->engine()->changed();
         return $written;
     }
@@ -142,6 +145,12 @@ final class QuicStream implements MultiplexedStreamInterface
         $this->writable = $callback;
         $this->writableNotified = false;
         $this->notifyWritable();
+    }
+
+    /** @internal ACK завершил предыдущий блок. */
+    public function writableAgain(): void
+    {
+        $this->writableNotified = false;
     }
 
     /** @internal Уведомление только на переходе к доступной ёмкости. */
