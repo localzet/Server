@@ -99,6 +99,19 @@ final class QuicEndpoint
     {
     }
 
+    /** @param resource $socket */
+    public static function configureUdpErrorQueue($socket, bool $enabled): void
+    {
+    }
+
+    /**
+     * @param resource $socket
+     * @return list<array{address:?string,errno:int,origin:int,type:int,code:int,packet_too_big:bool,mtu:?int}>
+     */
+    public static function pollUdpErrors($socket, int $maxEvents = 32): array
+    {
+    }
+
     public function getPathMaxUdpPayloadSize(int $connectionId): int
     {
     }

@@ -36,3 +36,4 @@ kill -0 "$PID"
 php -d"extension=$EXTENSION" tests/ext_http3/native-path-mtu.php "$(cat "$DIR/ready")" "$DIR/cert.pem"
 kill -0 "$PID"
 php -d"extension=$EXTENSION" tests/ext_http3/udp-pmtu-socket.php
+php -d"extension=$EXTENSION" tests/ext_http3/udp-error-queue.php
