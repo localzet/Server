@@ -2463,7 +2463,7 @@ PHP_METHOD(Http3Endpoint, receive)
             && connection->pending_local_len == local_len
             && memcmp(&connection->pending_local, &local, local_len) == 0
             && (((uint8_t)ZSTR_VAL(datagram)[0]) & 0x80) == 0)) {
-            if (!(endpoint->raw_mode && (endpoint->allow_rebinding || endpoint->client_migration || endpoint->local_address_metadata)))
+            if (!(endpoint->raw_mode && (endpoint->allow_rebinding || endpoint->client_migration || endpoint->local_address_metadata || endpoint->client_ipv6_scope)))
                 h3_close_connection(endpoint, connection, "local_path_changed");
             RETURN_NULL();
         }
