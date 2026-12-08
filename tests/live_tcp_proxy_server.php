@@ -15,12 +15,15 @@ spl_autoload_register(static function (string $class) use ($root): void {
     $prefix = 'localzet\\Server\\';
     if (str_starts_with($class, $prefix)) {
         $file = $root . '/src/' . str_replace('\\', '/', substr($class, strlen($prefix))) . '.php';
-        if (is_file($file)) require_once $file;
+        if (is_file($file)) {
+            require_once $file;
+        }
     }
 });
 require_once $root . '/Helpers.php';
 
 use localzet\Server;
+use localzet\Server\Connection\TcpConnection;
 use localzet\Server\Proxy\TcpProxy;
 use localzet\Server\Proxy\UpstreamPool;
 
@@ -30,6 +33,8 @@ $deadPort = (int)(getenv('LOCALZET_TEST_GATEWAY_DEAD_PORT') ?: 19119);
 $pool = new UpstreamPool([], UpstreamPool::ROUND_ROBIN, 1, 1.0);
 $pool->add("tcp://127.0.0.1:{$deadPort}", 1, 'dead-first');
 $pool->add("tcp://127.0.0.1:{$backendPort}", 1, 'echo-backend');
+// Очередь намеренно меньше обычного READ_BUFFER_SIZE.
+TcpConnection::$defaultMaxSendBufferSize = 4096;
 $proxy = new TcpProxy($pool, 0.3);
 $server = new Server('tcp://127.0.0.1:' . $port);
 $server->name = 'integration-tcp-proxy';

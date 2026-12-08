@@ -29,6 +29,25 @@ for p in "$LOCALZET_TEST_GATEWAY_BACKEND_PORT" "$LOCALZET_TEST_GATEWAY_WS_BACKEN
 # L4 failover + byte-for-byte payload.
 php -r '$p=(int)getenv("LOCALZET_TEST_TCP_PROXY_PORT");$x=str_repeat("abcdef",10000);$s=stream_socket_client("tcp://127.0.0.1:$p",$e,$m,2);stream_set_timeout($s,4);fwrite($s,$x);$g="";while(strlen($g)<strlen($x)&&!feof($s)){$c=fread($s,strlen($x)-strlen($g));if($c===""||$c===false)break;$g.=$c;}fclose($s);if($g!==$x)exit(1);echo "TCP_PROXY_FAILOVER=ok\n";'
 
+# Передача в обе стороны при очереди proxy 4 KiB и медленном чтении клиента.
+php -r '
+$p=(int)getenv("LOCALZET_TEST_TCP_PROXY_PORT");
+$x=str_repeat("0123456789abcdef",262144);
+$s=stream_socket_client("tcp://127.0.0.1:$p",$e,$m,2);
+stream_set_blocking($s,false);
+$sent=0;$g="";$deadline=hrtime(true)+15000000000;$readAfter=hrtime(true)+150000000;
+while(strlen($g)<strlen($x)&&hrtime(true)<$deadline&&!feof($s)){
+    $r=hrtime(true)>=$readAfter?[$s]:[];$w=$sent<strlen($x)?[$s]:[];$e=[];
+    if($r===[]&&$w===[]){usleep(1000);continue;}
+    if(stream_select($r,$w,$e,0,20000)===false)exit(2);
+    if($w){$n=fwrite($s,substr($x,$sent,65536));if($n===false)exit(3);$sent+=$n;}
+    if($r){$c=fread($s,8192);if($c===false)exit(4);$g.=$c;}
+}
+fclose($s);
+if($sent!==strlen($x)||$g!==$x){fwrite(STDERR,"TCP proxy backpressure mismatch: sent=$sent received=".strlen($g)."\n");exit(1);}
+echo "TCP_PROXY_BOUNDED_BACKPRESSURE=ok\n";
+'
+
 # Streaming Content-Length request + dead-first upstream failover + prefix rewrite.
 php -r '$p=(int)getenv("LOCALZET_TEST_GATEWAY_PORT");$body=str_repeat("stream-body-",20000);$s=stream_socket_client("tcp://127.0.0.1:$p",$e,$m,2);stream_set_timeout($s,5);$h="POST /api/upload HTTP/1.1\r\nHost: api.test\r\nContent-Type: application/octet-stream\r\nContent-Length: ".strlen($body)."\r\nConnection: close\r\n\r\n";fwrite($s,$h);for($o=0;$o<strlen($body);$o+=4096)fwrite($s,substr($body,$o,4096));$raw=stream_get_contents($s);fclose($s);[$h,$b]=explode("\r\n\r\n",$raw,2);$j=json_decode($b,true);if(($j["path"]??"")!=="/v1/upload"||($j["body_len"]??0)!==strlen($body)||($j["body_sha256"]??"")!==hash("sha256",$body)||!str_contains((string)($j["xff"]??""),"127.0.0.1"))exit(1);echo "HTTP_GATEWAY_STREAM=ok\n";'
 
