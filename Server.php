@@ -2425,7 +2425,7 @@ class Server
                         ($this->onQuicBrokerUdpError)($record);
                     }
                 }
-                : null,
+            : null,
             routingKey: $routingKey,
         );
     }
