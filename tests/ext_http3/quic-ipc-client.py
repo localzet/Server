@@ -1,5 +1,6 @@
 """Независимые TLS-клиенты через один UDP broker и два реальных процесса."""
 import asyncio
+import os
 import ssl
 import sys
 from pathlib import Path
@@ -11,7 +12,8 @@ from aioquic.quic.configuration import QuicConfiguration
 async def run(address, trace):
     host, port = address.rsplit(":", 1)
     host = host.strip("[]")
-    hosts = ("127.0.0.1", "127.0.0.2") if host == "0.0.0.0" else (("::1",) if host == "::" else (host,))
+    dual = os.environ.get("LOCALZET_QUIC_BROKER_WILDCARD") == "dual"
+    hosts = ("127.0.0.1", "::1", "127.0.0.2") if dual else (("127.0.0.1", "127.0.0.2") if host == "0.0.0.0" else (("::1",) if host == "::" else (host,)))
 
     async def echo(index):
         target = hosts[index % len(hosts)]
@@ -41,6 +43,8 @@ async def run(address, trace):
         assert sorted(row[4] for row in records) == sorted(expected), records
         print("SERVER_QUIC_BROKER_WILDCARD_SOURCE=ok")
         print("SERVER_QUIC_BROKER_WILDCARD_LOCAL_ADDRESS=ok")
+        if dual:
+            print("SERVER_QUIC_BROKER_DUAL_STACK=ok")
 
 
 asyncio.run(asyncio.wait_for(run(sys.argv[1], sys.argv[2]), 20))

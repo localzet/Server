@@ -1,5 +1,6 @@
 """Проверка двух локальных IP на одном raw QUIC listener."""
 import asyncio
+import os
 import ssl
 import sys
 from pathlib import Path
@@ -11,7 +12,8 @@ from aioquic.quic.configuration import QuicConfiguration
 async def run(address, trace):
     port = int(address.rsplit(":", 1)[1])
     ipv6 = address.startswith("[")
-    hosts = ("::1",) if ipv6 else ("127.0.0.1", "127.0.0.2")
+    dual = os.environ.get("LOCALZET_QUIC_WILDCARD") == "dual"
+    hosts = ("127.0.0.1", "::1", "127.0.0.2") if dual else (("::1",) if ipv6 else ("127.0.0.1", "127.0.0.2"))
 
     async def echo(host, index):
         observed = []
@@ -36,11 +38,13 @@ async def run(address, trace):
 
     await asyncio.gather(*(echo(host, i) for host in hosts for i in range(4)))
     local = Path(trace + ".local").read_text().splitlines()
-    expected = [f"[{host}]:{port}" if ipv6 else f"{host}:{port}" for host in hosts for _ in range(4)]
+    expected = [f"[{host}]:{port}" if ":" in host else f"{host}:{port}" for host in hosts for _ in range(4)]
     assert sorted(local) == sorted(expected), local
     print("SERVER_QUIC_WILDCARD_SOURCE_SYMMETRY=ok")
     print("SERVER_QUIC_WILDCARD_LOCAL_ADDRESS=ok")
-    if ipv6:
+    if dual:
+        print("SERVER_QUIC_DUAL_STACK=ok")
+    elif ipv6:
         print("SERVER_QUIC_WILDCARD_IPV6=ok")
 
 
