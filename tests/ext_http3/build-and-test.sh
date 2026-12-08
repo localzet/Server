@@ -54,4 +54,5 @@ docker run --rm \
     php -dextension=/workspace/ext/http3/modules/localzet_http3.so --ri localzet_http3 >/dev/null
     bash tests/ext_http3/server-integration.sh /workspace/ext/http3/modules/localzet_http3.so /workspace/ext/http2/modules/localzet_http2.so
     bash tests/ext_http3/raw-quic-integration.sh /workspace/ext/http3/modules/localzet_http3.so
+    LOCALZET_QUIC_STREAMING=1 bash tests/ext_http3/raw-quic-integration.sh /workspace/ext/http3/modules/localzet_http3.so
   '

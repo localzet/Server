@@ -1,7 +1,9 @@
 """Независимый клиент aioquic, без HTTP/3."""
 import asyncio
+import base64
 import hashlib
 import json
+import os
 import ssl
 import sys
 from pathlib import Path
@@ -78,4 +80,42 @@ async def run(address, trace):
     print("NATIVE_RAW_QUIC_SERVER_INITIATED_STREAMS=ok")
 
 
-asyncio.run(asyncio.wait_for(run(sys.argv[1], sys.argv[2]), 30))
+async def run_streaming(address, trace):
+    host, port = address.rsplit(":", 1)
+    config = QuicConfiguration(
+        is_client=True,
+        alpn_protocols=["localzet-raw-test/1"],
+        verify_mode=ssl.CERT_NONE,
+    )
+    async with connect(host, int(port), configuration=config) as client:
+        reader, writer = await client.create_stream()
+        payload = bytes(range(256)) * 512
+        writer.write(payload[:16384])
+        # Не отправляем FIN до подтверждения доставки нескольких окон.
+        for _ in range(250):
+            await asyncio.sleep(0.02)
+            events = [json.loads(line) for line in Path(trace).read_text().splitlines()]
+            if sum(e["length"] for e in events) == 16384:
+                break
+        else:
+            raise AssertionError("stream did not deliver data before FIN")
+        assert not any(e["fin"] for e in events)
+        writer.write(payload[16384:])
+        writer.write_eof()
+        assert await asyncio.wait_for(reader.read(), 10) == b"received"
+        events = [json.loads(line) for line in Path(trace).read_text().splitlines()]
+        offset = 0
+        chunks = []
+        for event in events:
+            assert event["offset"] == offset
+            chunk = base64.b64decode(event["data"], validate=True)
+            assert len(chunk) == event["length"]
+            offset += len(chunk)
+            chunks.append(chunk)
+        assert b"".join(chunks) == payload
+        assert sum(e["fin"] for e in events) == 1 and events[-1]["fin"]
+    print("NATIVE_RAW_QUIC_INCREMENTAL_RECEIVE=ok bytes=131072 window=4096")
+
+
+scenario = run_streaming if os.getenv("LOCALZET_QUIC_STREAMING") else run
+asyncio.run(asyncio.wait_for(scenario(sys.argv[1], sys.argv[2]), 30))
