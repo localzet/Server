@@ -6,7 +6,7 @@ set -eu
 repo_root="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 php_image="${HTTP3_TEST_IMAGE:-php:8.5-cli@sha256:e33c9c494e41d56e18c4e9609b98dbdeac68682916cd7d2917582492a6e15618}"
 
-docker run --rm \
+docker run --rm --cap-add=NET_ADMIN \
   -e HTTP3_TEST_UBSAN="${HTTP3_TEST_UBSAN:-0}" \
   -v "$repo_root:/source:ro" \
   -w /tmp \
@@ -26,7 +26,7 @@ docker run --rm \
     trap cleanup EXIT
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq
-    apt-get install -y --no-install-recommends $PHPIZE_DEPS pkg-config curl libnghttp2-dev nghttp2-client libngtcp2-dev libngtcp2-crypto-gnutls-dev libnghttp3-dev libgnutls28-dev python3-aioquic openssl
+    apt-get install -y --no-install-recommends $PHPIZE_DEPS pkg-config curl libnghttp2-dev nghttp2-client libngtcp2-dev libngtcp2-crypto-gnutls-dev libnghttp3-dev libgnutls28-dev python3-aioquic openssl iproute2
     # Для проверки сигналов и настоящего multi-worker режима нужен pcntl.
     if ! php -m | grep -qix pcntl; then
       docker-php-ext-install -j2 pcntl
@@ -67,6 +67,12 @@ docker run --rm \
     LOCALZET_QUIC_PHP_API=1 LOCALZET_QUIC_SERVER_LISTENER=1 bash tests/ext_http3/raw-quic-integration.sh /workspace/ext/http3/modules/localzet_http3.so
     LOCALZET_QUIC_PHP_API=1 LOCALZET_QUIC_SERVER_LISTENER=1 LOCALZET_QUIC_WILDCARD=1 bash tests/ext_http3/raw-quic-integration.sh /workspace/ext/http3/modules/localzet_http3.so
     if php -r '\''$s=@stream_socket_server("udp://[::1]:0",$e,$m,STREAM_SERVER_BIND);exit(is_resource($s)?0:1);'\''; then
+      # Link-local адреса только внутри disposable Docker network namespace.
+      ip -6 addr add fe80::a1/64 dev lo nodad
+      ip -6 addr add fe80::a2/64 dev lo nodad
+      php -dextension=/workspace/ext/http3/modules/localzet_http3.so tests/ext_http3/udp-ipv6-scope.php
+      ip -6 addr del fe80::a1/64 dev lo
+      ip -6 addr del fe80::a2/64 dev lo
       LOCALZET_QUIC_BROKER_WILDCARD=6 bash tests/ext_http3/quic-server-broker-integration.sh /workspace/ext/http3/modules/localzet_http3.so
       LOCALZET_QUIC_BROKER_WILDCARD=dual bash tests/ext_http3/quic-server-broker-integration.sh /workspace/ext/http3/modules/localzet_http3.so
       LOCALZET_QUIC_PHP_API=1 LOCALZET_QUIC_SERVER_LISTENER=1 LOCALZET_QUIC_WILDCARD=dual bash tests/ext_http3/raw-quic-integration.sh /workspace/ext/http3/modules/localzet_http3.so

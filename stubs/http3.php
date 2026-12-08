@@ -126,7 +126,7 @@ final class QuicEndpoint
      * @param resource $socket
      * @return array{address:string,datagram:string,local_address:string,interface_index:int}|null
      */
-    public static function receiveUdpPacketInfo($socket): ?array
+    public static function receiveUdpPacketInfo($socket, bool $allowScoped = false): ?array
     {
     }
 

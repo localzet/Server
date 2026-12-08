@@ -74,6 +74,52 @@ checkRouting($server->getRoutingStats() === $empty, 'Multi-address routing entri
 echo "QUIC_INITIAL_LOCAL_ADDRESS_ISOLATION=ok\n";
 unset($server, $client);
 
+// Синтетические ifindex позволяют проверить изоляцию независимо от сетевого
+// окружения CI. Одинаковый Initial и IP, но разные зоны — разные маршруты.
+$server = new QuicEndpoint($serverOptions + ['local_address_metadata' => 1]);
+$client = new QuicEndpoint($clientOptions);
+$cid = $client->connect('[::1]:4433', '[::1]:20001', 'localhost');
+$initial = $client->drainOutput()[0]['datagram'];
+foreach ([3, 2147483647] as $zone) {
+    $remote = "[fe80::2%{$zone}]:20001";
+    $local = "[fe80::1%{$zone}]:4433";
+    $server->receive($initial, $remote, $local);
+    $output = $server->drainOutput();
+    checkRouting($output !== [], 'Missing scoped handshake output.');
+    foreach ($output as $packet) {
+        checkRouting(
+            $packet['address'] === $remote && ($packet['local_address'] ?? '') === $local,
+            'Scoped handshake output lost its zone.'
+        );
+    }
+    $snapshot = $server->getRoutingStats();
+    $server->receive($initial, $remote, $local);
+    checkRouting($server->getRoutingStats() === $snapshot, 'Duplicate scoped Initial allocated a route.');
+}
+checkRouting($server->getRoutingStats()['connections'] === 2, 'Initial aliases crossed interface zones.');
+foreach ([
+    ['[fe80::2]:20001', '[fe80::1%3]:4433'],
+    ['[fe80::2%0]:20001', '[fe80::1%3]:4433'],
+    ['[fe80::2%03]:20001', '[fe80::1%3]:4433'],
+    ['[fe80::2%2147483648]:20001', '[fe80::1%3]:4433'],
+    ['[fe80::2%eth0]:20001', '[fe80::1%3]:4433'],
+    ['[::1%3]:20001', '[fe80::1%3]:4433'],
+    ['[fe80::2%4]:20001', '[fe80::1%3]:4433'],
+] as [$remote, $local]) {
+    try {
+        $server->receive($initial, $remote, $local);
+        throw new RuntimeException('Invalid scoped path accepted.');
+    } catch (ValueError) {
+    }
+}
+checkRouting($server->getRoutingStats()['connections'] === 2, 'Invalid scope modified route table.');
+$server->abortConnection(1);
+$server->abortConnection(2);
+checkRouting($server->getRoutingStats() === $empty, 'Scoped routes leaked.');
+echo "QUIC_IPV6_SCOPE_INITIAL_ISOLATION=ok\n";
+echo "QUIC_IPV6_SCOPE_VALIDATION=ok\n";
+unset($server, $client);
+
 // Независимые TLS-соединения с одинаковым stream ID на одном endpoint.
 $server = new QuicEndpoint($serverOptions + ['local_address_metadata' => 1]);
 $clients = [];
