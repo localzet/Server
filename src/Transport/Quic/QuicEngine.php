@@ -38,7 +38,7 @@ use Throwable;
  * Общий QUIC-движок с объектами соединений и потоков.
  * Сокет и event loop остаются во владении внешнего пакетного runtime.
  */
-abstract class QuicEngine implements PacketEngineInterface, QuicStreamEngine
+abstract class QuicEngine implements PacketEngineInterface, QuicStreamEngine, QuicDatagramEngine
 {
     /** @var array<int,QuicConnection> */
     private array $connections = [];
@@ -60,6 +60,11 @@ abstract class QuicEngine implements PacketEngineInterface, QuicStreamEngine
         if (!class_exists(QuicEndpoint::class) || !method_exists(QuicEndpoint::class, 'consumeStream')
             || !method_exists(QuicEndpoint::class, 'getWritableBytes')) {
             throw new LogicException('The native QUIC extension with stream API is required.');
+        }
+        if (($options['max_datagram_frame_size'] ?? 0) !== 0
+            && (!method_exists(QuicEndpoint::class, 'sendDatagram')
+                || !method_exists(QuicEndpoint::class, 'getMaxDatagramSize'))) {
+            throw new LogicException('The native QUIC DATAGRAM extension is required.');
         }
         $this->endpoint = new QuicEndpoint(array_replace($options, [
             'client' => $localIsServer ? 0 : 1,
@@ -96,6 +101,18 @@ abstract class QuicEngine implements PacketEngineInterface, QuicStreamEngine
     public function native(): QuicEndpoint
     {
         return $this->endpoint;
+    }
+
+    public function getMaxDatagramSize(int $connectionId): int
+    {
+        return method_exists($this->endpoint, 'getMaxDatagramSize')
+            ? $this->endpoint->getMaxDatagramSize($connectionId) : 0;
+    }
+
+    public function sendDatagram(int $connectionId, string $data): bool
+    {
+        return method_exists($this->endpoint, 'sendDatagram')
+            && $this->endpoint->sendDatagram($connectionId, $data);
     }
 
     public function openStream(int $connectionId, bool $bidirectional): ?int

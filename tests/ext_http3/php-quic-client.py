@@ -4,16 +4,30 @@ import ssl
 import sys
 from pathlib import Path
 
-from aioquic.asyncio import connect
+from aioquic.asyncio import QuicConnectionProtocol, connect
+from aioquic.quic.events import DatagramFrameReceived
 from aioquic.quic.configuration import QuicConfiguration
 from aioquic.quic.logger import QuicLogger
+
+
+class DatagramClient(QuicConnectionProtocol):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.datagrams = asyncio.Queue()
+
+    def quic_event_received(self, event):
+        if isinstance(event, DatagramFrameReceived):
+            self.datagrams.put_nowait(event.data)
+        else:
+            super().quic_event_received(event)
 
 
 async def run(address, trace):
     host, port = address.rsplit(":", 1)
     qlog = QuicLogger()
     config = QuicConfiguration(
-        is_client=True, alpn_protocols=["localzet-php-test/1"], verify_mode=ssl.CERT_NONE, quic_logger=qlog
+        is_client=True, alpn_protocols=["localzet-php-test/1"], verify_mode=ssl.CERT_NONE, quic_logger=qlog,
+        max_datagram_frame_size=1200,
     )
 
     def stream_frames(stream_id, event_name):
@@ -25,7 +39,14 @@ async def run(address, trace):
             for frame in event["data"].get("frames", [])
             if frame.get("frame_type") == "stream" and frame.get("stream_id") == stream_id
         ]
-    async with connect(host, int(port), configuration=config) as client:
+    async with connect(host, int(port), configuration=config, create_protocol=DatagramClient) as client:
+        async def echo_datagram():
+            for payload in (b"\x00php", b"", bytes(range(250)) * 4):
+                client._quic.send_datagram_frame(payload)
+                client.transmit()
+                assert await asyncio.wait_for(client.datagrams.get(), 5) == payload
+            print("PHP_QUIC_DATAGRAM=ok")
+
         async def echo(payload):
             reader, writer = await client.create_stream()
             writer.write(payload)
@@ -55,7 +76,9 @@ async def run(address, trace):
 
         # Отправляем пустой поток первым, затем два больших на том же
         # соединении. Ни один результат не ожидается до запуска всех трёх.
+        datagram_task = asyncio.create_task(echo_datagram())
         expected = dict(await asyncio.gather(echo(b""), echo(bytes(range(256)) * 512), echo(b"other-stream" * 2048)))
+        await datagram_task
         empty_id = next(stream_id for stream_id, size in expected.items() if size == 0)
         assert any(f["fin"] and f["length"] == 0 for f in stream_frames(empty_id, "transport:packet_sent"))
         assert any(f["fin"] and f["length"] == 0 for f in stream_frames(empty_id, "transport:packet_received"))

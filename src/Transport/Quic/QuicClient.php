@@ -60,6 +60,8 @@ final class QuicClient
     public ?Closure $onConnect = null;
     /** @var (Closure(QuicStream):void)|null */
     public ?Closure $onStream = null;
+    /** @var (Closure(QuicConnection,string):void)|null */
+    public ?Closure $onDatagram = null;
     /** @var (Closure(?QuicConnection,string):void)|null */
     public ?Closure $onClose = null;
     /** @var (Closure(Throwable):void)|null */
@@ -90,7 +92,7 @@ final class QuicClient
             throw new InvalidArgumentException('Invalid QUIC client IP address.');
         }
         $this->remoteAddress = (strlen($packed) === 16 ? '[' . $ip . ']' : $ip) . ':' . $port;
-        $allowed = ['alpn', 'ca_file', 'max_streams', 'max_body_bytes', 'max_buffer_bytes', 'idle_timeout_ms', 'max_output_bytes'];
+        $allowed = ['alpn', 'ca_file', 'max_streams', 'max_body_bytes', 'max_buffer_bytes', 'idle_timeout_ms', 'max_output_bytes', 'max_datagram_frame_size'];
         foreach (array_keys($options) as $key) {
             if (!in_array($key, $allowed, true)) {
                 throw new InvalidArgumentException("Unknown QUIC client option {$key}.");
@@ -146,6 +148,11 @@ final class QuicClient
                 $connection->onStream = function (QuicStream $stream): void {
                     if ($this->onStream !== null) {
                         ($this->onStream)($stream);
+                    }
+                };
+                $connection->onDatagram = function (QuicConnection $connection, string $data): void {
+                    if ($this->onDatagram !== null) {
+                        ($this->onDatagram)($connection, $data);
                     }
                 };
                 if ($this->onConnect !== null) {
@@ -276,6 +283,7 @@ final class QuicClient
         $this->closed = true;
         if ($this->connection !== null) {
             $this->connection->onStream = null;
+            $this->connection->onDatagram = null;
         }
         $this->connection = null;
         $this->cancelHandshakeTimer();

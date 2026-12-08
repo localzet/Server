@@ -90,6 +90,11 @@ final class QuicListener
                     ($this->server->onQuicStream)($stream);
                 }
             };
+            $connection->onDatagram = function (QuicConnection $connection, string $data): void {
+                if ($this->server->onQuicDatagram !== null) {
+                    ($this->server->onQuicDatagram)($connection, $data);
+                }
+            };
             if ($this->server->onQuicConnection !== null) {
                 ($this->server->onQuicConnection)($connection);
             }
@@ -146,6 +151,7 @@ final class QuicListener
             'max_buffer_bytes' => [1024, 128 * 1024 * 1024, 8 * 1024 * 1024],
             'idle_timeout_ms' => [1000, 86400000, $server->idleTimeout > 0 ? (int)($server->idleTimeout * 1000) : 30000],
             'max_output_bytes' => [1200, 1024 * 1024, 1024 * 1024],
+            'max_datagram_frame_size' => [0, 1200, 0],
         ];
         foreach ($limits as $name => [$min, $max, $default]) {
             $value = $options[$name] ?? $default;
@@ -153,6 +159,11 @@ final class QuicListener
                 throw new InvalidArgumentException("Invalid QUIC limit {$name}.");
             }
             $options[$name] = $value;
+        }
+        if ($options['max_datagram_frame_size'] !== 0
+            && (!method_exists(QuicEndpoint::class, 'sendDatagram')
+                || !method_exists(QuicEndpoint::class, 'getMaxDatagramSize'))) {
+            throw new RuntimeException('quic:// DATAGRAM requires a compatible native extension.');
         }
         $halfOpen = $options['max_half_open_connections'] ?? min(128, $options['max_connections']);
         if (!is_int($halfOpen) || $halfOpen < 1 || $halfOpen > $options['max_connections']) {

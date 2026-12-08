@@ -43,6 +43,11 @@ if (($argv[5] ?? '') === '--validate-listener') {
     echo "QUIC_LISTENER_ADDRESS_VALIDATION=ok\n";
     exit(0);
 }
+$onDatagram = static function (QuicConnection $connection, string $data): void {
+    if ($connection->getMaxDatagramSize() !== 1100 || !$connection->sendDatagram($data)) {
+        throw new RuntimeException('PHP DATAGRAM echo failed.');
+    }
+};
 $onConnection = static function (QuicConnection $connection) use ($trace): void {
     if (!$connection->isIpV4() || $connection->getRemotePort() <= 0 || $connection->getLocalPort() <= 0) {
         throw new RuntimeException('Invalid QUIC connection address.');
@@ -92,7 +97,7 @@ $onConnection = static function (QuicConnection $connection) use ($trace): void 
 if (getenv('LOCALZET_QUIC_SERVER_LISTENER')) {
     $server = new Server('quic://127.0.0.1:0', [
         'ssl' => ['local_cert' => $certificate, 'local_pk' => $key],
-        'quic' => ['alpn' => 'localzet-php-test/1', 'max_body_bytes' => 4096, 'max_streams' => 32],
+        'quic' => ['alpn' => 'localzet-php-test/1', 'max_body_bytes' => 4096, 'max_streams' => 32, 'max_datagram_frame_size' => 1200],
     ]);
     $server->name = 'integration-raw-quic';
     $server->count = 2;
@@ -106,6 +111,7 @@ if (getenv('LOCALZET_QUIC_SERVER_LISTENER')) {
     }
     $server->count = 1;
     $server->onQuicConnection = $onConnection;
+    $server->onQuicDatagram = $onDatagram;
     $server->onQuicError = static function (Throwable $error): void {
         fwrite(STDERR, (string)$error . "\n");
     };
@@ -131,6 +137,7 @@ $engine = new QuicServerEngine([
     'alpn' => 'localzet-php-test/1',
     'max_body_bytes' => 4096,
     'max_streams' => 32,
+    'max_datagram_frame_size' => 1200,
 ]);
 $socket = stream_socket_server('udp://127.0.0.1:0', $errno, $error, STREAM_SERVER_BIND);
 if (!is_resource($socket)) {
@@ -139,7 +146,10 @@ if (!is_resource($socket)) {
 stream_set_blocking($socket, false);
 $local = stream_socket_get_name($socket, false);
 $loop = new Select();
-$engine->onConnection = $onConnection;
+$engine->onConnection = static function (QuicConnection $connection) use ($onConnection, $onDatagram): void {
+    $connection->onDatagram = $onDatagram;
+    $onConnection($connection);
+};
 $runtime = new DatagramTransportRuntime(
     $engine,
     $loop,

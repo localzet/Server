@@ -41,6 +41,8 @@ final class QuicConnection implements MultiplexedConnectionInterface
     private bool $closed = false;
     /** @var (Closure(QuicStream):void)|null */
     public ?Closure $onStream = null;
+    /** @var (Closure(QuicConnection,string):void)|null */
+    public ?Closure $onDatagram = null;
 
     /** @internal Создаётся движком после handshake. */
     public function __construct(
@@ -71,6 +73,30 @@ final class QuicConnection implements MultiplexedConnectionInterface
     public function engine(): QuicStreamEngine
     {
         return $this->engine;
+    }
+
+    /** Ноль означает, что обмен DATAGRAM недоступен. */
+    public function getMaxDatagramSize(): int
+    {
+        return !$this->closed && $this->engine instanceof QuicDatagramEngine
+            ? $this->engine->getMaxDatagramSize($this->id) : 0;
+    }
+
+    /** true — сообщение принято encoder-ом, а не доставлено peer-у. */
+    public function sendDatagram(string $data): bool
+    {
+        if ($this->closed) {
+            throw new LogicException('QUIC connection is closed.');
+        }
+        if (!$this->engine instanceof QuicDatagramEngine) {
+            return false;
+        }
+        try {
+            return $this->engine->sendDatagram($this->id, $data);
+        } finally {
+            // Даже false может означать, что encoder создал служебный пакет.
+            $this->engine->changed();
+        }
     }
 
     public function openStream(bool $bidirectional = true): ?QuicStream
@@ -120,6 +146,7 @@ final class QuicConnection implements MultiplexedConnectionInterface
             return;
         }
         $this->closed = true;
+        $this->onDatagram = null;
         $streams = $this->streams;
         $this->streams = [];
         $error = null;
@@ -146,6 +173,15 @@ final class QuicConnection implements MultiplexedConnectionInterface
     /** @internal @param array<string,mixed> $event */
     public function dispatch(array $event): void
     {
+        if ($this->closed) {
+            return;
+        }
+        if ($event['type'] === 'datagram') {
+            if ($this->onDatagram !== null) {
+                ($this->onDatagram)($this, $event['data']);
+            }
+            return;
+        }
         $id = $event['stream_id'] ?? null;
         if (!is_int($id)) {
             return;
