@@ -43,6 +43,8 @@ use localzet\Server\Runtime\ListenerSocket;
 use localzet\Server\Runtime\RollingReloadPolicy;
 use localzet\Server\Runtime\RuntimeSnapshotStore;
 use localzet\Server\Runtime\WorkerRestartPolicy;
+use localzet\Server\Transport\Quic\QuicConnection;
+use localzet\Server\Transport\Quic\QuicListener;
 use RuntimeException;
 use stdClass;
 use Throwable;
@@ -232,6 +234,21 @@ class Server
     /** @var array<int,TcpConnection|\localzet\Server\Connection\Http3Connection> */
     public array $connections = [];
 
+    /** Настройки самостоятельного QUIC endpoint-а. @var array<string,int|string> */
+    public array $quicOptions = [];
+
+    /** Установленное QUIC-соединение. @var ?callable */
+    public $onQuicConnection = null;
+
+    /** Новый удалённый QUIC-поток. @var ?callable */
+    public $onQuicStream = null;
+
+    /** Закрытое QUIC-соединение. @var ?callable */
+    public $onQuicClose = null;
+
+    /** Ошибка QUIC runtime или прикладного callback. @var ?callable */
+    public $onQuicError = null;
+
     /** Выполняется при запуске server worker. @var ?callable */
     public $onServerStart = null;
 
@@ -414,6 +431,7 @@ class Server
     protected $mainSocket = null;
     /** @var resource|null */
     protected $http3Socket = null;
+    private ?QuicListener $quicListener = null;
     /** @var resource|null */
     protected $socketContext = null;
     public stdClass $context;
@@ -447,11 +465,16 @@ class Server
             $socketContext['socket']['backlog'] ??= self::DEFAULT_BACKLOG;
             $this->parseSocketName();
             $this->applySslEnvironment($socketContext);
-            self::configureAlpnOptions(
-                $socketContext,
-                $this->protocol === Http2::class,
-                $this->socketScheme === 'https' && $this->protocol === Http::class,
-            );
+            if ($this->socketScheme === 'quic') {
+                $this->quicOptions = $socketContext['quic'] ?? [];
+                unset($socketContext['quic']);
+            } else {
+                self::configureAlpnOptions(
+                    $socketContext,
+                    $this->protocol === Http2::class,
+                    $this->socketScheme === 'https' && $this->protocol === Http::class,
+                );
+            }
             $this->socketContext = stream_context_create($socketContext);
         }
 
@@ -634,7 +657,11 @@ class Server
             return;
         }
         if (is_resource($this->mainSocket)) {
+            if ($this->socketScheme === 'quic') {
+                $this->validateListenerConfiguration();
+            }
             $this->initializeHttp3Endpoint();
+            $this->initializeQuicListener();
             $this->resumeAccept();
             return;
         }
@@ -644,7 +671,13 @@ class Server
         $this->configureSocketAlpn();
         $this->bindMainSocket();
         $this->bindOptionalHttp3Socket();
-        $this->initializeHttp3Endpoint();
+        try {
+            $this->initializeHttp3Endpoint();
+            $this->initializeQuicListener();
+        } catch (Throwable $e) {
+            $this->unlisten();
+            throw $e;
+        }
         $this->pauseAccept = false;
         $this->resumeAccept();
     }
@@ -652,6 +685,15 @@ class Server
     /** Validate optional protocol transports before opening the listener. */
     private function validateListenerConfiguration(): void
     {
+        if ($this->socketScheme === 'quic') {
+            $socketOptions = is_resource($this->socketContext)
+                ? (stream_context_get_options($this->socketContext)['socket'] ?? []) : [];
+            if (!empty($socketOptions['so_reuseport'])) {
+                throw new RuntimeException('QUIC requires exclusive UDP socket ownership.');
+            }
+            QuicListener::options($this, $this->sslOptions());
+            return;
+        }
         if ($this->protocol === Http3::class) {
             Http3::assertAvailable();
             Http3::validateTlsOptions($this->sslOptions());
@@ -706,6 +748,19 @@ class Server
         }
     }
 
+    private function initializeQuicListener(): void
+    {
+        if ($this->socketScheme === 'quic' && $this->quicListener === null && self::$globalEvent !== null) {
+            $this->quicListener = new QuicListener($this, self::$globalEvent, $this->mainSocket, $this->sslOptions());
+        }
+    }
+
+    /** @return array<int,QuicConnection> Идентификаторы локальны для этого endpoint-а. */
+    public function getQuicConnections(): array
+    {
+        return $this->quicListener?->getConnections() ?? [];
+    }
+
     /** @return array<string,mixed> */
     private function sslOptions(): array
     {
@@ -719,6 +774,11 @@ class Server
 
     public function unlisten(): void
     {
+        if ($this->quicListener !== null) {
+            $listener = $this->quicListener;
+            $this->quicListener = null;
+            $listener->close();
+        }
         if ($this->usesHttp3Endpoint()) {
             Http3::shutdown($this);
         }
@@ -849,6 +909,9 @@ class Server
     /** @internal */
     public function acceptUdpConnection($socket): bool
     {
+        if ($this->socketScheme === 'quic') {
+            return $this->quicListener?->acceptDatagram() ?? false;
+        }
         if ($this->protocol === Http3::class) {
             $sslOptions = is_resource($this->socketContext)
                 ? (stream_context_get_options($this->socketContext)['ssl'] ?? [])
@@ -1073,6 +1136,15 @@ class Server
         $server->stopping = true;
         // TCP listener больше не принимает соединения; QUIC должен продолжать
         // получать ACK и обновления flow control до завершения принятых запросов.
+        $drainingQuic = false;
+        if (self::$gracefulStop && $server->quicListener !== null) {
+            try {
+                $server->quicListener->beginDrain();
+                $drainingQuic = $server->quicListener->hasPendingDrain();
+            } catch (Throwable $e) {
+                self::log($e);
+            }
+        }
         $drainingHttp3 = false;
         if (self::$gracefulStop && $server->usesHttp3Endpoint()) {
             try {
@@ -1081,7 +1153,11 @@ class Server
                 self::log($e);
             }
         }
-        if ($drainingHttp3) {
+        if ($drainingQuic) {
+            // Новые QUIC соединения запрещены, но существующим ещё нужны ACK.
+            ListenerSocket::resume($server->mainSocket, self::$globalEvent, $server->acceptUdpConnection(...));
+            $server->pauseAccept = true;
+        } elseif ($drainingHttp3) {
             if ($server->protocol !== Http3::class) {
                 ListenerSocket::close($server->mainSocket, self::$globalEvent);
             }
@@ -1180,7 +1256,8 @@ class Server
     protected static function hasOpenConnections(): bool
     {
         foreach (self::currentProcessServers() as $server) {
-            if ($server->connections || Http3::hasPendingDrain($server)) {
+            if ($server->connections || Http3::hasPendingDrain($server)
+                || ($server->quicListener?->hasPendingDrain() ?? false)) {
                 return true;
             }
         }
@@ -1221,7 +1298,7 @@ class Server
                     self::log($e);
                 }
             }
-            if ($server->usesHttp3Endpoint()) {
+            if ($server->usesHttp3Endpoint() || $server->quicListener !== null) {
                 $server->unlisten();
             }
             self::emitLifecycleEvent('Server::Stop', $server);
@@ -1400,7 +1477,7 @@ class Server
 
     private function configureSocketAlpn(): void
     {
-        if (!is_resource($this->socketContext)) {
+        if ($this->socketScheme === 'quic' || !is_resource($this->socketContext)) {
             return;
         }
 
@@ -2851,6 +2928,15 @@ class Server
             foreach ($server->connections as $connection) {
                 $connections[] = $connection->jsonSerialize();
             }
+            foreach ($server->getQuicConnections() as $connection) {
+                $connections[] = [
+                    'id' => $connection->getId(),
+                    'transport' => 'quic',
+                    'remoteAddress' => $connection->getRemoteAddress(),
+                    'localAddress' => $connection->getLocalAddress(),
+                    'status' => $connection->isClosed() ? 'closed' : 'established',
+                ];
+            }
         }
         $statistics = ConnectionInterface::$statistics;
 
@@ -2866,7 +2952,7 @@ class Server
             'memory' => memory_get_usage(true),
             'memory_peak' => memory_get_peak_usage(true),
             'processed_messages' => $server->processedMessages,
-            'connections' => count($server->connections),
+            'connections' => count($server->connections) + count($server->getQuicConnections()),
             'bytes_read' => (int)($statistics['bytes_read'] ?? 0),
             'bytes_written' => (int)($statistics['bytes_written'] ?? 0),
             'statistics' => $statistics,

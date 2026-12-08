@@ -32,6 +32,7 @@ use Closure;
 use localzet\Server\Transport\PacketEngineInterface;
 use Localzet\Server\Native\QuicEndpoint;
 use LogicException;
+use Throwable;
 
 /**
  * Серверный QUIC-движок с объектами соединений и потоков.
@@ -48,6 +49,8 @@ final class QuicServerEngine implements PacketEngineInterface
     public ?Closure $onConnection = null;
     /** @var (Closure(QuicConnection):void)|null */
     public ?Closure $onClose = null;
+    /** @var (Closure(Throwable,?QuicConnection):void)|null */
+    public ?Closure $onError = null;
     /** @var (Closure():void)|null Уведомление runtime о новом выводе или deadline. */
     public ?Closure $onProgress = null;
 
@@ -135,11 +138,11 @@ final class QuicServerEngine implements PacketEngineInterface
         }
         $this->dispatching = true;
         try {
+            $events = $this->endpoint->pollEvents();
             do {
-                $events = $this->endpoint->pollEvents();
                 $this->dispatchBatch($events);
-                // Вызовы приложения внутри callback могут создать новые
-                // lifecycle events. Забираем их до обновления deadline.
+                // Даже writable callback на пустом batch может закрыть соединение.
+                $events = $this->endpoint->pollEvents();
             } while ($events !== []);
         } finally {
             $this->dispatching = false;
@@ -158,32 +161,57 @@ final class QuicServerEngine implements PacketEngineInterface
         foreach ($events as $event) {
             $id = $event['connection_id'];
             $connection = $this->connections[$id] ?? null;
-            if ($event['type'] === 'closed') {
-                if ($connection !== null) {
-                    unset($this->connections[$id]);
-                    $connection->nativeClosed();
-                    if ($this->onClose !== null) {
-                        ($this->onClose)($connection);
+            try {
+                if ($event['type'] === 'closed') {
+                    if ($connection !== null) {
+                        unset($this->connections[$id]);
+                        try {
+                            $connection->nativeClosed();
+                        } finally {
+                            if ($this->onClose !== null) {
+                                ($this->onClose)($connection);
+                            }
+                        }
                     }
+                    continue;
                 }
-                continue;
-            }
-            if (isset($closed[$id])) {
-                continue;
-            }
-            if ($event['type'] === 'connected' && $connection === null) {
-                $connection = new QuicConnection($this, $id, $event['remote_address'], $this->localAddress ?? '');
-                $this->connections[$id] = $connection;
-                if ($this->onConnection !== null) {
-                    ($this->onConnection)($connection);
+                if (isset($closed[$id])) {
+                    continue;
                 }
-            } elseif ($connection !== null && !$connection->isClosed()) {
-                $connection->dispatch($event);
+                if ($event['type'] === 'connected' && $connection === null) {
+                    $connection = new QuicConnection($this, $id, $event['remote_address'], $this->localAddress ?? '');
+                    $this->connections[$id] = $connection;
+                    if ($this->onConnection !== null) {
+                        ($this->onConnection)($connection);
+                    }
+                } elseif ($connection !== null && !$connection->isClosed()) {
+                    $connection->dispatch($event);
+                }
+            } catch (Throwable $error) {
+                $this->failConnection($error, $connection);
             }
         }
         // Общий бюджет может освободиться при ACK другого потока.
         foreach ($this->connections as $connection) {
-            $connection->notifyWritable();
+            try {
+                $connection->notifyWritable();
+            } catch (Throwable $error) {
+                $this->failConnection($error, $connection);
+            }
         }
+    }
+
+    /** Ошибка callback одного соединения не должна терять события других. */
+    private function failConnection(Throwable $error, ?QuicConnection $connection): void
+    {
+        if ($this->onError === null) {
+            throw $error;
+        }
+        try {
+            $connection?->abort(1);
+        } catch (Throwable $closeError) {
+            ($this->onError)($closeError, $connection);
+        }
+        ($this->onError)($error, $connection);
     }
 }

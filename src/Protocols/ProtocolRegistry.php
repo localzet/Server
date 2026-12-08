@@ -125,6 +125,9 @@ final class ProtocolRegistry
         $protocol = null;
         if (isset(self::LISTENER_ALIASES[$scheme])) {
             [$protocol, $transport] = self::LISTENER_ALIASES[$scheme];
+        } elseif ($scheme === 'quic') {
+            // QUIC использует UDP carrier, но не является ProtocolInterface codec.
+            $transport = 'udp';
         } elseif (isset(self::LISTENER_TRANSPORTS[$scheme])) {
             $transport = $scheme;
         } elseif (isset(self::$registered[$scheme])) {
