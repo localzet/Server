@@ -3127,7 +3127,8 @@ PHP_METHOD(QuicEndpoint, receiveUdpPacketInfo)
                 struct in_pktinfo info;
                 struct sockaddr_in *v4 = (struct sockaddr_in *)&local;
                 memcpy(&info, CMSG_DATA(cmsg), sizeof(info));
-                if (found || info.ipi_ifindex <= 0) RETURN_NULL();
+                /* Broadcast destination отличается от локального unicast source. */
+                if (found || info.ipi_ifindex <= 0 || info.ipi_addr.s_addr != info.ipi_spec_dst.s_addr) RETURN_NULL();
                 v4->sin_family = AF_INET;
                 v4->sin_port = ((struct sockaddr_in *)&bound)->sin_port;
                 /* ipi_addr — destination из IP header, не адрес интерфейса. */
