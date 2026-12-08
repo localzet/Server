@@ -44,6 +44,7 @@ if kill -0 "$PID" 2>/dev/null; then
 fi
 wait "$PID"
 PID=''
+grep -Fx QUIC_SUPERVISOR_MANUAL_POLL=ok "$DIR/server.log"
 grep -Fx QUIC_IPC_BROKER_FORWARDING=ok "$DIR/server.log"
 grep -Fx QUIC_IPC_WORKERS_CLEANUP=ok "$DIR/server.log"
 echo QUIC_IPC_MIGRATION_AFFINITY=ok

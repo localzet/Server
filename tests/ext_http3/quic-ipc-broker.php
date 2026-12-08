@@ -4,9 +4,8 @@ declare(strict_types=1);
 
 use localzet\Server\Events\Select;
 use localzet\Server\Transport\Quic\QuicConnection;
-use localzet\Server\Transport\Quic\QuicIpcChannel;
 use localzet\Server\Transport\Quic\QuicServerEngine;
-use localzet\Server\Transport\Quic\QuicSocketBroker;
+use localzet\Server\Transport\Quic\QuicSupervisorSlots;
 use localzet\Server\Transport\Quic\QuicStream;
 use localzet\Server\Transport\Quic\QuicWorkerRuntime;
 
@@ -18,17 +17,17 @@ if (!is_resource($socket)) {
     throw new RuntimeException($error);
 }
 $local = stream_socket_get_name($socket, false);
-$routingKey = random_bytes(32);
-$pairs = [QuicIpcChannel::pair(), QuicIpcChannel::pair()];
 $pids = [];
-$channels = [];
 $onError = static function (Throwable $error): void {
     throw $error;
 };
+$slots = new QuicSupervisorSlots($socket, new Select(), 2, $onError);
 try {
-    foreach (array_keys($pairs) as $worker) {
+    foreach ([0, 1] as $worker) {
+        $slots->prepare($worker);
         $pid = pcntl_fork();
         if ($pid < 0) {
+            $slots->cancel();
             throw new RuntimeException('Unable to fork QUIC worker.');
         }
         if ($pid === 0) {
@@ -36,24 +35,17 @@ try {
             try {
                 // Ребёнок оставляет только собственный IPC endpoint.
                 fclose($socket);
-                foreach ($pairs as $index => [$brokerEnd, $workerEnd]) {
-                    fclose($brokerEnd);
-                    if ($index !== $worker) {
-                        fclose($workerEnd);
-                    }
-                }
-                $channel = new QuicIpcChannel($pairs[$worker][1]);
+                $child = $slots->takeChild();
+                $channel = $child['channel'];
                 $loop = new Select();
                 $engine = new QuicServerEngine([
                     'certificate' => $certificate,
                     'private_key' => $key,
                     'alpn' => 'localzet-php-test/1',
-                    'worker_id' => $worker,
-                    'worker_route_key' => $routingKey,
                     'allow_rebinding' => 1,
                     'allow_ip_migration' => 1,
                     'max_body_bytes' => 65536,
-                ]);
+                ] + $child['options']);
                 $engine->onConnection = static function (QuicConnection $connection) use ($trace, $worker): void {
                     file_put_contents($trace, "connect {$worker} " . getmypid() . ' ' . $connection->getRemoteAddress() . "\n", FILE_APPEND | LOCK_EX);
                     $connection->onPathValidated = static function (QuicConnection $connection, string $previous) use ($trace, $worker): void {
@@ -100,16 +92,14 @@ try {
             exit(0);
         }
         $pids[$worker] = $pid;
+        $slots->commitParent();
     }
-    foreach ($pairs as [$brokerEnd, $workerEnd]) {
-        fclose($workerEnd);
-        $channels[] = new QuicIpcChannel($brokerEnd);
-    }
-    $loop = new Select();
-    $broker = new QuicSocketBroker($socket, $loop, $channels, $routingKey, $onError);
-    $broker->start();
-    $loop->onSignal(SIGTERM, static fn () => $loop->stop());
-    $loop->delay(35, static fn () => $loop->stop());
+    $broker = $slots->broker();
+    $stopping = false;
+    pcntl_async_signals(true);
+    pcntl_signal(SIGTERM, static function () use (&$stopping): void {
+        $stopping = true;
+    });
     $deadline = hrtime(true) + 5_000_000_000;
     while ((!is_file($ready . '.0') || !is_file($ready . '.1')) && hrtime(true) < $deadline) {
         usleep(1000);
@@ -118,11 +108,17 @@ try {
         throw new RuntimeException('Workers failed to start.');
     }
     file_put_contents($ready, $local);
-    try {
-        $loop->run();
-    } finally {
-        $broker->close();
+    $deadline = hrtime(true) + 35_000_000_000;
+    while (!$stopping && hrtime(true) < $deadline) {
+        $read = $broker->readableSockets();
+        $write = $except = [];
+        if (@stream_select($read, $write, $except, 0, 50000) !== false) {
+            foreach ($read as $resource) {
+                $broker->dispatchReadable($resource);
+            }
+        }
     }
+    echo "QUIC_SUPERVISOR_MANUAL_POLL=ok\n";
     if ($broker->forwarded === 0 || $broker->sent === 0) {
         throw new RuntimeException('Broker did not forward traffic in both directions.');
     }
@@ -138,13 +134,7 @@ try {
             throw new RuntimeException('Worker exited abnormally.');
         }
     }
-    foreach ($pairs as $pair) {
-        foreach ($pair as $end) {
-            if (is_resource($end)) {
-                fclose($end);
-            }
-        }
-    }
+    $slots->close();
     if (is_resource($socket)) {
         fclose($socket);
     }
