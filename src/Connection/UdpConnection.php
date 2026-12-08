@@ -66,7 +66,7 @@ class UdpConnection extends ConnectionInterface implements JsonSerializable
         $this->socket = $socket;
         $this->remoteAddress = $remoteAddress;
         $this->context = new stdClass();
-        $this->id = spl_object_id($this);
+        $this->id = self::nextConnectionId();
         $this->connected = @stream_socket_get_name($socket, true) !== false;
     }
 

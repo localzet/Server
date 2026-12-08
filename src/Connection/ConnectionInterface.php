@@ -72,6 +72,19 @@ abstract class ConnectionInterface
         'bytes_written' => 0,
     ];
 
+    /** Общий для всех транспортов счётчик идентификаторов в текущем процессе. */
+    protected static int $idRecorder = 1;
+
+    /** Выделяет идентификатор независимо от внутренних счётчиков транспорта. */
+    protected static function nextConnectionId(): int
+    {
+        $id = self::$idRecorder++;
+        if (self::$idRecorder === PHP_INT_MAX) {
+            self::$idRecorder = 1;
+        }
+        return $id;
+    }
+
     /** @var ?class-string Прикладной протокол. */
     public ?string $protocol = null;
 

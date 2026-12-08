@@ -38,7 +38,13 @@ $server->onConnect = static function ($connection): void {
         FILE_APPEND | LOCK_EX,
     );
 };
-$handleRequest = static function (HttpRequestInterface $request): void {
+$handleRequest = static function (HttpRequestInterface $request, \localzet\Server\Connection\ConnectionInterface $connection): void {
+    // Общий диспетчер обязан передать объект нужного транспорта, зарегистрированный
+    // под его публичным идентификатором, а не под номером нативной QUIC-сессии.
+    if (($connection->server->connections[$connection->id] ?? null) !== $connection
+        || ($request->getProtocolVersion() === '3') !== ($connection instanceof Http3Connection)) {
+        throw new RuntimeException('Request connection registry mismatch.');
+    }
     if ($request->getPath() === '/slow-response') {
         $request->respond(200, ['content-type' => 'application/octet-stream'], str_repeat('x', 1024 * 1024));
         return;

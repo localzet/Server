@@ -131,6 +131,25 @@ foreach ([['verify_peer' => true], ['peer_fingerprint' => 'fingerprint'], ['cafi
     ok(!$http3::supportsTlsOptions($policy), 'HTTP/3 rejects unsupported TLS policy: ' . array_key_first($policy));
 }
 
+// TCP и QUIC могут иметь одинаковые внутренние идентификаторы, но не общий id.
+[$identitySocket, $identityPeer] = connectionPair();
+$identityServer = new Server();
+$identityTcp = new TcpConnection(new Select(), $identitySocket, '127.0.0.1:12345');
+$identityTcp->server = $identityServer;
+$identityServer->connections[$identityTcp->id] = $identityTcp;
+$identityQuic = new \localzet\Server\Connection\Http3Connection($identityTcp->id, '127.0.0.1:12346', '127.0.0.1:443', $identityServer);
+ok(
+    $identityQuic->getNativeConnectionId() === $identityTcp->id
+    && $identityQuic->id !== $identityTcp->id
+    && $identityServer->connections[$identityTcp->id] === $identityTcp
+    && $identityServer->connections[$identityQuic->id] === $identityQuic,
+    'TCP and QUIC use unique public connection IDs'
+);
+$identityQuic->nativeClosed();
+ok($identityServer->connections === [$identityTcp->id => $identityTcp], 'QUIC close preserves TCP registry entry');
+$identityTcp->destroy();
+fclose($identityPeer);
+
 [$batchServer, $batchPeer] = connectionPair();
 $batchConnection = new TcpConnection(new Select(), $batchServer, '127.0.0.1:12345');
 $batchConnection->protocol = BatchSmokeProtocol::class;
