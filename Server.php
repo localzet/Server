@@ -2376,7 +2376,7 @@ class Server
                             ($server->onQuicBrokerUdpError)($record);
                         }
                     }
-                    : null,
+                : null,
             );
             $server->quicSlots->prepare($id);
         }
