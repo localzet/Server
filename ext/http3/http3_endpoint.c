@@ -22,6 +22,11 @@
 #include <gnutls/crypto.h>
 #include <arpa/inet.h>
 #include <sys/socket.h>
+#ifdef __linux__
+# include <linux/errqueue.h>
+# include <netinet/ip_icmp.h>
+# include <netinet/icmp6.h>
+#endif
 #include <time.h>
 #include <stdint.h>
 #include <stdatomic.h>
@@ -1893,6 +1898,16 @@ ZEND_BEGIN_ARG_INFO_EX(arginfo_quic_udp_socket, 0, 0, 1)
     ZEND_ARG_INFO(0, socket)
 ZEND_END_ARG_INFO()
 
+ZEND_BEGIN_ARG_INFO_EX(arginfo_quic_udp_error_queue, 0, 0, 2)
+    ZEND_ARG_INFO(0, socket)
+    ZEND_ARG_TYPE_INFO(0, enabled, _IS_BOOL, 0)
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_quic_udp_poll_errors, 0, 0, 1)
+    ZEND_ARG_INFO(0, socket)
+    ZEND_ARG_TYPE_INFO(0, maxEvents, IS_LONG, 0)
+ZEND_END_ARG_INFO()
+
 ZEND_BEGIN_ARG_INFO_EX(arginfo_quic_udp_send, 0, 0, 3)
     ZEND_ARG_INFO(0, socket)
     ZEND_ARG_TYPE_INFO(0, address, IS_STRING, 0)
@@ -2586,6 +2601,129 @@ PHP_METHOD(QuicEndpoint, sendUdpPacket)
     RETURN_LONG((zend_long)sent);
 }
 
+/* Включение error queue меняет семантику recv/send UDP. Поэтому это
+ * отдельная явная операция владельца сокета, не часть configurePmtuSocket. */
+PHP_METHOD(QuicEndpoint, configureUdpErrorQueue)
+{
+    zval *resource;
+    zend_bool enabled;
+    int fd, family;
+    ZEND_PARSE_PARAMETERS_START(2, 2)
+        Z_PARAM_RESOURCE(resource)
+        Z_PARAM_BOOL(enabled)
+    ZEND_PARSE_PARAMETERS_END();
+    if (quic_udp_fd(resource, &fd, &family) != 0) RETURN_THROWS();
+#if defined(__linux__) && defined(IP_RECVERR) && defined(IPV6_RECVERR)
+    {
+        int level = family == AF_INET ? IPPROTO_IP : IPPROTO_IPV6;
+        int option = family == AF_INET ? IP_RECVERR : IPV6_RECVERR;
+        int value = enabled ? 1 : 0, actual = -1;
+        socklen_t len = sizeof(actual);
+        if (setsockopt(fd, level, option, &value, sizeof(value)) != 0
+            || getsockopt(fd, level, option, &actual, &len) != 0 || actual != value) {
+            zend_throw_exception(spl_ce_RuntimeException, "Unable to configure UDP error queue.", 0);
+            RETURN_THROWS();
+        }
+    }
+#else
+    zend_throw_exception(spl_ce_RuntimeException, "UDP error queue is unavailable on this platform.", 0);
+    RETURN_THROWS();
+#endif
+}
+
+PHP_METHOD(QuicEndpoint, pollUdpErrors)
+{
+    zval *resource;
+    zend_long max_events = 32;
+    int fd, family;
+    ZEND_PARSE_PARAMETERS_START(1, 2)
+        Z_PARAM_RESOURCE(resource)
+        Z_PARAM_OPTIONAL
+        Z_PARAM_LONG(max_events)
+    ZEND_PARSE_PARAMETERS_END();
+    if (max_events < 1 || max_events > 64) {
+        zend_value_error("UDP error queue batch must contain 1..64 records.");
+        RETURN_THROWS();
+    }
+    if (quic_udp_fd(resource, &fd, &family) != 0) RETURN_THROWS();
+#if defined(__linux__) && defined(IP_RECVERR) && defined(IPV6_RECVERR) && defined(MSG_ERRQUEUE)
+    array_init(return_value);
+    for (zend_long i = 0; i < max_events; ++i) {
+        struct sockaddr_storage remote;
+        struct msghdr msg;
+        struct iovec iov;
+        struct cmsghdr *cmsg;
+        struct sock_extended_err error;
+        union {
+            struct cmsghdr alignment;
+            unsigned char bytes[512];
+        } control;
+        unsigned char quoted[1];
+        char address[INET6_ADDRSTRLEN + 10];
+        size_t address_len;
+        ssize_t n;
+        zend_bool found = 0, ptb = 0;
+        zval item;
+        memset(&remote, 0, sizeof(remote));
+        memset(&msg, 0, sizeof(msg));
+        memset(&control, 0, sizeof(control));
+        memset(&error, 0, sizeof(error));
+        iov.iov_base = quoted;
+        iov.iov_len = sizeof(quoted);
+        msg.msg_name = &remote;
+        msg.msg_namelen = sizeof(remote);
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control.bytes;
+        msg.msg_controllen = sizeof(control.bytes);
+        /* Не читаем обычные UDP datagram и не копируем quoted payload в PHP. */
+        n = recvmsg(fd, &msg, MSG_ERRQUEUE | MSG_DONTWAIT | MSG_TRUNC);
+        if (n < 0) {
+            int code = errno;
+            if (code == EAGAIN || code == EWOULDBLOCK) break;
+            if (code == EINTR) continue;
+            zend_throw_exception_ex(spl_ce_RuntimeException, code, "UDP error queue recvmsg failed (errno %d).", code);
+            RETURN_THROWS();
+        }
+        if (msg.msg_flags & MSG_CTRUNC) continue;
+        for (cmsg = CMSG_FIRSTHDR(&msg); cmsg != NULL; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+            if (((cmsg->cmsg_level == IPPROTO_IP && cmsg->cmsg_type == IP_RECVERR)
+                || (cmsg->cmsg_level == IPPROTO_IPV6 && cmsg->cmsg_type == IPV6_RECVERR))
+                && cmsg->cmsg_len >= CMSG_LEN(sizeof(error))) {
+                memcpy(&error, CMSG_DATA(cmsg), sizeof(error));
+                found = 1;
+                break;
+            }
+        }
+        if (!found) continue;
+        if (error.ee_errno == EMSGSIZE) {
+            ptb = error.ee_origin == SO_EE_ORIGIN_LOCAL
+                || (error.ee_origin == SO_EE_ORIGIN_ICMP && error.ee_type == ICMP_DEST_UNREACH
+                    && error.ee_code == ICMP_FRAG_NEEDED)
+                || (error.ee_origin == SO_EE_ORIGIN_ICMP6 && error.ee_type == ICMP6_PACKET_TOO_BIG
+                    && error.ee_code == 0);
+        }
+        address_len = h3_format_address(&remote, address, sizeof(address));
+        array_init(&item);
+        if (address_len) add_assoc_stringl(&item, "address", address, address_len);
+        else add_assoc_null(&item, "address");
+        add_assoc_long(&item, "errno", (zend_long)error.ee_errno);
+        add_assoc_long(&item, "origin", (zend_long)error.ee_origin);
+        add_assoc_long(&item, "type", (zend_long)error.ee_type);
+        add_assoc_long(&item, "code", (zend_long)error.ee_code);
+        add_assoc_bool(&item, "packet_too_big", ptb);
+        if (ptb && error.ee_info > 0) add_assoc_long(&item, "mtu", (zend_long)error.ee_info);
+        else add_assoc_null(&item, "mtu");
+        /* Это диагностическая подсказка, а не аутентифицированный QUIC ACK.
+         * Не меняем PMTU, не закрываем connection и не ищем его только по IP. */
+        add_next_index_zval(return_value, &item);
+    }
+#else
+    zend_throw_exception(spl_ce_RuntimeException, "UDP error queue is unavailable on this platform.", 0);
+    RETURN_THROWS();
+#endif
+}
+
 PHP_METHOD(QuicEndpoint, getPathMaxUdpPayloadSize)
 {
     zend_long connection_id;
@@ -3246,6 +3384,8 @@ static const zend_function_entry quic_endpoint_methods[] = {
     PHP_ME(QuicEndpoint, getPathMaxUdpPayloadSize, arginfo_h3_close, ZEND_ACC_PUBLIC)
     PHP_ME(QuicEndpoint, configurePmtuSocket, arginfo_quic_udp_socket, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_ME(QuicEndpoint, sendUdpPacket, arginfo_quic_udp_send, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+    PHP_ME(QuicEndpoint, configureUdpErrorQueue, arginfo_quic_udp_error_queue, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+    PHP_ME(QuicEndpoint, pollUdpErrors, arginfo_quic_udp_poll_errors, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_ME(QuicEndpoint, sendDatagram, arginfo_quic_datagram, ZEND_ACC_PUBLIC)
     PHP_ME(QuicEndpoint, sendTrackedDatagram, arginfo_quic_tracked_datagram, ZEND_ACC_PUBLIC)
     PHP_ME(QuicEndpoint, openStream, arginfo_quic_open, ZEND_ACC_PUBLIC)
