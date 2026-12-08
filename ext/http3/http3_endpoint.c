@@ -49,6 +49,10 @@
 #define H3_MIN_INITIAL_DATAGRAM_BYTES 1200U
 #define H3_QUIC_MAX_CID 18
 #define H3_QUIC_DATAGRAM_CHUNK 65535
+/* Консервативный лимит raw DATAGRAM: без фрагментации и зависимости от PMTUD. */
+#define QUIC_MAX_DATAGRAM_FRAME_SIZE 1200U
+#define QUIC_MAX_DATAGRAM_PAYLOAD 1100U
+#define QUIC_MAX_DATAGRAM_EVENT_BYTES (1024U * 1024U)
 #define H3_RETRY_TOKEN_TTL_NS (10 * 60 * NGTCP2_SECONDS)
 
 static atomic_int h3_random_failed = 0;
@@ -111,6 +115,7 @@ typedef struct _h3_event {
     uint64_t credit_connection_id;
     int64_t credit_stream_id;
     size_t credit_bytes;
+    zend_bool raw_datagram;
 } h3_event;
 
 /* Учёт переданного приложению кредита живёт дольше native stream:
@@ -183,6 +188,8 @@ typedef struct _h3_endpoint {
     zend_bool local_is_server;
     size_t streaming_receive;
     size_t manual_receive_credit;
+    size_t max_datagram_frame_size;
+    size_t datagram_event_bytes;
     zend_string *raw_alpn;
     zend_object std;
 } h3_endpoint;
@@ -864,6 +871,38 @@ static int h3_handshake_completed(ngtcp2_conn *conn, void *user_data)
     return 0;
 }
 
+/* DATAGRAM не расходует stream receive credit и не требует надёжной
+ * доставки. При перегрузке отбрасываем сообщение, а не соединение. */
+static int quic_recv_datagram(ngtcp2_conn *conn, uint32_t flags,
+                              const uint8_t *data, size_t datalen, void *user_data)
+{
+    h3_connection *connection = (h3_connection *)user_data;
+    h3_endpoint *endpoint = connection->endpoint;
+    h3_event *event;
+    size_t charge;
+    (void)conn;
+    if (!connection->connected || connection->closing || !endpoint->max_datagram_frame_size
+        || (flags & NGTCP2_DATAGRAM_FLAG_0RTT) != 0
+        || datalen > endpoint->max_datagram_frame_size) return 0;
+    charge = datalen + 256;
+    if (charge > QUIC_MAX_DATAGRAM_EVENT_BYTES - endpoint->datagram_event_bytes
+        || charge > H3_MAX_TOTAL_BUFFER_BYTES - endpoint->total_buffered_bytes) return 0;
+    event = ecalloc(1, sizeof(*event));
+    event->buffered_bytes = charge;
+    event->raw_datagram = 1;
+    array_init(&event->value);
+    add_assoc_string(&event->value, "type", "datagram");
+    add_assoc_long(&event->value, "connection_id", (zend_long)connection->id);
+    add_assoc_string(&event->value, "remote_address", connection->remote_text);
+    add_assoc_stringl(&event->value, "data", datalen ? (const char *)data : "", datalen);
+    if (endpoint->event_tail != NULL) endpoint->event_tail->next = event;
+    else endpoint->event_head = event;
+    endpoint->event_tail = event;
+    endpoint->datagram_event_bytes += charge;
+    endpoint->total_buffered_bytes += charge;
+    return 0;
+}
+
 static void h3_rand(uint8_t *dest, size_t len, const ngtcp2_rand_ctx *ctx)
 {
     (void)ctx;
@@ -1512,7 +1551,10 @@ static int h3_create_connection(h3_endpoint *endpoint, const ngtcp2_pkt_hd *hd,
     callbacks.recv_stream_data = h3_recv_stream_data;
     callbacks.acked_stream_data_offset = h3_acked_stream_data;
     callbacks.stream_close = h3_quic_stream_close;
-    if (endpoint->raw_mode) callbacks.stream_reset = quic_peer_stream_reset;
+    if (endpoint->raw_mode) {
+        callbacks.stream_reset = quic_peer_stream_reset;
+        if (endpoint->max_datagram_frame_size) callbacks.recv_datagram = quic_recv_datagram;
+    }
     callbacks.extend_max_stream_data = h3_extend_max_stream_data;
     callbacks.encrypt = ngtcp2_crypto_encrypt_cb;
     callbacks.decrypt = ngtcp2_crypto_decrypt_cb;
@@ -1556,6 +1598,7 @@ static int h3_create_connection(h3_endpoint *endpoint, const ngtcp2_pkt_hd *hd,
     params.initial_max_streams_uni = endpoint->raw_mode ? endpoint->max_streams : 3;
     params.max_idle_timeout = endpoint->idle_timeout_ms * NGTCP2_MILLISECONDS;
     params.active_connection_id_limit = 8;
+    params.max_datagram_frame_size = endpoint->max_datagram_frame_size;
     rv = endpoint->local_is_server
         ? ngtcp2_conn_server_new(&connection->quic, &dcid, &scid, &path, hd->version,
                                 &callbacks, &settings, &params, NULL, connection)
@@ -1788,6 +1831,11 @@ ZEND_BEGIN_ARG_INFO_EX(arginfo_quic_finish, 0, 0, 2)
     ZEND_ARG_TYPE_INFO(0, streamId, IS_LONG, 0)
 ZEND_END_ARG_INFO()
 
+ZEND_BEGIN_ARG_INFO_EX(arginfo_quic_datagram, 0, 0, 2)
+    ZEND_ARG_TYPE_INFO(0, connectionId, IS_LONG, 0)
+    ZEND_ARG_TYPE_INFO(0, data, IS_STRING, 0)
+ZEND_END_ARG_INFO()
+
 ZEND_BEGIN_ARG_INFO_EX(arginfo_quic_submit, 0, 0, 3)
     ZEND_ARG_TYPE_INFO(0, connectionId, IS_LONG, 0)
     ZEND_ARG_TYPE_INFO(0, streamId, IS_LONG, 0)
@@ -2004,6 +2052,7 @@ PHP_METHOD(Http3Endpoint, pollEvents)
         if (endpoint->event_head == NULL) endpoint->event_tail = NULL;
         if (event->buffered_bytes <= endpoint->total_buffered_bytes)
             endpoint->total_buffered_bytes -= event->buffered_bytes;
+        if (event->raw_datagram) endpoint->datagram_event_bytes -= event->buffered_bytes;
         if (event->credit_connection_id != 0 && event->credit_bytes != 0) {
             h3_connection *connection = endpoint->connections;
             while (connection != NULL && connection->id != event->credit_connection_id)
@@ -2360,6 +2409,100 @@ PHP_METHOD(Http3Endpoint, submitResponse)
 }
 
 /* Локальное открытие потока не выдаёт ID, пока peer не предоставил кредит. */
+/* Размер прикладного payload ограничен параметром peer-а и текущим
+ * сетевым путём. Резервируем место для типа/длины кадра и QUIC overhead. */
+static size_t quic_max_datagram_size(h3_connection *connection)
+{
+    const ngtcp2_transport_params *peer;
+    size_t path_size, size = QUIC_MAX_DATAGRAM_PAYLOAD;
+    if (!connection->connected || connection->closing
+        || !connection->endpoint->max_datagram_frame_size) return 0;
+    peer = ngtcp2_conn_get_remote_transport_params(connection->quic);
+    if (peer == NULL || peer->max_datagram_frame_size <= 3) return 0;
+    if (peer->max_datagram_frame_size - 3 < size)
+        size = (size_t)(peer->max_datagram_frame_size - 3);
+    path_size = ngtcp2_conn_get_path_max_tx_udp_payload_size(connection->quic);
+    if (peer->max_udp_payload_size < path_size) path_size = (size_t)peer->max_udp_payload_size;
+    if (path_size <= 64) return 0;
+    if (path_size - 64 < size) size = path_size - 64;
+    return size;
+}
+
+PHP_METHOD(QuicEndpoint, getMaxDatagramSize)
+{
+    zend_long connection_id;
+    h3_endpoint *endpoint = Z_H3_ENDPOINT_P(ZEND_THIS);
+    h3_connection *connection = endpoint->connections;
+    ZEND_PARSE_PARAMETERS_START(1, 1)
+        Z_PARAM_LONG(connection_id)
+    ZEND_PARSE_PARAMETERS_END();
+    if (connection_id <= 0) RETURN_LONG(0);
+    while (connection != NULL && connection->id != (uint64_t)connection_id) connection = connection->next;
+    RETURN_LONG(connection != NULL ? (zend_long)quic_max_datagram_size(connection) : 0);
+}
+
+/* Не храним прикладной payload после вызова и не повторяем DATAGRAM.
+ * false означает, что ngtcp2 не принял сообщение (например, congestion). */
+PHP_METHOD(QuicEndpoint, sendDatagram)
+{
+    zend_long connection_id;
+    zend_string *data;
+    h3_endpoint *endpoint = Z_H3_ENDPOINT_P(ZEND_THIS);
+    h3_connection *connection = endpoint->connections;
+    uint8_t packet[H3_QUIC_DATAGRAM_CHUNK];
+    ngtcp2_path path;
+    ngtcp2_pkt_info pi;
+    ngtcp2_vec vec;
+    ngtcp2_ssize n;
+    size_t limit, path_size;
+    int accepted = 0;
+    ZEND_PARSE_PARAMETERS_START(2, 2)
+        Z_PARAM_LONG(connection_id)
+        Z_PARAM_STR(data)
+    ZEND_PARSE_PARAMETERS_END();
+    if (connection_id <= 0) {
+        zend_value_error("QUIC connection ID must be positive.");
+        RETURN_THROWS();
+    }
+    while (connection != NULL && connection->id != (uint64_t)connection_id) connection = connection->next;
+    if (connection == NULL || !connection->connected || connection->closing) {
+        zend_throw_exception(spl_ce_LogicException, "QUIC connection is unavailable.", 0);
+        RETURN_THROWS();
+    }
+    limit = quic_max_datagram_size(connection);
+    if (limit == 0) RETURN_FALSE;
+    if (ZSTR_LEN(data) > limit) {
+        zend_value_error("QUIC DATAGRAM payload exceeds the negotiated local limit.");
+        RETURN_THROWS();
+    }
+    /* Не вызываем encoder, если готовый UDP пакет не поместится в очередь. */
+    path_size = ngtcp2_conn_get_path_max_tx_udp_payload_size(connection->quic);
+    if (path_size > endpoint->max_output_bytes - endpoint->output_bytes) RETURN_FALSE;
+    memset(&path, 0, sizeof(path));
+    memset(&pi, 0, sizeof(pi));
+    path.local.addr = (struct sockaddr *)&connection->local;
+    path.local.addrlen = connection->local_len;
+    path.remote.addr = (struct sockaddr *)&connection->remote;
+    path.remote.addrlen = connection->remote_len;
+    vec.base = (uint8_t *)ZSTR_VAL(data);
+    vec.len = ZSTR_LEN(data);
+    n = ngtcp2_conn_writev_datagram(connection->quic, &path, &pi, packet, sizeof(packet),
+        &accepted, NGTCP2_WRITE_DATAGRAM_FLAG_NONE, 0, &vec, 1, h3_now_ns());
+    if (n == NGTCP2_ERR_INVALID_STATE || n == NGTCP2_ERR_INVALID_ARGUMENT) RETURN_FALSE;
+    if (n < 0 || atomic_load(&h3_random_failed)) {
+        h3_close_connection(endpoint, connection, "datagram_write_error");
+        zend_throw_exception(spl_ce_RuntimeException, "QUIC DATAGRAM write failed.", 0);
+        RETURN_THROWS();
+    }
+    if (n > 0) h3_output_enqueue(connection, packet, (size_t)n);
+    if (connection->closing) {
+        h3_close_connection(endpoint, connection, "datagram_output_limit");
+        zend_throw_exception(spl_ce_RuntimeException, "QUIC DATAGRAM output queue failed.", 0);
+        RETURN_THROWS();
+    }
+    RETURN_BOOL(accepted != 0);
+}
+
 PHP_METHOD(QuicEndpoint, openStream)
 {
     zend_long connection_id;
@@ -2734,6 +2877,8 @@ PHP_METHOD(Http3Endpoint, __construct)
 
     if (endpoint->raw_mode) {
         if (!h3_read_limit(options, "client", sizeof("client") - 1, &client_mode, 0, 0, 1)) goto failed;
+        if (!h3_read_limit(options, "max_datagram_frame_size", sizeof("max_datagram_frame_size") - 1,
+                           &endpoint->max_datagram_frame_size, 0, 0, QUIC_MAX_DATAGRAM_FRAME_SIZE)) goto failed;
         if (!h3_read_limit(options, "streaming_receive", sizeof("streaming_receive") - 1,
                            &endpoint->streaming_receive, 0, 0, 1)) goto failed;
         if (!h3_read_limit(options, "manual_receive_credit", sizeof("manual_receive_credit") - 1,
@@ -2885,6 +3030,8 @@ static const zend_function_entry quic_endpoint_methods[] = {
     PHP_ME(Http3Endpoint, handleTimeout, arginfo_h3_none, ZEND_ACC_PUBLIC)
     PHP_ME(Http3Endpoint, closeConnection, arginfo_h3_close, ZEND_ACC_PUBLIC)
     PHP_ME(QuicEndpoint, connect, arginfo_quic_connect, ZEND_ACC_PUBLIC)
+    PHP_ME(QuicEndpoint, getMaxDatagramSize, arginfo_h3_close, ZEND_ACC_PUBLIC)
+    PHP_ME(QuicEndpoint, sendDatagram, arginfo_quic_datagram, ZEND_ACC_PUBLIC)
     PHP_ME(QuicEndpoint, openStream, arginfo_quic_open, ZEND_ACC_PUBLIC)
     PHP_ME(QuicEndpoint, submitStream, arginfo_quic_submit, ZEND_ACC_PUBLIC)
     PHP_ME(QuicEndpoint, writeStream, arginfo_quic_submit, ZEND_ACC_PUBLIC)
