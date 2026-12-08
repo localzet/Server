@@ -738,6 +738,9 @@ static int h3_begin_headers(nghttp3_conn *http, int64_t stream_id,
                             void *conn_user_data, void *stream_user_data)
 {
     h3_connection *connection = (h3_connection *)conn_user_data;
+    /* Клиентский handshake пока не открывает request streams; незапрошенные
+     * заголовки (включая push) не передаём приложению как серверные запросы. */
+    if (!connection->endpoint->local_is_server) return NGHTTP3_ERR_CALLBACK_FAILURE;
     return h3_stream_get(connection, http, stream_id, stream_user_data) != NULL ? 0 : NGHTTP3_ERR_CALLBACK_FAILURE;
 }
 
@@ -1722,8 +1725,12 @@ static int h3_setup_http(h3_connection *connection)
     nghttp3_settings_default(&settings);
     settings.qpack_max_dtable_capacity = 0;
     settings.qpack_blocked_streams = 0;
-    rv = nghttp3_conn_server_new(&connection->http, &callbacks, &settings,
-                                 nghttp3_mem_default(), connection);
+    /* Один HTTP/3 движок, но разные роли и пространства stream ID. */
+    rv = connection->endpoint->local_is_server
+        ? nghttp3_conn_server_new(&connection->http, &callbacks, &settings,
+                                  nghttp3_mem_default(), connection)
+        : nghttp3_conn_client_new(&connection->http, &callbacks, &settings,
+                                  nghttp3_mem_default(), connection);
     if (rv != 0) return -1;
     nghttp3_conn_set_max_concurrent_streams(connection->http, connection->endpoint->max_streams);
     if (ngtcp2_conn_get_streams_uni_left(connection->quic) < 3) return -1;
@@ -1732,7 +1739,8 @@ static int h3_setup_http(h3_connection *connection)
         || ngtcp2_conn_open_uni_stream(connection->quic, &qenc, NULL) != 0
         || ngtcp2_conn_open_uni_stream(connection->quic, &qdec, NULL) != 0
         || nghttp3_conn_bind_qpack_streams(connection->http, qenc, qdec) != 0) return -1;
-    nghttp3_conn_set_max_client_streams_bidi(connection->http, connection->endpoint->max_streams);
+    if (connection->endpoint->local_is_server)
+        nghttp3_conn_set_max_client_streams_bidi(connection->http, connection->endpoint->max_streams);
     return 0;
 }
 
@@ -1982,7 +1990,9 @@ static int h3_create_connection(h3_endpoint *endpoint, const ngtcp2_pkt_hd *hd,
         params.initial_max_stream_data_bidi_remote = window;
         params.initial_max_stream_data_uni = window;
     }
-    params.initial_max_streams_bidi = endpoint->max_streams;
+    /* HTTP/3 не допускает серверных bidi-потоков; raw QUIC сохраняет обе роли. */
+    params.initial_max_streams_bidi = endpoint->raw_mode || endpoint->local_is_server
+        ? endpoint->max_streams : 0;
     params.initial_max_streams_uni = endpoint->raw_mode ? endpoint->max_streams : 3;
     params.max_idle_timeout = endpoint->idle_timeout_ms * NGTCP2_MILLISECONDS;
     params.active_connection_id_limit = 8;
@@ -2742,6 +2752,10 @@ PHP_METHOD(Http3Endpoint, submitResponse)
         Z_PARAM_ARRAY_HT(headers)
         Z_PARAM_STR(body)
     ZEND_PARSE_PARAMETERS_END();
+    if (!endpoint->local_is_server) {
+        zend_throw_exception(spl_ce_LogicException, "HTTP/3 responses can only be submitted by a server.", 0);
+        RETURN_THROWS();
+    }
     if (status < 200 || status > 599 || stream_id < 0 || connection_id <= 0) {
         zend_value_error("HTTP/3 response status or stream identifier is invalid.");
         RETURN_THROWS();
@@ -4254,8 +4268,13 @@ PHP_METHOD(Http3Endpoint, __construct)
         RETURN_THROWS();
     }
 
+    if (!h3_read_limit(options, "client", sizeof("client") - 1, &client_mode, 0, 0, 1)) goto failed;
+    if (!endpoint->raw_mode && client_mode
+        && zend_hash_str_exists(options, "alpn", sizeof("alpn") - 1)) {
+        zend_value_error("HTTP/3 client ALPN is fixed to h3.");
+        goto failed;
+    }
     if (endpoint->raw_mode) {
-        if (!h3_read_limit(options, "client", sizeof("client") - 1, &client_mode, 0, 0, 1)) goto failed;
         if (!h3_read_limit(options, "allow_rebinding", sizeof("allow_rebinding") - 1,
                            &endpoint->allow_rebinding, 0, 0, 1)) goto failed;
         if (!h3_read_limit(options, "allow_ip_migration", sizeof("allow_ip_migration") - 1,
@@ -4329,7 +4348,7 @@ PHP_METHOD(Http3Endpoint, __construct)
         if (zend_hash_str_exists(options, "certificate", sizeof("certificate") - 1)
             || zend_hash_str_exists(options, "private_key", sizeof("private_key") - 1)
             || zend_hash_str_exists(options, "private_key_password", sizeof("private_key_password") - 1)) {
-            zend_value_error("Client certificate authentication is not supported by raw QUIC.");
+            zend_value_error("Client certificate authentication is not supported by this QUIC endpoint.");
             goto failed;
         }
         if (!h3_read_string(options, "ca_file", sizeof("ca_file") - 1, &ca_file, 0)) goto failed;
@@ -4453,6 +4472,7 @@ static const zend_function_entry h3_endpoint_methods[] = {
     PHP_ME(Http3Endpoint, nextTimeout, arginfo_h3_none, ZEND_ACC_PUBLIC)
     PHP_ME(Http3Endpoint, handleTimeout, arginfo_h3_none, ZEND_ACC_PUBLIC)
     PHP_ME(Http3Endpoint, closeConnection, arginfo_h3_close, ZEND_ACC_PUBLIC)
+    PHP_ME(QuicEndpoint, connect, arginfo_quic_connect, ZEND_ACC_PUBLIC)
     PHP_ME(Http3Endpoint, submitResponse, arginfo_h3_response, ZEND_ACC_PUBLIC)
     PHP_FE_END
 };

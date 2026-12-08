@@ -20,6 +20,11 @@ final class Http3Endpoint
     {
     }
 
+    /** Начинает исходящий HTTP/3 handshake при client=1; ALPN всегда h3. */
+    public function connect(string $remoteAddress, string $localAddress, string $serverName): int
+    {
+    }
+
     public function receive(string $datagram, string $remoteAddress, string $localAddress): void
     {
     }
