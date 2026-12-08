@@ -237,6 +237,16 @@ application; exceeding the configured limit throws `LengthException` when the re
 also handles `Expect: 100-continue`, validates HTTP/1.1 `Host`, rejects ambiguous request framing and accepts
 standards-compliant extension methods such as WebDAV verbs rather than using a fixed method whitelist.
 
+## Transport contracts
+
+The legacy `ConnectionInterface` abstract class and existing send/close callbacks remain compatible. Protocol modules can now use capability interfaces under `localzet\Server\Transport`:
+
+- `EndpointInterface` — address and close lifecycle; includes TCP, UDP and HTTP/3 endpoints.
+- `ByteStreamInterface` — ordered bytes, raw send, read pause/resume, queue sizes and graceful end; implemented by TCP and async TCP (including TLS and Unix stream sockets).
+- `DatagramEndpointInterface` — explicit raw `sendDatagram(string): bool` and `getMaxDatagramSize()`; implemented by UDP and async UDP. Empty datagrams are valid. Async UDP discards oversized incoming datagrams in full instead of passing truncated data to a codec.
+
+A successful send is not a delivery acknowledgment from the remote application. HTTP/3 exposes endpoint capabilities only; its response-oriented API does not claim support for generic QUIC streams or raw QUIC datagrams.
+
 ## Gateway
 
 The 6.4 line adds a deliberately small programmable gateway layer without coupling it to `Server.php`:

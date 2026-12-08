@@ -30,6 +30,7 @@ namespace localzet\Server\Connection;
 
 use JsonSerializable;
 use localzet\Server\Events\EventInterface;
+use localzet\Server\Transport\DatagramEndpointInterface;
 use stdClass;
 use Throwable;
 
@@ -40,7 +41,7 @@ use Throwable;
  * socket. Для connected UDP socket адрес назначения в sendto() намеренно не
  * передаётся: это важно для BSD/macOS, где иначе можно получить EISCONN.
  */
-class UdpConnection extends ConnectionInterface implements JsonSerializable
+class UdpConnection extends ConnectionInterface implements JsonSerializable, DatagramEndpointInterface
 {
     public const MAX_UDP_PACKAGE_SIZE = 65535;
 
@@ -90,18 +91,35 @@ class UdpConnection extends ConnectionInterface implements JsonSerializable
         if ($data === null || $data === '') {
             return null;
         }
-        $data = (string)$data;
-        if (strlen($data) > $this->maxPackageSize) {
+        return $this->sendDatagram((string)$data);
+    }
+
+    public function getMaxDatagramSize(): int
+    {
+        return $this->maxPackageSize;
+    }
+
+    public function sendDatagram(string $payload): bool
+    {
+        if ($this->closed) {
+            return false;
+        }
+        // Проверяем размер до обращения к сокету; нулевая датаграмма допустима.
+        if (strlen($payload) > $this->maxPackageSize) {
             self::$statistics['send_fail']++;
             $this->emitError(self::SEND_FAIL, 'UDP datagram exceeds maxPackageSize.');
             return false;
         }
 
-        $written = $this->connected
-            ? @stream_socket_sendto($this->socket, $data)
-            : @stream_socket_sendto($this->socket, $data, 0, $this->formatRemoteAddress());
+        if (!is_resource($this->socket)) {
+            return false;
+        }
 
-        if ($written === false || $written !== strlen($data)) {
+        $written = $this->connected
+            ? @stream_socket_sendto($this->socket, $payload)
+            : @stream_socket_sendto($this->socket, $payload, 0, $this->formatRemoteAddress());
+
+        if ($written === false || $written !== strlen($payload)) {
             self::$statistics['send_fail']++;
             $this->emitError(self::SEND_FAIL, 'Unable to send complete UDP datagram.');
             return false;

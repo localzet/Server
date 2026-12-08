@@ -30,6 +30,7 @@ namespace localzet\Server\Connection;
 
 use localzet\Server;
 use localzet\Server\Events\EventInterface;
+use localzet\Server\Transport\ByteStreamInterface;
 use Closure;
 use JsonSerializable;
 use RuntimeException;
@@ -42,7 +43,7 @@ use Throwable;
  * Класс держит транспортную механику отдельно от протокола приложения. Протокол
  * получает байты через input/decode и отдаёт наружу данные через encode.
  */
-class TcpConnection extends ConnectionInterface implements JsonSerializable
+class TcpConnection extends ConnectionInterface implements JsonSerializable, ByteStreamInterface
 {
     public const STATUS_INITIAL = 0;
     public const STATUS_CONNECTING = 1;

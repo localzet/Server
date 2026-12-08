@@ -31,6 +31,7 @@ namespace localzet\Server\Connection;
 use AllowDynamicProperties;
 use localzet\Server;
 use localzet\Server\Events\EventInterface;
+use localzet\Server\Transport\EndpointInterface;
 use Throwable;
 
 /**
@@ -41,7 +42,7 @@ use Throwable;
  * кодом и держим здесь общие callbacks, statistics и error policy.
  */
 #[AllowDynamicProperties]
-abstract class ConnectionInterface
+abstract class ConnectionInterface implements EndpointInterface
 {
     /**
      * Соединение не удалось.
