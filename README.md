@@ -10,11 +10,11 @@ See [GitHub Releases](https://github.com/localzet/Server/releases) for published
 memory use, and multipart requests are limited to 1,024 parts. Packages from version 4.x have a different public API;
 see the [compatibility guide](https://server.localzet.com/current/compatibility) for the changes and migration notes.
 
-The current source branch can serve HTTP/1.1, HTTP/2, and HTTP/3 from one `https://` listener. With the optional
+Since version 7.4.0, Localzet Server can serve HTTP/1.1, HTTP/2, and HTTP/3 from one `https://` listener. With the optional
 `localzet_http2` and `localzet_http3` native extensions installed, TLS negotiates HTTP/2 or HTTP/1.1 and QUIC serves
 HTTP/3 on UDP at the same port; responses advertise HTTP/3 with `Alt-Svc`. `http://` remains available without TLS
 for private backends such as Traefik, serving HTTP/1.1 and optionally h2c prior knowledge when `localzet_http2` is
-loaded. HTTP/3 is available only through HTTPS/QUIC. The unified listener is part of the 7.4 development line,
+loaded. HTTP/3 is available only through HTTPS/QUIC. The unified listener is available in the published 7.4.0 release,
 not the 7.3.0 package. See the [protocol guide](https://server.localzet.com/current/protocols) for setup and boundaries.
 
 The 7.4 line also provides experimental raw QUIC v1 listeners and asynchronous clients with explicit ALPN,
