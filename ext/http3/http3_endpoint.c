@@ -1912,6 +1912,7 @@ ZEND_BEGIN_ARG_INFO_EX(arginfo_quic_udp_send, 0, 0, 3)
     ZEND_ARG_INFO(0, socket)
     ZEND_ARG_TYPE_INFO(0, address, IS_STRING, 0)
     ZEND_ARG_TYPE_INFO(0, data, IS_STRING, 0)
+    ZEND_ARG_TYPE_INFO(0, toleratePathErrors, _IS_BOOL, 0)
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_quic_tracked_datagram, 0, 0, 3)
@@ -2565,6 +2566,45 @@ PHP_METHOD(QuicEndpoint, configurePmtuSocket)
 /* null: временно недоступна запись; false: пакет слишком велик, его
  * следует отбросить и позволить QUIC обнаружить потерю по таймеру.
  * Не считаем такой пакет успешно записанным и не повторяем его в UDP FIFO. */
+/* Ошибка пути может относиться к предыдущему пакету или другому peer-у.
+ * Только в opt-in режиме оставляем её обработку таймерам QUIC и error queue. */
+static zend_bool quic_udp_path_error(int error)
+{
+    return error == ECONNREFUSED || error == EHOSTUNREACH || error == ENETUNREACH
+        || error == ENETDOWN || error == EMSGSIZE;
+}
+
+PHP_METHOD(QuicEndpoint, receiveUdpPacket)
+{
+    zval *resource;
+    struct sockaddr_storage remote;
+    socklen_t remote_len = sizeof(remote);
+    uint8_t packet[H3_MAX_DATAGRAM_BYTES];
+    char address[INET6_ADDRSTRLEN + 10];
+    size_t address_len;
+    int fd, family;
+    ssize_t n;
+    ZEND_PARSE_PARAMETERS_START(1, 1)
+        Z_PARAM_RESOURCE(resource)
+    ZEND_PARSE_PARAMETERS_END();
+    if (quic_udp_fd(resource, &fd, &family) != 0) RETURN_THROWS();
+    memset(&remote, 0, sizeof(remote));
+    n = recvfrom(fd, packet, sizeof(packet), MSG_DONTWAIT,
+                 (struct sockaddr *)&remote, &remote_len);
+    if (n < 0) {
+        int error = errno;
+        if (error == EAGAIN || error == EWOULDBLOCK || error == EINTR
+            || quic_udp_path_error(error)) RETURN_NULL();
+        zend_throw_exception_ex(spl_ce_RuntimeException, error, "UDP recvfrom failed (errno %d).", error);
+        RETURN_THROWS();
+    }
+    address_len = h3_format_address(&remote, address, sizeof(address));
+    if (address_len == 0) RETURN_NULL();
+    array_init(return_value);
+    add_assoc_stringl(return_value, "address", address, address_len);
+    add_assoc_stringl(return_value, "datagram", (const char *)packet, (size_t)n);
+}
+
 PHP_METHOD(QuicEndpoint, sendUdpPacket)
 {
     zval *resource;
@@ -2573,10 +2613,13 @@ PHP_METHOD(QuicEndpoint, sendUdpPacket)
     socklen_t remote_len;
     int fd, family;
     ssize_t sent;
-    ZEND_PARSE_PARAMETERS_START(3, 3)
+    zend_bool tolerate_path_errors = 0;
+    ZEND_PARSE_PARAMETERS_START(3, 4)
         Z_PARAM_RESOURCE(resource)
         Z_PARAM_STR(address)
         Z_PARAM_STR(data)
+        Z_PARAM_OPTIONAL
+        Z_PARAM_BOOL(tolerate_path_errors)
     ZEND_PARSE_PARAMETERS_END();
     if (quic_udp_fd(resource, &fd, &family) != 0) RETURN_THROWS();
     if (ZSTR_LEN(data) > H3_MAX_DATAGRAM_BYTES
@@ -2590,7 +2633,7 @@ PHP_METHOD(QuicEndpoint, sendUdpPacket)
     if (sent < 0) {
         int error = errno;
         if (error == EAGAIN || error == EWOULDBLOCK || error == EINTR) RETURN_NULL();
-        if (error == EMSGSIZE) RETURN_FALSE;
+        if (error == EMSGSIZE || (tolerate_path_errors && quic_udp_path_error(error))) RETURN_FALSE;
         zend_throw_exception_ex(spl_ce_RuntimeException, error, "UDP sendto failed (errno %d).", error);
         RETURN_THROWS();
     }
@@ -3384,6 +3427,7 @@ static const zend_function_entry quic_endpoint_methods[] = {
     PHP_ME(QuicEndpoint, getPathMaxUdpPayloadSize, arginfo_h3_close, ZEND_ACC_PUBLIC)
     PHP_ME(QuicEndpoint, configurePmtuSocket, arginfo_quic_udp_socket, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_ME(QuicEndpoint, sendUdpPacket, arginfo_quic_udp_send, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+    PHP_ME(QuicEndpoint, receiveUdpPacket, arginfo_quic_udp_socket, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_ME(QuicEndpoint, configureUdpErrorQueue, arginfo_quic_udp_error_queue, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_ME(QuicEndpoint, pollUdpErrors, arginfo_quic_udp_poll_errors, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_ME(QuicEndpoint, sendDatagram, arginfo_quic_datagram, ZEND_ACC_PUBLIC)

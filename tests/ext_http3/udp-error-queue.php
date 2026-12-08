@@ -41,13 +41,17 @@ function testErrorQueue(string $host, bool $required): void
         // Обычная UDP датаграмма не должна исчезнуть при чтении MSG_ERRQUEUE.
         QuicEndpoint::sendUdpPacket($sink, $senderAddress, "normal\x00packet");
         if (QuicEndpoint::pollUdpErrors($sender) !== []
-            || stream_socket_recvfrom($sender, 65535) !== "normal\x00packet") {
+            || QuicEndpoint::receiveUdpPacket($sender) !== ['address' => $address, 'datagram' => "normal\x00packet"]) {
             throw new RuntimeException('Error queue consumed ordinary UDP data.');
         }
         fclose($sink);
         $sink = null;
         // Свободный локальный порт вызывает настоящее ICMP Port Unreachable.
         QuicEndpoint::sendUdpPacket($sender, $address, 'unreachable');
+        // Pending ICMP не превращается в fatal exception обычного receive.
+        if (QuicEndpoint::receiveUdpPacket($sender) !== null) {
+            throw new RuntimeException('ICMP error appeared as UDP payload.');
+        }
         $deadline = hrtime(true) + 2_000_000_000;
         $event = null;
         while (hrtime(true) < $deadline) {

@@ -47,6 +47,8 @@ final class QuicClient
     private readonly QuicClientEngine $engine;
     private readonly string $remoteAddress;
     private readonly bool $pmtuSocket;
+    private readonly bool $udpErrorQueue;
+    private ?QuicUdpErrorMonitor $errorMonitor = null;
     /** @var resource|null */
     private $socket = null;
     private ?DatagramTransportRuntime $runtime = null;
@@ -59,6 +61,9 @@ final class QuicClient
     public int $bytesRead = 0;
     public int $bytesWritten = 0;
     public int $droppedOutputPackets = 0;
+    public int $udpErrorCount = 0;
+    /** @var (Closure(array<string,mixed>):void)|null Диагностика сокета, не соединения. */
+    public ?Closure $onUdpError = null;
     /** @var (Closure(QuicConnection):void)|null */
     public ?Closure $onConnect = null;
     /** @var (Closure(QuicStream):void)|null */
@@ -98,7 +103,7 @@ final class QuicClient
         }
         $this->remoteAddress = (strlen($packed) === 16 ? '[' . $ip . ']' : $ip) . ':' . $port;
         $allowed = ['alpn', 'ca_file', 'max_streams', 'max_body_bytes', 'max_buffer_bytes', 'idle_timeout_ms', 'max_output_bytes', 'max_datagram_frame_size',
-            'max_tx_udp_payload_size', 'max_datagram_payload_size', 'pmtud', 'pmtu_socket'];
+            'max_tx_udp_payload_size', 'max_datagram_payload_size', 'pmtud', 'pmtu_socket', 'udp_error_queue'];
         foreach (array_keys($options) as $key) {
             if (!in_array($key, $allowed, true)) {
                 throw new InvalidArgumentException("Unknown QUIC client option {$key}.");
@@ -115,7 +120,15 @@ final class QuicClient
         if ($this->pmtuSocket) {
             QuicUdpSocket::requireSupport();
         }
-        unset($options['pmtu_socket']);
+        $errorQueue = $options['udp_error_queue'] ?? 0;
+        if (!is_int($errorQueue) || ($errorQueue !== 0 && $errorQueue !== 1)) {
+            throw new InvalidArgumentException('Invalid QUIC udp_error_queue option.');
+        }
+        $this->udpErrorQueue = $errorQueue === 1;
+        if ($this->udpErrorQueue) {
+            QuicUdpSocket::requireErrorQueueSupport();
+        }
+        unset($options['pmtu_socket'], $options['udp_error_queue']);
         $this->engine = new QuicClientEngine($options);
     }
 
@@ -141,6 +154,14 @@ final class QuicClient
             if (!is_string($local) || $local === '') {
                 throw new RuntimeException('Unable to determine local QUIC address.');
             }
+            if ($this->udpErrorQueue) {
+                $this->errorMonitor = new QuicUdpErrorMonitor($socket, $this->loop, function (array $record): void {
+                    ++$this->udpErrorCount;
+                    if ($this->onUdpError !== null) {
+                        ($this->onUdpError)($record);
+                    }
+                }, $this->fail(...));
+            }
             $this->runtime = new DatagramTransportRuntime(
                 $this->engine,
                 $this->loop,
@@ -154,7 +175,9 @@ final class QuicClient
                     $this->bytesWritten += $bytes;
                 },
                 $this->fail(...),
-                sender: $this->pmtuSocket ? QuicEndpoint::sendUdpPacket(...) : null,
+                sender: $this->udpErrorQueue
+                    ? static fn ($socket, string $address, string $data) => QuicEndpoint::sendUdpPacket($socket, $address, $data, true)
+                    : ($this->pmtuSocket ? QuicEndpoint::sendUdpPacket(...) : null),
                 onDropped: function (int $bytes): void {
                     ++$this->droppedOutputPackets;
                 },
@@ -217,8 +240,9 @@ final class QuicClient
     private function readDatagrams(): void
     {
         try {
+            $this->errorMonitor?->poll();
             for ($i = 0; $i < 32 && is_resource($this->socket) && !$this->closed; $i++) {
-                $packet = DatagramSocketIo::receive($this->socket);
+                $packet = $this->udpErrorQueue ? QuicEndpoint::receiveUdpPacket($this->socket) : DatagramSocketIo::receive($this->socket);
                 if ($packet === null) {
                     break;
                 }
@@ -321,6 +345,8 @@ final class QuicClient
         $this->engine->onError = null;
         $this->runtime?->close();
         $this->runtime = null;
+        $this->errorMonitor?->close();
+        $this->errorMonitor = null;
         if (is_resource($this->socket)) {
             $this->loop->offReadable($this->socket);
             fclose($this->socket);

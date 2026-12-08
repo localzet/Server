@@ -50,6 +50,8 @@ final class QuicListener
     private readonly QuicServerEngine $engine;
     private readonly DatagramTransportRuntime $runtime;
     private bool $closed = false;
+    private readonly bool $udpErrorQueue;
+    private ?QuicUdpErrorMonitor $errorMonitor = null;
 
     /** @param resource $socket @param array<string,mixed> $ssl */
     public function __construct(
@@ -64,7 +66,8 @@ final class QuicListener
         }
         $options = self::options($server, $ssl);
         $pmtuSocket = ($options['pmtu_socket'] ?? 0) === 1;
-        unset($options['pmtu_socket']);
+        $this->udpErrorQueue = ($options['udp_error_queue'] ?? 0) === 1;
+        unset($options['pmtu_socket'], $options['udp_error_queue']);
         if ($pmtuSocket) {
             QuicEndpoint::configurePmtuSocket($socket);
         }
@@ -82,7 +85,9 @@ final class QuicListener
                 ConnectionInterface::$statistics['bytes_written'] += $bytes;
             },
             fn (Throwable $error) => $this->reportError($error),
-            sender: $pmtuSocket ? QuicEndpoint::sendUdpPacket(...) : null,
+            sender: $this->udpErrorQueue
+                ? static fn ($socket, string $address, string $data) => QuicEndpoint::sendUdpPacket($socket, $address, $data, true)
+                : ($pmtuSocket ? QuicEndpoint::sendUdpPacket(...) : null),
         );
         $this->engine->onProgress = function (): void {
             $this->runtime->flushOutput();
@@ -118,6 +123,13 @@ final class QuicListener
             }
         };
         $this->runtime->refreshTimeout();
+        if ($this->udpErrorQueue) {
+            $this->errorMonitor = new QuicUdpErrorMonitor($socket, $loop, function (array $record): void {
+                if ($this->server->onQuicUdpError !== null) {
+                    ($this->server->onQuicUdpError)($record);
+                }
+            }, fn (Throwable $error) => $this->reportError($error));
+        }
     }
 
     /**
@@ -164,6 +176,15 @@ final class QuicListener
             }
             if ($policy === 1) {
                 QuicUdpSocket::requireSupport();
+            }
+        }
+        if (array_key_exists('udp_error_queue', $options)) {
+            $policy = $options['udp_error_queue'];
+            if (!is_int($policy) || ($policy !== 0 && $policy !== 1)) {
+                throw new InvalidArgumentException('Invalid QUIC udp_error_queue option.');
+            }
+            if ($policy === 1) {
+                QuicUdpSocket::requireErrorQueueSupport();
             }
         }
         $pathLimits = [
@@ -213,7 +234,7 @@ final class QuicListener
         }
         $options['max_half_open_connections'] = $halfOpen;
         foreach (array_keys($options) as $key) {
-            if ($key !== 'alpn' && $key !== 'max_half_open_connections' && !isset($limits[$key]) && !isset($pathLimits[$key]) && $key !== 'pmtu_socket') {
+            if ($key !== 'alpn' && $key !== 'max_half_open_connections' && !isset($limits[$key]) && !isset($pathLimits[$key]) && $key !== 'pmtu_socket' && $key !== 'udp_error_queue') {
                 throw new InvalidArgumentException("Unknown QUIC option {$key}.");
             }
         }
@@ -231,7 +252,11 @@ final class QuicListener
             return false;
         }
         try {
-            $packet = DatagramSocketIo::receive($this->socket);
+            $this->errorMonitor?->poll();
+            if ($this->closed) {
+                return false;
+            }
+            $packet = $this->udpErrorQueue ? QuicEndpoint::receiveUdpPacket($this->socket) : DatagramSocketIo::receive($this->socket);
             if ($packet === null || $packet['datagram'] === '') {
                 return false;
             }
@@ -282,6 +307,8 @@ final class QuicListener
             $this->reportError($error);
         } finally {
             $this->runtime->close();
+            $this->errorMonitor?->close();
+            $this->errorMonitor = null;
             $this->socket = null;
         }
     }
