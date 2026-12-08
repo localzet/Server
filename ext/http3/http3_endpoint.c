@@ -179,6 +179,7 @@ typedef struct _h3_endpoint {
     zend_bool initialized;
     zend_bool draining;
     zend_bool raw_mode;
+    zend_bool local_is_server;
     size_t streaming_receive;
     size_t manual_receive_credit;
     zend_string *raw_alpn;
@@ -1165,6 +1166,23 @@ static int quic_enqueue_stream_data(h3_connection *connection, h3_stream *stream
     return 0;
 }
 
+/* Биты QUIC stream ID определяют инициатора и направление независимо
+ * от роли endpoint-а. Общая проверка применяется к чтению, записи и reset. */
+static zend_bool quic_stream_is_local(const h3_endpoint *endpoint, int64_t stream_id)
+{
+    return ((stream_id & 1) != 0) == endpoint->local_is_server;
+}
+
+static zend_bool quic_stream_allows_send(const h3_endpoint *endpoint, int64_t stream_id)
+{
+    return stream_id >= 0 && ((stream_id & 2) == 0 || quic_stream_is_local(endpoint, stream_id));
+}
+
+static zend_bool quic_stream_allows_receive(const h3_endpoint *endpoint, int64_t stream_id)
+{
+    return stream_id >= 0 && ((stream_id & 2) == 0 || !quic_stream_is_local(endpoint, stream_id));
+}
+
 static int quic_recv_raw_stream(h3_connection *connection, uint32_t flags,
                                 int64_t stream_id, uint64_t offset,
                                 const uint8_t *data, size_t len)
@@ -1174,11 +1192,11 @@ static int quic_recv_raw_stream(h3_connection *connection, uint32_t flags,
     size_t cap = endpoint->max_body_bytes < endpoint->max_buffer_bytes
         ? endpoint->max_body_bytes : endpoint->max_buffer_bytes;
     size_t extra = (flags & NGTCP2_STREAM_DATA_FLAG_FIN) != 0 ? 256 : 0;
-    if (!connection->connected || stream_id < 0 || (stream_id & 3) == 3)
+    if (!connection->connected || !quic_stream_allows_receive(endpoint, stream_id))
         return NGTCP2_ERR_CALLBACK_FAILURE;
     if (stream == NULL) {
-        /* Серверный bidi-поток обязан быть создан локально до получения ответа. */
-        if ((stream_id & 1) != 0 || connection->streams_seen >= endpoint->max_streams * 2 || offset != 0)
+        /* Локальный bidi-поток должен существовать до получения ответа peer-а. */
+        if (quic_stream_is_local(endpoint, stream_id) || connection->streams_seen >= endpoint->max_streams * 2 || offset != 0)
             return NGTCP2_ERR_CALLBACK_FAILURE;
         stream = ecalloc(1, sizeof(*stream));
         stream->id = stream_id;
@@ -1558,6 +1576,7 @@ static zend_object *h3_endpoint_create_object(zend_class_entry *ce)
     h3_endpoint *endpoint = zend_object_alloc(sizeof(*endpoint), ce);
     endpoint->credentials = NULL;
     endpoint->raw_mode = ce == quic_endpoint_ce;
+    endpoint->local_is_server = 1;
     endpoint->max_connections = H3_DEFAULT_MAX_CONNECTIONS;
     endpoint->max_half_open_connections = H3_DEFAULT_MAX_HALF_OPEN;
     endpoint->max_streams = H3_DEFAULT_MAX_STREAMS;
@@ -2301,7 +2320,7 @@ PHP_METHOD(QuicEndpoint, consumeStream)
         zend_throw_exception(spl_ce_LogicException, "Manual QUIC receive credit is disabled.", 0);
         RETURN_THROWS();
     }
-    if (connection_id <= 0 || stream_id < 0 || (stream_id & 3) == 3 || bytes < 0) {
+    if (connection_id <= 0 || !quic_stream_allows_receive(endpoint, stream_id) || bytes < 0) {
         zend_value_error("Invalid QUIC receive credit.");
         RETURN_THROWS();
     }
@@ -2343,7 +2362,7 @@ static h3_stream *quic_get_incremental_writer(h3_endpoint *endpoint, zend_long c
 {
     h3_connection *connection = endpoint->connections;
     h3_stream *stream;
-    if (connection_id <= 0 || stream_id < 0 || (stream_id & 3) == 2) {
+    if (connection_id <= 0 || !quic_stream_allows_send(endpoint, stream_id)) {
         zend_value_error("QUIC stream does not permit server writes.");
         return NULL;
     }
@@ -2363,7 +2382,7 @@ static size_t quic_writable_bytes(h3_connection *connection, h3_stream *stream)
 {
     h3_endpoint *endpoint = connection->endpoint;
     size_t available = endpoint->max_body_bytes;
-    if (connection->closing || (stream->id & 3) == 2 || stream->response_submitted
+    if (connection->closing || !quic_stream_allows_send(endpoint, stream->id) || stream->response_submitted
         || stream->raw_fin_sent || stream->raw_finish_requested || stream->raw_write_cancelled
         || stream->response_body != NULL) return 0;
     if (available > endpoint->max_buffer_bytes - connection->buffered_bytes)
@@ -2490,7 +2509,7 @@ static void quic_cancel_direction(INTERNAL_FUNCTION_PARAMETERS, zend_bool write)
     ZEND_PARSE_PARAMETERS_END();
     if (connection_id <= 0 || stream_id < 0 || error_code < 0
         || (uint64_t)error_code > UINT64_C(0x3fffffffffffffff)
-        || (write ? (stream_id & 3) == 2 : (stream_id & 3) == 3)) {
+        || (write ? !quic_stream_allows_send(endpoint, stream_id) : !quic_stream_allows_receive(endpoint, stream_id))) {
         zend_value_error("Invalid QUIC stream direction or application error code.");
         RETURN_THROWS();
     }
@@ -2550,7 +2569,7 @@ PHP_METHOD(QuicEndpoint, submitStream)
         Z_PARAM_LONG(stream_id)
         Z_PARAM_STR(data)
     ZEND_PARSE_PARAMETERS_END();
-    if (!endpoint->raw_mode || connection_id <= 0 || stream_id < 0 || (stream_id & 3) == 2) {
+    if (!endpoint->raw_mode || connection_id <= 0 || !quic_stream_allows_send(endpoint, stream_id)) {
         zend_value_error("QUIC stream does not permit server writes.");
         RETURN_THROWS();
     }
@@ -2559,7 +2578,7 @@ PHP_METHOD(QuicEndpoint, submitStream)
     stream = connection != NULL ? h3_stream_find(connection, (int64_t)stream_id) : NULL;
     if (stream == NULL || connection->closing || stream->response_submitted || stream->raw_incremental_write
         || stream->raw_write_cancelled
-        || ((stream_id & 1) == 0 && !stream->complete && !endpoint->streaming_receive && !stream->raw_read_cancelled)) {
+        || (!quic_stream_is_local(endpoint, stream_id) && !stream->complete && !endpoint->streaming_receive && !stream->raw_read_cancelled)) {
         zend_throw_exception(spl_ce_LogicException, "QUIC stream is unavailable for a buffered write.", 0);
         RETURN_THROWS();
     }
