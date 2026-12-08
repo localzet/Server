@@ -99,6 +99,30 @@ $endpoint->closeConnection($connectionId);
 
 ### Экспериментальный исходящий raw QUIC
 
-Для клиентского режима создайте `QuicEndpoint(['client' => 1, 'alpn' => 'my-protocol/1', 'ca_file' => '/path/to/ca.pem'])`. Без `ca_file` загружается системное хранилище доверия. Вызов `connect($remoteAddress, $localAddress, $serverName)` возвращает ID попытки и ставит Initial в очередь; передавайте пакеты из `drainOutput()`, полученные датаграммы — в `receive()`, а таймеры — через `nextTimeout()/handleTimeout()`. Открывать потоки можно только после события `connected`; `closed` до этого события означает неуспешный handshake. Адреса сокетов числовые, с портами, имя TLS — отдельное DNS-имя (ASCII/IDNA A-label). Проверка цепочки и имени обязательна, SNI и ALPN согласуются через TLS 1.3. Клиентские сертификаты, IP SAN как имя TLS, 0-RTT, миграция и выбор версии кроме QUIC v1 пока не поддерживаются. Сокет и event loop остаются у вызывающей стороны; PHP-фасад клиента пока не предоставляется.
+Для клиентского режима создайте `QuicEndpoint(['client' => 1, 'alpn' => 'my-protocol/1', 'ca_file' => '/path/to/ca.pem'])`. Без `ca_file` загружается системное хранилище доверия. Вызов `connect($remoteAddress, $localAddress, $serverName)` возвращает ID попытки и ставит Initial в очередь; передавайте пакеты из `drainOutput()`, полученные датаграммы — в `receive()`, а таймеры — через `nextTimeout()/handleTimeout()`. Открывать потоки можно только после события `connected`; `closed` до этого события означает неуспешный handshake. Адреса сокетов числовые, с портами, имя TLS — отдельное DNS-имя (ASCII/IDNA A-label). Проверка цепочки и имени обязательна, SNI и ALPN согласуются через TLS 1.3. Клиентские сертификаты, IP SAN как имя TLS, 0-RTT, миграция и выбор версии кроме QUIC v1 пока не поддерживаются. При прямом использовании native API сокет и event loop остаются у вызывающей стороны.
 
 Интеграционный тест `tests/ext_http3/native-client-integration.sh` использует независимый aioquic-сервер с Retry, проверяет echo и отказ при неверном имени, недоверенной CA и несовместимом ALPN.
+
+### Асинхронный PHP-клиент
+
+```php
+use localzet\Server\Events\Select;
+use localzet\Server\Transport\Quic\QuicClient;
+use localzet\Server\Transport\Quic\QuicConnection;
+
+$loop = new Select();
+$client = new QuicClient('127.0.0.1:4433', 'example.com', [
+    'alpn' => 'my-protocol/1',
+], $loop);
+$client->onConnect = static function (QuicConnection $connection): void {
+    $stream = $connection->openStream();
+    // Используйте onWritable()/write()/finish() и onReadable()/read().
+};
+$client->onClose = static function () use ($loop): void {
+    $loop->stop();
+};
+$client->connect();
+$loop->run();
+```
+
+`QuicClient` владеет UDP-сокетом, очередью отправки и watchers; используется общий с сервером `QuicEngine`. Адрес должен быть числовым (IPv4 либо IPv6 в скобках); DNS-разрешение выполняет приложение, TLS-имя передаётся отдельно. `connect()` не ждёт handshake, ошибки запуска выбрасываются синхронно. `onConnect(QuicConnection)` вызывается после проверки TLS, `onStream(QuicStream)` — для входящих потоков, `onClose(?QuicConnection, string $reason)` — один раз после очистки ресурсов, в том числе при отказе handshake (connection=null). Ошибки runtime/callback передаются в `onError(Throwable)` или выбрасываются в event loop. Таймаут handshake задаётся последним аргументом конструктора (по умолчанию 10 секунд). `close($applicationErrorCode = 0)` завершает попытку, best-effort отправляет CONNECTION_CLOSE и освобождает сокет и таймеры. Экземпляр одноразовый; для повторного подключения создайте новый. `bytesRead/bytesWritten` учитывают UDP payload, не прикладные байты. Поддержка миграции, DNS-resolver и HTTP/3-клиента не входит в этот API.
