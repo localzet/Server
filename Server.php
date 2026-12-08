@@ -41,6 +41,7 @@ use localzet\Server\Protocols\ProtocolRegistry;
 use localzet\Server\Runtime\HotUpgradeBroker;
 use localzet\Server\Runtime\ListenerSocket;
 use localzet\Server\Runtime\RollingReloadPolicy;
+use localzet\Server\Runtime\WorkerRestartPolicy;
 use RuntimeException;
 use stdClass;
 use Throwable;
@@ -2416,35 +2417,51 @@ class Server
     {
         $key = self::restartKey($server, $logicalId);
 
-        if ($runtime >= self::$stableWorkerTime) {
-            unset(self::$restartState[$key]);
-        }
+        $now = microtime(true);
+        $plan = WorkerRestartPolicy::afterCrash(
+            self::$restartState[$key] ?? null,
+            $runtime,
+            self::$stableWorkerTime,
+            self::$restartDelay,
+            self::$maxRestartDelay,
+            $now,
+        );
+        $failures = $plan['failures'];
+        $delay = $plan['delay'];
 
-        $state = self::$restartState[$key] ?? ['failures' => 0, 'last_crash' => 0.0];
-        $failures = min(30, (int)$state['failures'] + 1);
-        $base = max(0.0, self::$restartDelay);
-        $cap = max($base, self::$maxRestartDelay);
-        $delay = $base <= 0
-            ? 0.0
-            : min($cap, $base * (2 ** min(20, $failures - 1)));
-
-        self::$restartState[$key] = [
-            'failures' => $failures,
-            'last_crash' => microtime(true),
-        ];
-
-        if ($delay <= 0) {
-            self::forkOne($server, $logicalId);
+        if (self::$masterStopping) {
             return;
         }
 
-        self::$pendingRestarts[] = [
+        self::$restartState[$key] = [
+            'failures' => $failures,
+            'last_crash' => $plan['last_crash'],
+        ];
+
+        if ($delay <= 0) {
+            self::$pendingRestarts = WorkerRestartPolicy::removeSlot(
+                self::$pendingRestarts,
+                $server->serverObjectId,
+                $logicalId,
+            );
+            if (!self::$masterStopping) {
+                self::forkOne($server, $logicalId);
+            }
+            return;
+        }
+
+        self::$pendingRestarts = WorkerRestartPolicy::enqueue(self::$pendingRestarts, [
             'server_id' => $server->serverObjectId,
             'logical_id' => $logicalId,
-            'due_at' => microtime(true) + $delay,
+            'due_at' => $now + $delay,
             'delay' => $delay,
             'failures' => $failures,
-        ];
+        ]);
+
+        if (self::$masterStopping) {
+            self::$pendingRestarts = [];
+            return;
+        }
 
         self::log(sprintf(
             'Worker %s#%d crashed; restart in %.3fs (failure #%d).',
@@ -2462,12 +2479,18 @@ class Server
             return;
         }
 
-        $now = microtime(true);
-        $remaining = [];
-        foreach (self::$pendingRestarts as $restart) {
-            if ($restart['due_at'] > $now) {
-                $remaining[] = $restart;
-                continue;
+        $plan = WorkerRestartPolicy::partition(self::$pendingRestarts, microtime(true));
+        if ($plan['due'] === []) {
+            return;
+        }
+
+        // Извлекаем готовые задачи до fork. SIGTERM не должен восстановить
+        // очередь, которую signalStop() уже очистил.
+        self::$pendingRestarts = self::$masterStopping ? [] : $plan['remaining'];
+        foreach ($plan['due'] as $restart) {
+            if (self::$masterStopping) {
+                self::$pendingRestarts = [];
+                return;
             }
 
             $server = self::$servers[$restart['server_id']] ?? null;
@@ -2490,7 +2513,6 @@ class Server
             }
         }
 
-        self::$pendingRestarts = $remaining;
         self::writeMasterStatusSnapshot();
     }
 

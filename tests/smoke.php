@@ -150,6 +150,29 @@ function connectionPair(): array
     return $pair;
 }
 
+// Политика перезапуска тестируется с фиксированными часами, без sleep и fork.
+$restartPolicy = \localzet\Server\Runtime\WorkerRestartPolicy::class;
+$previousCrash = null;
+foreach ([0.125, 0.25, 0.5, 0.5] as $index => $expectedDelay) {
+    $plan = $restartPolicy::afterCrash($previousCrash, 0.1, 10.0, 0.125, 0.5, 100.0 + $index);
+    ok($plan['delay'] === $expectedDelay && $plan['failures'] === $index + 1, 'worker restart backoff respects cap');
+    $previousCrash = ['failures' => $plan['failures'], 'last_crash' => $plan['last_crash']];
+}
+$stablePlan = $restartPolicy::afterCrash($previousCrash, 10.0, 10.0, 0.125, 0.5, 200.0);
+ok($stablePlan === ['failures' => 1, 'last_crash' => 200.0, 'delay' => 0.125], 'stable worker resets crash streak');
+$zeroPlan = $restartPolicy::afterCrash($previousCrash, 0.1, 10.0, 0.0, 5.0, 200.0);
+ok($zeroPlan['delay'] === 0.0, 'zero restart delay preserves immediate restart');
+$saturatedPlan = $restartPolicy::afterCrash(['failures' => 30, 'last_crash' => 100.0], 0.1, 10.0, 0.125, 0.5, 200.0);
+ok($saturatedPlan['failures'] === 30 && $saturatedPlan['delay'] === 0.5, 'crash streak counter saturates');
+$slotA = ['server_id' => 1, 'logical_id' => 0, 'due_at' => 101.0, 'delay' => 1.0, 'failures' => 1];
+$slotB = ['server_id' => 2, 'logical_id' => 0, 'due_at' => 102.0, 'delay' => 2.0, 'failures' => 1];
+$slotA2 = array_replace($slotA, ['due_at' => 103.0, 'delay' => 2.0, 'failures' => 2]);
+$pending = $restartPolicy::enqueue([$slotA, $slotB], $slotA2);
+ok($pending === [$slotB, $slotA2], 'worker restart queue deduplicates logical slot without affecting another server');
+$partition = $restartPolicy::partition($pending, 102.0);
+ok($partition === ['due' => [$slotB], 'remaining' => [$slotA2]], 'worker restart becomes due at exact deadline');
+ok($restartPolicy::removeSlot($pending, 1, 0) === [$slotB], 'immediate restart cancels stale delayed restart for same slot');
+
 // Проверяем частичную запись в реальный неблокирующий сокет без читающего peer-а.
 foreach (['send', 'close', 'end'] as $method) {
     [$limitedSocket, $limitedPeer] = connectionPair();
