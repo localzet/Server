@@ -41,6 +41,7 @@ kill -0 "$PID"
 
 if [[ "${LOCALZET_QUIC_SERVER_LISTENER:-0}" == "1" ]]; then
     python3 tests/ext_http3/quic-rebinding.py "$(cat "$DIR/ready")" "$DIR/trace"
+    python3 tests/ext_http3/quic-rebinding.py "$(cat "$DIR/ready")" "$DIR/trace" --ip
     kill -TERM "$PID"
     for _ in $(seq 1 100); do
         if ! kill -0 "$PID" 2>/dev/null; then break; fi

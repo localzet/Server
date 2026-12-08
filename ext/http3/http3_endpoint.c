@@ -195,6 +195,7 @@ typedef struct _h3_endpoint {
     zend_bool draining;
     zend_bool raw_mode;
     size_t allow_rebinding;
+    size_t allow_ip_migration;
     zend_bool local_is_server;
     size_t streaming_receive;
     size_t manual_receive_credit;
@@ -875,7 +876,8 @@ static int quic_path_validated(ngtcp2_conn *conn, uint32_t flags,
         || path->remote.addrlen != connection->remote_len) return 0;
     memset(&remote, 0, sizeof(remote));
     memcpy(&remote, path->remote.addr, path->remote.addrlen);
-    if (!quic_same_ip(&connection->remote, &remote)
+    if (remote.ss_family != connection->remote.ss_family
+        || (!connection->endpoint->allow_ip_migration && !quic_same_ip(&connection->remote, &remote))
         || memcmp(&connection->remote, &remote, connection->remote_len) == 0
         || !h3_format_address(&remote, address, sizeof(address))) return 0;
     connection->remote = remote;
@@ -1523,7 +1525,8 @@ static h3_connection *h3_find_connection(h3_endpoint *endpoint,
             && memcmp(&connection->remote, remote, remote_len) == 0;
         if (same_remote || (endpoint->raw_mode && endpoint->local_is_server
             && endpoint->allow_rebinding && connection->connected && short_header
-            && quic_same_ip(&connection->remote, remote))) {
+            && connection->remote.ss_family == remote->ss_family
+            && (endpoint->allow_ip_migration || quic_same_ip(&connection->remote, remote)))) {
             size_t i;
             if (same_remote && endpoint->local_is_server && connection->initial_dcid.datalen == dcid_len
                 && memcmp(connection->initial_dcid.data, dcid, dcid_len) == 0) return connection;
@@ -1709,6 +1712,8 @@ static int h3_create_connection(h3_endpoint *endpoint, const ngtcp2_pkt_hd *hd,
     params.initial_max_streams_uni = endpoint->raw_mode ? endpoint->max_streams : 3;
     params.max_idle_timeout = endpoint->idle_timeout_ms * NGTCP2_MILLISECONDS;
     params.active_connection_id_limit = 8;
+    if (endpoint->raw_mode && endpoint->local_is_server)
+        params.disable_active_migration = !endpoint->allow_ip_migration;
     params.max_datagram_frame_size = endpoint->max_datagram_frame_size;
     rv = endpoint->local_is_server
         ? ngtcp2_conn_server_new(&connection->quic, &dcid, &scid, &path, hd->version,
@@ -2822,6 +2827,12 @@ PHP_METHOD(QuicEndpoint, pollUdpErrors)
 #endif
 }
 
+PHP_METHOD(QuicEndpoint, supportsPeerIpMigration)
+{
+    ZEND_PARSE_PARAMETERS_NONE();
+    RETURN_TRUE;
+}
+
 PHP_METHOD(QuicEndpoint, supportsRebinding)
 {
     ZEND_PARSE_PARAMETERS_NONE();
@@ -3320,6 +3331,12 @@ PHP_METHOD(Http3Endpoint, __construct)
         if (!h3_read_limit(options, "client", sizeof("client") - 1, &client_mode, 0, 0, 1)) goto failed;
         if (!h3_read_limit(options, "allow_rebinding", sizeof("allow_rebinding") - 1,
                            &endpoint->allow_rebinding, 0, 0, 1)) goto failed;
+        if (!h3_read_limit(options, "allow_ip_migration", sizeof("allow_ip_migration") - 1,
+                           &endpoint->allow_ip_migration, 0, 0, 1)) goto failed;
+        if (endpoint->allow_ip_migration && !endpoint->allow_rebinding) {
+            zend_value_error("allow_ip_migration requires allow_rebinding.");
+            goto failed;
+        }
         if (client_mode && endpoint->allow_rebinding) {
             zend_value_error("allow_rebinding is a raw QUIC server option.");
             goto failed;
@@ -3489,6 +3506,7 @@ static const zend_function_entry quic_endpoint_methods[] = {
     PHP_ME(QuicEndpoint, getMaxDatagramSize, arginfo_h3_close, ZEND_ACC_PUBLIC)
     PHP_ME(QuicEndpoint, getPathMaxUdpPayloadSize, arginfo_h3_close, ZEND_ACC_PUBLIC)
     PHP_ME(QuicEndpoint, supportsRebinding, arginfo_h3_none, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+    PHP_ME(QuicEndpoint, supportsPeerIpMigration, arginfo_h3_none, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_ME(QuicEndpoint, configurePmtuSocket, arginfo_quic_udp_socket, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_ME(QuicEndpoint, sendUdpPacket, arginfo_quic_udp_send, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_ME(QuicEndpoint, receiveUdpPacket, arginfo_quic_udp_socket, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)

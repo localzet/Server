@@ -194,6 +194,7 @@ final class QuicListener
         }
         $pathLimits = [
             'allow_rebinding' => [0, 1],
+            'allow_ip_migration' => [0, 1],
             'max_tx_udp_payload_size' => [1200, 1452],
             'max_datagram_payload_size' => [1, 1388],
             'pmtud' => [0, 1],
@@ -210,6 +211,14 @@ final class QuicListener
                 if (!is_int($value) || $value < $min || $value > $max) {
                     throw new InvalidArgumentException("Invalid QUIC limit {$name}.");
                 }
+            }
+        }
+        if (($options['allow_ip_migration'] ?? 0) === 1) {
+            if (($options['allow_rebinding'] ?? 0) !== 1) {
+                throw new InvalidArgumentException('QUIC allow_ip_migration requires allow_rebinding.');
+            }
+            if (!method_exists(QuicEndpoint::class, 'supportsPeerIpMigration')) {
+                throw new RuntimeException('quic:// IP migration requires a compatible native extension.');
             }
         }
         $limits = [

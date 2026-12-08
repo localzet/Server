@@ -117,6 +117,10 @@ final class QuicEndpoint
     {
     }
 
+    public static function supportsPeerIpMigration(): bool
+    {
+    }
+
     public static function supportsRebinding(): bool
     {
     }
