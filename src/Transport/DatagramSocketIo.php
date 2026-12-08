@@ -76,14 +76,17 @@ final class DatagramSocketIo
      * @param callable(int):void $onSent
      * @param null|callable(resource,string,string):(int|false|null) $sender Специализированная отправка: false означает явный drop.
      * @param null|callable(int):void $onDropped Учёт отброшенных байтов.
+     * @param null|callable(array{address:string,datagram:string,local_address?:string}):(?resource) $resolveSocket
      * @return bool Очередь полностью обработана.
      */
-    public static function flush($socket, DatagramOutputQueue $queue, callable $onSent, ?callable $sender = null, ?callable $onDropped = null): bool
+    public static function flush($socket, DatagramOutputQueue $queue, callable $onSent, ?callable $sender = null, ?callable $onDropped = null, ?callable $resolveSocket = null): bool
     {
         while (($packet = $queue->peek()) !== null) {
-            $sent = $sender === null
-                ? self::send($socket, $packet['address'], $packet['datagram'])
-                : $sender($socket, $packet['address'], $packet['datagram']);
+            $target = $resolveSocket === null ? $socket : $resolveSocket($packet);
+            // Устаревший путь не должен блокировать FIFO или использовать другой сокет.
+            $sent = $target === null ? false : ($sender === null
+                ? self::send($target, $packet['address'], $packet['datagram'])
+                : $sender($target, $packet['address'], $packet['datagram']));
             if ($sent === false) {
                 $queue->discard();
                 if ($onDropped !== null) {

@@ -52,3 +52,5 @@ done
 [[ -s "$DIR/migration-ready" ]]
 php -d"extension=$EXTENSION" tests/ext_http3/native-client-migration.php "$(cat "$DIR/migration-ready")" "$DIR/cert.pem"
 kill -0 "$PID"
+php -d"extension=$EXTENSION" tests/ext_http3/async-client-migration.php "$(cat "$DIR/migration-ready")" "$DIR/cert.pem"
+kill -0 "$PID"

@@ -36,6 +36,9 @@ final class QuicClientEngine extends QuicEngine
 {
     private ?int $connectionId = null;
     private bool $started = false;
+    private ?string $pendingLocalAddress = null;
+    /** @var (Closure(QuicConnection,string,bool):void)|null */
+    public ?Closure $onLocalPathResult = null;
     /** @var (Closure(string,?QuicConnection):void)|null */
     public ?Closure $onAttemptClosed = null;
 
@@ -60,6 +63,45 @@ final class QuicClientEngine extends QuicEngine
         return $this->connectionId;
     }
 
+    protected function allowsLocalAddress(string $address): bool
+    {
+        return parent::allowsLocalAddress($address) || $this->pendingLocalAddress === $address;
+    }
+
+    public function migrate(string $address): bool
+    {
+        if ($this->connectionId === null || $this->pendingLocalAddress !== null
+            || !isset($this->getConnections()[$this->connectionId])) {
+            return false;
+        }
+        if (!$this->native()->migrateLocalAddress($this->connectionId, $address)) {
+            return false;
+        }
+        $this->pendingLocalAddress = $address;
+        return true;
+    }
+
+    protected function onNativeEvent(QuicConnection $connection, array $event): bool
+    {
+        if ($event['type'] !== 'local_path_validated' && $event['type'] !== 'local_path_failed') {
+            return false;
+        }
+        $address = $event['local_address'];
+        if ($address !== $this->pendingLocalAddress) {
+            throw new LogicException('Unexpected local migration event.');
+        }
+        $this->pendingLocalAddress = null;
+        $success = $event['type'] === 'local_path_validated';
+        if ($success) {
+            $this->localAddress = $address;
+            $connection->nativeLocalAddressChanged($address);
+        }
+        if ($this->onLocalPathResult !== null) {
+            ($this->onLocalPathResult)($connection, $address, $success);
+        }
+        return true;
+    }
+
     public function cancel(int $applicationErrorCode = 0): void
     {
         if ($this->connectionId === null) {
@@ -79,6 +121,7 @@ final class QuicClientEngine extends QuicEngine
     {
         if ($id === $this->connectionId) {
             $this->connectionId = null;
+            $this->pendingLocalAddress = null;
             if ($this->onAttemptClosed !== null) {
                 ($this->onAttemptClosed)($reason, $connection);
             }

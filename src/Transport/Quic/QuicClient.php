@@ -48,9 +48,13 @@ final class QuicClient
     private readonly string $remoteAddress;
     private readonly bool $pmtuSocket;
     private readonly bool $udpErrorQueue;
-    private ?QuicUdpErrorMonitor $errorMonitor = null;
-    /** @var resource|null */
-    private $socket = null;
+    private readonly bool $migrationEnabled;
+    /** @var array<string,resource> */
+    private array $sockets = [];
+    /** @var array<string,QuicUdpErrorMonitor> */
+    private array $errorMonitors = [];
+    private ?string $localAddress = null;
+    private ?string $candidateAddress = null;
     private ?DatagramTransportRuntime $runtime = null;
     private ?QuicConnection $connection = null;
     private ?int $handshakeTimer = null;
@@ -64,6 +68,8 @@ final class QuicClient
     public int $udpErrorCount = 0;
     /** @var (Closure(array<string,mixed>):void)|null Диагностика сокета, не соединения. */
     public ?Closure $onUdpError = null;
+    /** @var (Closure(QuicConnection,string,bool):void)|null Адрес кандидата и результат проверки. */
+    public ?Closure $onMigration = null;
     /** @var (Closure(QuicConnection):void)|null */
     public ?Closure $onConnect = null;
     /** @var (Closure(QuicStream):void)|null */
@@ -103,7 +109,7 @@ final class QuicClient
         }
         $this->remoteAddress = (strlen($packed) === 16 ? '[' . $ip . ']' : $ip) . ':' . $port;
         $allowed = ['alpn', 'ca_file', 'max_streams', 'max_body_bytes', 'max_buffer_bytes', 'idle_timeout_ms', 'max_output_bytes', 'max_datagram_frame_size',
-            'max_tx_udp_payload_size', 'max_datagram_payload_size', 'pmtud', 'pmtu_socket', 'udp_error_queue'];
+            'max_tx_udp_payload_size', 'max_datagram_payload_size', 'pmtud', 'pmtu_socket', 'udp_error_queue', 'client_migration'];
         foreach (array_keys($options) as $key) {
             if (!in_array($key, $allowed, true)) {
                 throw new InvalidArgumentException("Unknown QUIC client option {$key}.");
@@ -129,6 +135,14 @@ final class QuicClient
             QuicUdpSocket::requireErrorQueueSupport();
         }
         unset($options['pmtu_socket'], $options['udp_error_queue']);
+        $migration = $options['client_migration'] ?? 0;
+        if (!is_int($migration) || ($migration !== 0 && $migration !== 1)) {
+            throw new InvalidArgumentException('Invalid QUIC client_migration option.');
+        }
+        $this->migrationEnabled = $migration === 1;
+        if ($this->migrationEnabled && !method_exists(QuicEndpoint::class, 'migrateLocalAddress')) {
+            throw new LogicException('Native QUIC client migration is unavailable.');
+        }
         $this->engine = new QuicClientEngine($options);
     }
 
@@ -140,28 +154,8 @@ final class QuicClient
         }
         $this->started = true;
         try {
-            // UDP connect выбирает конкретный локальный адрес и фильтрует peer.
-            $socket = @stream_socket_client('udp://' . $this->remoteAddress, $errno, $error, 0);
-            if (!is_resource($socket)) {
-                throw new RuntimeException('Unable to open QUIC UDP socket: ' . $error, $errno);
-            }
-            $this->socket = $socket;
-            stream_set_blocking($socket, false);
-            if ($this->pmtuSocket) {
-                QuicEndpoint::configurePmtuSocket($socket);
-            }
-            $local = stream_socket_get_name($socket, false);
-            if (!is_string($local) || $local === '') {
-                throw new RuntimeException('Unable to determine local QUIC address.');
-            }
-            if ($this->udpErrorQueue) {
-                $this->errorMonitor = new QuicUdpErrorMonitor($socket, $this->loop, function (array $record): void {
-                    ++$this->udpErrorCount;
-                    if ($this->onUdpError !== null) {
-                        ($this->onUdpError)($record);
-                    }
-                }, $this->fail(...));
-            }
+            [$local, $socket] = $this->openPath();
+            $this->localAddress = $local;
             $this->runtime = new DatagramTransportRuntime(
                 $this->engine,
                 $this->loop,
@@ -181,6 +175,7 @@ final class QuicClient
                 onDropped: function (int $bytes): void {
                     ++$this->droppedOutputPackets;
                 },
+                multiPath: $this->migrationEnabled,
             );
             $this->engine->onProgress = function (): void {
                 $this->runtime?->flushOutput();
@@ -209,13 +204,29 @@ final class QuicClient
                     ($this->onConnect)($connection);
                 }
             };
+            $this->engine->onLocalPathResult = function (QuicConnection $connection, string $address, bool $success): void {
+                if ($this->candidateAddress !== $address || $this->localAddress === null) {
+                    throw new LogicException('Unexpected QUIC migration result.');
+                }
+                $this->candidateAddress = null;
+                if ($success) {
+                    $previous = $this->localAddress;
+                    $this->localAddress = $address;
+                    $this->retirePath($previous);
+                } else {
+                    $this->retirePath($address);
+                }
+                if ($this->onMigration !== null) {
+                    ($this->onMigration)($connection, $address, $success);
+                }
+            };
             $this->engine->onAttemptClosed = function (string $reason, ?QuicConnection $connection): void {
                 if (!$this->closing) {
                     $this->finish($reason, $connection);
                 }
             };
             $this->engine->connect($this->remoteAddress, $local, $this->serverName);
-            $this->loop->onReadable($socket, $this->readDatagrams(...));
+            $this->watchPath($local, $socket);
             $this->handshakeTimer = $this->loop->delay($this->handshakeTimeout, function (): void {
                 $this->handshakeTimer = null;
                 if (!$this->closed && $this->connection === null) {
@@ -236,22 +247,128 @@ final class QuicClient
         }
     }
 
-    /** Ограничиваем число датаграмм за tick, чтобы не монополизировать loop. */
-    private function readDatagrams(): void
+    /** @return array{string,resource} */
+    private function openPath(?string $bind = null): array
+    {
+        $context = stream_context_create($bind === null ? [] : ['socket' => ['bindto' => $bind]]);
+        $socket = @stream_socket_client('udp://' . $this->remoteAddress, $errno, $error, 0, STREAM_CLIENT_CONNECT, $context);
+        if (!is_resource($socket)) {
+            throw new RuntimeException('Unable to open QUIC UDP socket: ' . $error, $errno);
+        }
+        try {
+            stream_set_blocking($socket, false);
+            if ($this->pmtuSocket) {
+                QuicEndpoint::configurePmtuSocket($socket);
+            }
+            $local = stream_socket_get_name($socket, false);
+            if (!is_string($local) || $local === '' || isset($this->sockets[$local])) {
+                throw new RuntimeException('Unable to determine distinct local QUIC address.');
+            }
+            if ($this->udpErrorQueue) {
+                $this->errorMonitors[$local] = new QuicUdpErrorMonitor($socket, $this->loop, function (array $record): void {
+                    ++$this->udpErrorCount;
+                    if ($this->onUdpError !== null) {
+                        ($this->onUdpError)($record);
+                    }
+                }, $this->fail(...));
+            }
+            $this->sockets[$local] = $socket;
+            return [$local, $socket];
+        } catch (Throwable $error) {
+            fclose($socket);
+            throw $error;
+        }
+    }
+
+    /** @param resource $socket */
+    private function watchPath(string $local, $socket): void
+    {
+        $this->loop->onReadable($socket, function () use ($local, $socket): void {
+            if (($this->sockets[$local] ?? null) === $socket) {
+                $this->readDatagrams($local);
+            }
+        });
+    }
+
+    private function retirePath(string $local): void
+    {
+        $this->runtime?->removePath($local);
+        ($this->errorMonitors[$local] ?? null)?->close();
+        unset($this->errorMonitors[$local]);
+        $socket = $this->sockets[$local] ?? null;
+        unset($this->sockets[$local]);
+        if (is_resource($socket)) {
+            $this->loop->offReadable($socket);
+            fclose($socket);
+        }
+    }
+
+    /** Проверяем новый локальный IP. Порт 0 выбирает ОС; true — только начало проверки. */
+    public function migrate(string $localIp, int $port = 0): bool
+    {
+        if (!$this->migrationEnabled) {
+            throw new LogicException('QUIC client migration is disabled.');
+        }
+        if ($this->closed || $this->closing || $this->connection === null || $this->runtime === null
+            || $this->candidateAddress !== null) {
+            return false;
+        }
+        $packed = filter_var($localIp, FILTER_VALIDATE_IP) !== false ? inet_pton($localIp) : false;
+        if ($packed === false || $port < 0 || $port > 65535
+            || $packed === str_repeat("\0", strlen($packed)) || $packed === inet_pton('::ffff:0.0.0.0')
+            || (strlen($packed) === 16) !== str_starts_with($this->remoteAddress, '[')) {
+            throw new InvalidArgumentException('Migration requires a concrete same-family local IP and valid port.');
+        }
+        $ip = inet_ntop($packed);
+        if ($ip === false) {
+            throw new InvalidArgumentException('Invalid migration IP.');
+        }
+        [$local, $socket] = $this->openPath((strlen($packed) === 16 ? '[' . $ip . ']' : $ip) . ':' . $port);
+        try {
+            $actual = strrpos($local, ':');
+            if ($actual === false || inet_pton(trim(substr($local, 0, $actual), '[]')) !== $packed
+                || ($port !== 0 && (int)substr($local, $actual + 1) !== $port)) {
+                throw new RuntimeException('UDP bind did not select the requested migration address.');
+            }
+            $this->runtime->addPath($local, $socket);
+            $this->candidateAddress = $local;
+            $this->watchPath($local, $socket);
+            if (!$this->engine->migrate($local)) {
+                $this->candidateAddress = null;
+                $this->retirePath($local);
+                return false;
+            }
+        } catch (Throwable $error) {
+            $this->candidateAddress = null;
+            $this->retirePath($local);
+            // Native ошибка может создать closed; обрабатываем событие до возврата.
+            $this->engine->changed();
+            throw $error;
+        }
+        $this->engine->changed();
+        return true;
+    }
+
+    /** Ограничиваем число датаграмм за tick для каждого активного сокета. */
+    private function readDatagrams(string $local): void
     {
         try {
-            $this->errorMonitor?->poll();
-            for ($i = 0; $i < 32 && is_resource($this->socket) && !$this->closed; $i++) {
-                $packet = $this->udpErrorQueue ? QuicEndpoint::receiveUdpPacket($this->socket) : DatagramSocketIo::receive($this->socket);
+            ($this->errorMonitors[$local] ?? null)?->poll();
+            for ($i = 0; $i < 32 && !$this->closed; $i++) {
+                $socket = $this->sockets[$local] ?? null;
+                if (!is_resource($socket)) {
+                    break;
+                }
+                $packet = $this->udpErrorQueue ? QuicEndpoint::receiveUdpPacket($socket) : DatagramSocketIo::receive($socket);
                 if ($packet === null) {
                     break;
                 }
                 if ($packet['datagram'] !== '') {
-                    $this->runtime?->receive($packet['datagram'], $packet['address']);
+                    $this->runtime?->receive($packet['datagram'], $packet['address'], $local);
                 }
             }
-        } catch (Throwable $e) {
-            $this->fail($e);
+        } catch (Throwable $error) {
+            $this->fail($error);
         }
     }
 
@@ -342,15 +459,14 @@ final class QuicClient
         $this->engine->onProgress = null;
         $this->engine->onConnection = null;
         $this->engine->onAttemptClosed = null;
+        $this->engine->onLocalPathResult = null;
         $this->engine->onError = null;
         $this->runtime?->close();
         $this->runtime = null;
-        $this->errorMonitor?->close();
-        $this->errorMonitor = null;
-        if (is_resource($this->socket)) {
-            $this->loop->offReadable($this->socket);
-            fclose($this->socket);
+        foreach (array_keys($this->sockets) as $local) {
+            $this->retirePath($local);
         }
-        $this->socket = null;
+        $this->localAddress = null;
+        $this->candidateAddress = null;
     }
 }
