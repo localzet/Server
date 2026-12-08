@@ -98,6 +98,7 @@ abstract class QuicEngine implements PacketEngineInterface, QuicStreamEngine, Qu
         return $this->localAddress === null || $this->localAddress === $address;
     }
 
+    /** @param array<string,mixed> $event */
     protected function onNativeEvent(QuicConnection $connection, array $event): bool
     {
         return false;

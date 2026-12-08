@@ -283,7 +283,11 @@ final class QuicClient
     /** @param resource $socket */
     private function watchPath(string $local, $socket): void
     {
-        $this->loop->onReadable($socket, fn () => $this->readDatagrams($local));
+        $this->loop->onReadable($socket, function () use ($local, $socket): void {
+            if (($this->sockets[$local] ?? null) === $socket) {
+                $this->readDatagrams($local);
+            }
+        });
     }
 
     private function retirePath(string $local): void

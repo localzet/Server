@@ -119,17 +119,18 @@ final class DatagramTransportRuntime
 
     public function flushOutput(): void
     {
-        if ($this->closed || $this->paths === [] || $this->output === null) {
+        if ($this->closed || $this->paths === [] || $this->output === null
+            || (!$this->multiPath && !is_resource($this->socket))) {
             return;
         }
         // Не извлекаем новый native batch, пока предыдущий не передан сокету.
-        if (!DatagramSocketIo::flush(reset($this->paths), $this->output, $this->onSent, $this->sender, $this->onDropped, $this->multiPath ? $this->resolveSocket(...) : null)) {
+        if (!DatagramSocketIo::flush($this->paths[array_key_first($this->paths)], $this->output, $this->onSent, $this->sender, $this->onDropped, $this->multiPath ? $this->resolveSocket(...) : null)) {
             $this->watchWritable();
             return;
         }
         $this->unwatchWritable();
         $this->output->appendBatch($this->engine->drainOutput());
-        if (!DatagramSocketIo::flush(reset($this->paths), $this->output, $this->onSent, $this->sender, $this->onDropped, $this->multiPath ? $this->resolveSocket(...) : null)) {
+        if (!DatagramSocketIo::flush($this->paths[array_key_first($this->paths)], $this->output, $this->onSent, $this->sender, $this->onDropped, $this->multiPath ? $this->resolveSocket(...) : null)) {
             $this->watchWritable();
         }
     }

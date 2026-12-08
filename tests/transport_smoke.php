@@ -220,7 +220,21 @@ try {
     $blocked = false;
     transportOk($io::flush($ioSocket, $dropQueue, $onSent, $sender, $onDropped)
         && $dropQueue->isEmpty() && $sent === [2] && $dropped === [7], 'UDP queue resumes after explicit drop and would-block');
-    foreach (['abc', '', 'def'] as $expected) {
+    // Маршрутизация сохраняет source tuple; пакеты закрытого пути не перенаправляются.
+    $pathQueue = new \localzet\Server\Transport\DatagramOutputQueue(64, 4);
+    $pathQueue->appendBatch([
+        ['address' => $ioPeerAddress, 'datagram' => 'retired', 'local_address' => 'old'],
+        ['address' => $ioPeerAddress, 'datagram' => 'new', 'local_address' => $ioAddress],
+    ]);
+    $pathsSent = [];
+    $pathsDropped = [];
+    $resolve = static fn (array $packet) => ($packet['local_address'] ?? '') === $ioAddress ? $ioSocket : null;
+    transportOk($io::flush($ioPeer, $pathQueue, static function (int $bytes) use (&$pathsSent): void {
+        $pathsSent[] = $bytes;
+    }, null, static function (int $bytes) use (&$pathsDropped): void {
+        $pathsDropped[] = $bytes;
+    }, $resolve) && $pathsSent === [3] && $pathsDropped === [7], 'path queue discards retired route and sends via selected socket');
+    foreach (['abc', '', 'def', 'new'] as $expected) {
         transportOk($io::receive($ioPeer) === ['address' => $ioAddress, 'datagram' => $expected], 'datagram I/O preserves packet boundaries and source address');
     }
     transportOk($io::receive($ioPeer) === null, 'no extra datagrams after flush');
