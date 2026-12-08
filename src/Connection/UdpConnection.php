@@ -30,6 +30,7 @@ namespace localzet\Server\Connection;
 
 use JsonSerializable;
 use localzet\Server\Events\EventInterface;
+use localzet\Server\Transport\DatagramEndpointInterface;
 use stdClass;
 use Throwable;
 
@@ -40,7 +41,7 @@ use Throwable;
  * socket. Для connected UDP socket адрес назначения в sendto() намеренно не
  * передаётся: это важно для BSD/macOS, где иначе можно получить EISCONN.
  */
-class UdpConnection extends ConnectionInterface implements JsonSerializable, \localzet\Server\Transport\DatagramEndpointInterface
+class UdpConnection extends ConnectionInterface implements JsonSerializable, DatagramEndpointInterface
 {
     public const MAX_UDP_PACKAGE_SIZE = 65535;
 

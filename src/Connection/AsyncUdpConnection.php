@@ -31,6 +31,7 @@ namespace localzet\Server\Connection;
 use JsonSerializable;
 use localzet\Server;
 use localzet\Server\Events\EventInterface;
+use localzet\Server\Transport\DatagramEndpointInterface;
 use RuntimeException;
 use stdClass;
 use Throwable;
@@ -42,7 +43,7 @@ use Throwable;
  * connected UDP socket: ОС фиксирует peer, а sendto() вызывается без адреса.
  * Прикладной protocol scheme (например text://) при этом не влияет на транспорт.
  */
-class AsyncUdpConnection extends ConnectionInterface implements JsonSerializable, \localzet\Server\Transport\DatagramEndpointInterface
+class AsyncUdpConnection extends ConnectionInterface implements JsonSerializable, DatagramEndpointInterface
 {
     public const MAX_UDP_PACKAGE_SIZE = 65535;
 

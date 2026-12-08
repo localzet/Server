@@ -188,7 +188,7 @@ Request::$maxMultipartParts = 256;
 
 - `EndpointInterface` — адреса и закрытие endpoint-а; общий для TCP, UDP и HTTP/3.
 - `ByteStreamInterface` — упорядоченные байты, raw send, пауза и возобновление чтения, размеры очередей и graceful end; реализован TCP и async TCP (включая TLS и Unix stream).
-- `DatagramEndpointInterface` — явная отправка без кодека `sendDatagram(string): bool` и `getMaxDatagramSize()`; реализован UDP и async UDP. Пустая датаграмма допустима, а слишком большая входящая датаграмма отбрасывается целиком, не передаваясь кодеку в усечённом виде.
+- `DatagramEndpointInterface` — явная отправка без кодека `sendDatagram(string): bool` и `getMaxDatagramSize()`; реализован UDP и async UDP. Пустая датаграмма допустима, а AsyncUDP отбрасывает слишком большую входящую датаграмму целиком, не передавая кодеку усечённые данные.
 
 Успешная отправка не означает подтверждения доставки удалённым приложением. HTTP/3 предоставляет только общий endpoint-контракт: его API ответов пока не является универсальным API QUIC streams или raw QUIC datagrams.
 

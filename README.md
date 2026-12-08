@@ -243,7 +243,7 @@ The legacy `ConnectionInterface` abstract class and existing send/close callback
 
 - `EndpointInterface` — address and close lifecycle; includes TCP, UDP and HTTP/3 endpoints.
 - `ByteStreamInterface` — ordered bytes, raw send, read pause/resume, queue sizes and graceful end; implemented by TCP and async TCP (including TLS and Unix stream sockets).
-- `DatagramEndpointInterface` — explicit raw `sendDatagram(string): bool` and `getMaxDatagramSize()`; implemented by UDP and async UDP. Empty datagrams are valid. A rejected oversized incoming datagram is discarded in full, never decoded as a truncated message.
+- `DatagramEndpointInterface` — explicit raw `sendDatagram(string): bool` and `getMaxDatagramSize()`; implemented by UDP and async UDP. Empty datagrams are valid. Async UDP discards oversized incoming datagrams in full instead of passing truncated data to a codec.
 
 A successful send is not a delivery acknowledgment from the remote application. HTTP/3 exposes endpoint capabilities only; its response-oriented API does not claim support for generic QUIC streams or raw QUIC datagrams.
 
