@@ -51,6 +51,7 @@ final class QuicListener
     private readonly DatagramTransportRuntime $runtime;
     private bool $closed = false;
     private readonly bool $udpErrorQueue;
+    private readonly bool $packetInfo;
     private ?QuicUdpErrorMonitor $errorMonitor = null;
 
     /** @param resource $socket @param array<string,mixed> $ssl */
@@ -68,6 +69,12 @@ final class QuicListener
             throw new RuntimeException('Unable to determine bound QUIC address.');
         }
         $options = self::options($server, $ssl);
+        $this->packetInfo = ($options['udp_pktinfo'] ?? 0) === 1;
+        unset($options['udp_pktinfo']);
+        if ($this->packetInfo) {
+            QuicEndpoint::configureUdpPacketInfo($socket, true);
+            $options['local_address_metadata'] = 1;
+        }
         $pmtuSocket = $channel === null && ($options['pmtu_socket'] ?? 0) === 1;
         $this->udpErrorQueue = $channel === null && ($options['udp_error_queue'] ?? 0) === 1;
         unset($options['pmtu_socket'], $options['udp_error_queue'], $options['worker_broker']);
@@ -94,6 +101,12 @@ final class QuicListener
                 : ($this->udpErrorQueue
                 ? static fn ($socket, string $address, string $data) => QuicEndpoint::sendUdpPacket($socket, $address, $data, true)
                 : ($pmtuSocket ? QuicEndpoint::sendUdpPacket(...) : null)),
+            sharedSocketPaths: $this->packetInfo,
+            packetSender: $this->packetInfo
+                ? static fn ($socket, array $packet) => isset($packet['local_address'])
+                    ? QuicEndpoint::sendUdpPacketFrom($socket, $packet['address'], $packet['datagram'], $packet['local_address'], 0, true)
+                    : false
+                : null,
         );
         $this->engine->onProgress = function (): void {
             $this->runtime->flushOutput();
@@ -174,9 +187,28 @@ final class QuicListener
         // Сравниваем бинарное представление: текстовые формы IPv6 могут
         // различаться, а адрес привязки при этом остаётся wildcard.
         $packedHost = filter_var($host, FILTER_VALIDATE_IP) !== false ? inet_pton($host) : false;
-        if ($packedHost === false || $packedHost === str_repeat("\0", strlen($packedHost))
+        $packetInfo = $server->quicOptions['udp_pktinfo'] ?? 0;
+        if (!is_int($packetInfo) || ($packetInfo !== 0 && $packetInfo !== 1)) {
+            throw new InvalidArgumentException('Invalid QUIC udp_pktinfo option.');
+        }
+        if ($packetInfo === 1 && ($broker === 1 || PHP_OS_FAMILY !== 'Linux'
+            || !method_exists(QuicEndpoint::class, 'supportsLocalAddressMetadata')
+            || !method_exists(QuicEndpoint::class, 'configureUdpPacketInfo')
+            || !method_exists(QuicEndpoint::class, 'receiveUdpPacketInfo')
+            || !method_exists(QuicEndpoint::class, 'sendUdpPacketFrom'))) {
+            throw new RuntimeException('QUIC udp_pktinfo requires a single worker and compatible Linux native extension.');
+        }
+        if ($packedHost === false || ($packetInfo === 0 && $packedHost === str_repeat("\0", strlen($packedHost)))
             || $packedHost === inet_pton('::ffff:0.0.0.0')) {
             throw new InvalidArgumentException('quic:// requires a concrete numeric local IP address.');
+        }
+        if ($packetInfo === 1 && ((strlen($packedHost) === 16
+                && (substr($packedHost, 0, 12) === substr(inet_pton('::ffff:0.0.0.0'), 0, 12)
+                    || ord($packedHost[0]) === 0xff
+                    || (ord($packedHost[0]) === 0xfe && (ord($packedHost[1]) & 0xc0) === 0x80)))
+            || (strlen($packedHost) === 4 && ((ord($packedHost[0]) & 0xf0) === 0xe0
+                || $packedHost === "\xff\xff\xff\xff")))) {
+            throw new InvalidArgumentException('QUIC udp_pktinfo requires a unicast IPv4 or IPv6-only address.');
         }
         Http3::validateTlsOptions($ssl);
         $options = $server->quicOptions;
@@ -267,7 +299,7 @@ final class QuicListener
         }
         $options['max_half_open_connections'] = $halfOpen;
         foreach (array_keys($options) as $key) {
-            if ($key !== 'alpn' && $key !== 'max_half_open_connections' && !isset($limits[$key]) && !isset($pathLimits[$key]) && $key !== 'pmtu_socket' && $key !== 'udp_error_queue' && $key !== 'worker_broker') {
+            if ($key !== 'alpn' && $key !== 'max_half_open_connections' && !isset($limits[$key]) && !isset($pathLimits[$key]) && $key !== 'pmtu_socket' && $key !== 'udp_error_queue' && $key !== 'worker_broker' && $key !== 'udp_pktinfo') {
                 throw new InvalidArgumentException("Unknown QUIC option {$key}.");
             }
         }
@@ -290,11 +322,12 @@ final class QuicListener
                 return false;
             }
             $packet = $this->channel !== null ? $this->channel->receive()
-                : ($this->udpErrorQueue ? QuicEndpoint::receiveUdpPacket($this->socket) : DatagramSocketIo::receive($this->socket));
+                : ($this->packetInfo ? QuicEndpoint::receiveUdpPacketInfo($this->socket)
+                    : ($this->udpErrorQueue ? QuicEndpoint::receiveUdpPacket($this->socket) : DatagramSocketIo::receive($this->socket)));
             if ($packet === null || $packet['datagram'] === '') {
                 return false;
             }
-            $this->runtime->receive($packet['datagram'], $packet['address']);
+            $this->runtime->receive($packet['datagram'], $packet['address'], $packet['local_address'] ?? null);
             return true;
         } catch (Throwable $error) {
             $this->reportError($error);

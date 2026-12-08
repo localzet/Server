@@ -54,8 +54,28 @@ checkRouting($client->getRoutingStats() === $empty, 'Pending client routes leake
 unset($server, $client);
 echo "QUIC_INITIAL_ROUTE_ISOLATION=ok\n";
 
+// Одинаковые peer tuple и Initial DCID на разных локальных IP независимы.
+$server = new QuicEndpoint(array_replace($serverOptions, ['local_address_metadata' => 1]));
+$client = new QuicEndpoint($clientOptions);
+$cid = $client->connect($serverAddress, '127.0.0.1:20001', 'localhost');
+$initial = $client->drainOutput()[0]['datagram'];
+foreach (['127.0.0.1:4433', '127.0.0.2:4433'] as $local) {
+    $server->receive($initial, '127.0.0.1:20001', $local);
+    $output = $server->drainOutput();
+    checkRouting($output !== [], 'Missing local-path handshake output.');
+    foreach ($output as $packet) {
+        checkRouting(($packet['local_address'] ?? '') === $local, 'Handshake output used another local IP.');
+    }
+}
+checkRouting($server->getRoutingStats()['connections'] === 2, 'Initial aliases crossed local addresses.');
+$server->abortConnection(1);
+$server->abortConnection(2);
+checkRouting($server->getRoutingStats() === $empty, 'Multi-address routing entries leaked.');
+echo "QUIC_INITIAL_LOCAL_ADDRESS_ISOLATION=ok\n";
+unset($server, $client);
+
 // Независимые TLS-соединения с одинаковым stream ID на одном endpoint.
-$server = new QuicEndpoint($serverOptions);
+$server = new QuicEndpoint($serverOptions + ['local_address_metadata' => 1]);
 $clients = [];
 $serverIds = [];
 $echoed = [];
@@ -97,6 +117,7 @@ while (count($echoed) < $count && hrtime(true) < $deadline) {
         $id = $event['connection_id'];
         if ($event['type'] === 'connected') {
             $address = $event['remote_address'];
+            checkRouting(($event['local_address'] ?? '') === $serverAddress, 'Connected event lost local address.');
             checkRouting(isset($clients[$address]) && !isset($serverIds[$id]), 'Unexpected connected route.');
             $serverIds[$id] = $address;
         } elseif ($event['type'] === 'stream') {
@@ -112,6 +133,7 @@ while (count($echoed) < $count && hrtime(true) < $deadline) {
     }
     foreach ($server->drainOutput() as $packet) {
         $address = $packet['address'];
+        checkRouting(($packet['local_address'] ?? '') === $serverAddress, 'Output lost local address.');
         checkRouting(isset($clients[$address]), 'Unexpected output route.');
         $clients[$address][0]->receive($packet['datagram'], $serverAddress, $address);
     }
@@ -121,6 +143,15 @@ checkRouting(count($echoed) === $count && count($serverIds) === $count, 'Concurr
 $stats = $server->getRoutingStats();
 checkRouting($stats['connections'] === $count && $stats['initial_aliases'] === $count
     && $stats['active_cids'] >= $count && $stats['active_cids'] <= 8 * $count, 'Invalid active routing cardinality.');
+// Даже известный CID на другом destination IP не закрывает соединение.
+$server->pollEvents();
+$server->drainOutput();
+foreach ($lastShort as $address => $packet) {
+    $server->receive($packet, $address, '127.0.0.2:4433');
+}
+checkRouting($server->getRoutingStats() === $stats && $server->pollEvents() === []
+    && $server->drainOutput() === [], 'Wrong local destination affected active connections.');
+echo "QUIC_WRONG_LOCAL_PATH_IGNORED=ok\n";
 foreach ($serverIds as $id => $address) {
     $server->abortConnection($id);
     checkRouting($server->getPathMaxUdpPayloadSize($id) === 0, 'Stale ID survived close.');

@@ -154,6 +154,10 @@ final class QuicEndpoint
     {
     }
 
+    public static function supportsLocalAddressMetadata(): bool
+    {
+    }
+
     public static function supportsPeerIpMigration(): bool
     {
     }

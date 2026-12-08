@@ -719,6 +719,13 @@ class Server
                 throw new RuntimeException('QUIC requires exclusive UDP socket ownership.');
             }
             QuicListener::options($this, $this->sslOptions());
+            if (($this->quicOptions['udp_pktinfo'] ?? 0) === 1
+                && str_starts_with((string)parse_url($this->getSocketName(), PHP_URL_HOST), '[')) {
+                if (array_key_exists('ipv6_v6only', $socketOptions) && !$socketOptions['ipv6_v6only']) {
+                    throw new RuntimeException('QUIC udp_pktinfo requires IPv6-only sockets.');
+                }
+                stream_context_set_option($this->socketContext, 'socket', 'ipv6_v6only', true);
+            }
             return;
         }
         if ($this->protocol === Http3::class) {

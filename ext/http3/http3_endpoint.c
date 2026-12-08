@@ -212,6 +212,7 @@ typedef struct _h3_endpoint {
     size_t allow_rebinding;
     size_t allow_ip_migration;
     size_t client_migration;
+    size_t local_address_metadata;
     zend_bool local_is_server;
     size_t streaming_receive;
     size_t manual_receive_credit;
@@ -326,6 +327,11 @@ static void h3_event_enqueue(h3_endpoint *endpoint, const char *type,
     add_assoc_string(&event->value, "type", (char *)type);
     add_assoc_long(&event->value, "connection_id", (zend_long)connection->id);
     add_assoc_string(&event->value, "remote_address", connection->remote_text);
+    if (connection->endpoint->local_address_metadata) {
+        char local[INET6_ADDRSTRLEN + 10];
+        size_t len = h3_format_address(&connection->local, local, sizeof(local));
+        if (len) add_assoc_stringl(&event->value, "local_address", local, len);
+    }
     if (reason != NULL) add_assoc_string(&event->value, "reason", (char *)reason);
     event->next = NULL;
     if (endpoint->event_tail != NULL) endpoint->event_tail->next = event;
@@ -381,7 +387,7 @@ static void h3_output_enqueue(h3_connection *connection, const ngtcp2_path *path
     }
     memset(&remote, 0, sizeof(remote));
     memcpy(&remote, path->remote.addr, path->remote.addrlen);
-    if (endpoint->client_migration) {
+    if (endpoint->client_migration || endpoint->local_address_metadata) {
         if (path->local.addr == NULL || path->local.addrlen == 0
             || path->local.addrlen > sizeof(local)) {
             connection->closing = 1;
@@ -1059,15 +1065,17 @@ static void h3_rand(uint8_t *dest, size_t len, const ngtcp2_rand_ctx *ctx)
  * peer-ом, поэтому индексируем его отдельно с исходным UDP tuple и keyed
  * digest: произвольный DCID не должен перезаписать чужой маршрут. */
 static int h3_initial_route_key(h3_endpoint *endpoint, const struct sockaddr_storage *remote,
-                                const uint8_t *cid, size_t cid_len, uint8_t key[32])
+                                const struct sockaddr_storage *local, const uint8_t *cid, size_t cid_len, uint8_t key[32])
 {
-    uint8_t input[sizeof(*remote) + 1 + NGTCP2_MAX_CIDLEN];
+    uint8_t input[sizeof(*remote) + sizeof(*local) + 1 + NGTCP2_MAX_CIDLEN];
+    size_t offset = sizeof(*remote) + sizeof(*local);
     if (cid_len == 0 || cid_len > NGTCP2_MAX_CIDLEN) return -1;
     memcpy(input, remote, sizeof(*remote));
-    input[sizeof(*remote)] = (uint8_t)cid_len;
-    memcpy(input + sizeof(*remote) + 1, cid, cid_len);
+    memcpy(input + sizeof(*remote), local, sizeof(*local));
+    input[offset] = (uint8_t)cid_len;
+    memcpy(input + offset + 1, cid, cid_len);
     return gnutls_hmac_fast(GNUTLS_MAC_SHA256, endpoint->routing_secret, sizeof(endpoint->routing_secret),
-                            input, sizeof(*remote) + 1 + cid_len, key);
+                            input, offset + 1 + cid_len, key);
 }
 
 static h3_connection *h3_find_id(h3_endpoint *endpoint, uint64_t id)
@@ -1711,6 +1719,7 @@ static zend_bool quic_same_ip(const struct sockaddr_storage *a, const struct soc
 static h3_connection *h3_find_connection(h3_endpoint *endpoint,
                                          const struct sockaddr_storage *remote,
                                          socklen_t remote_len,
+                                         const struct sockaddr_storage *local,
                                          const uint8_t *dcid, size_t dcid_len, zend_bool short_header)
 {
     h3_connection *connection;
@@ -1728,7 +1737,7 @@ static h3_connection *h3_find_connection(h3_endpoint *endpoint,
     }
     /* Initial alias никогда не даёт разрешения на rebinding. */
     if (!short_header && endpoint->local_is_server
-        && h3_initial_route_key(endpoint, remote, dcid, dcid_len, key) == 0) {
+        && h3_initial_route_key(endpoint, remote, local, dcid, dcid_len, key) == 0) {
         connection = zend_hash_str_find_ptr(&endpoint->initial_routes, (const char *)key, sizeof(key));
         if (connection != NULL && connection->remote_len == remote_len
             && memcmp(&connection->remote, remote, remote_len) == 0) return connection;
@@ -1768,7 +1777,7 @@ static void h3_discard_connection(h3_endpoint *endpoint, h3_connection *connecti
 
 static int h3_emit_retry(h3_endpoint *endpoint, const ngtcp2_pkt_hd *hd,
                          const struct sockaddr_storage *remote, socklen_t remote_len,
-                         size_t received_len)
+                         const struct sockaddr_storage *local, size_t received_len)
 {
     uint8_t token[NGTCP2_CRYPTO_MAX_RETRY_TOKENLEN];
     uint8_t packet[NGTCP2_MAX_UDP_PAYLOAD_SIZE];
@@ -1789,7 +1798,12 @@ static int h3_emit_retry(h3_endpoint *endpoint, const ngtcp2_pkt_hd *hd,
         &hd->scid, &retry_scid, &hd->dcid, token, (size_t)token_len);
     if (packet_len <= 0 || (size_t)packet_len >= received_len
         || (size_t)packet_len > received_len * 3) return -1;
-    return h3_output_enqueue_datagram(endpoint, 0, remote, packet, (size_t)packet_len);
+    if (h3_output_enqueue_datagram(endpoint, 0, remote, packet, (size_t)packet_len) != 0) return -1;
+    if (endpoint->local_address_metadata) {
+        h3_output *output = endpoint->output_tail;
+        output->local_address_len = h3_format_address(local, output->local_address, sizeof(output->local_address));
+    }
+    return 0;
 }
 
 static int h3_create_connection(h3_endpoint *endpoint, const ngtcp2_pkt_hd *hd,
@@ -1831,7 +1845,7 @@ static int h3_create_connection(h3_endpoint *endpoint, const ngtcp2_pkt_hd *hd,
         connection->server_name = zend_string_copy(server_name);
     }
     if (endpoint->local_is_server) {
-        if (h3_initial_route_key(endpoint, remote, hd->dcid.data, hd->dcid.datalen,
+        if (h3_initial_route_key(endpoint, remote, local, hd->dcid.data, hd->dcid.datalen,
                                  connection->initial_route_key) != 0
             || zend_hash_str_add_ptr(&endpoint->initial_routes, (const char *)connection->initial_route_key,
                     sizeof(connection->initial_route_key), connection) == NULL) goto failed;
@@ -2315,6 +2329,19 @@ PHP_METHOD(Http3Endpoint, receive)
         zend_value_error("HTTP/3 datagram or endpoint address is invalid.");
         RETURN_THROWS();
     }
+    if (endpoint->local_address_metadata) {
+        /* На wildcard listener передаётся конкретный destination, не bind IP. */
+        if ((local.ss_family == AF_INET && (((struct sockaddr_in *)&local)->sin_addr.s_addr == INADDR_ANY
+                || ((struct sockaddr_in *)&local)->sin_addr.s_addr == INADDR_BROADCAST
+                || IN_MULTICAST(ntohl(((struct sockaddr_in *)&local)->sin_addr.s_addr))))
+            || (local.ss_family == AF_INET6 && (IN6_IS_ADDR_UNSPECIFIED(&((struct sockaddr_in6 *)&local)->sin6_addr)
+                || IN6_IS_ADDR_V4MAPPED(&((struct sockaddr_in6 *)&local)->sin6_addr)
+                || IN6_IS_ADDR_MULTICAST(&((struct sockaddr_in6 *)&local)->sin6_addr)
+                || IN6_IS_ADDR_LINKLOCAL(&((struct sockaddr_in6 *)&local)->sin6_addr)))) {
+            zend_value_error("QUIC local path must be a concrete unicast address.");
+            RETURN_THROWS();
+        }
+    }
     rv = ngtcp2_pkt_decode_version_cid(&version_cid,
         (const uint8_t *)ZSTR_VAL(datagram), ZSTR_LEN(datagram), H3_QUIC_MAX_CID);
     if (rv != 0 || version_cid.dcidlen == 0) RETURN_NULL();
@@ -2322,7 +2349,7 @@ PHP_METHOD(Http3Endpoint, receive)
         int owner = quic_worker_cid_owner(endpoint->worker_route_key, version_cid.dcid, version_cid.dcidlen);
         if (owner >= 0 && (size_t)owner != endpoint->worker_id) RETURN_NULL();
     }
-    connection = h3_find_connection(endpoint, &remote, remote_len,
+    connection = h3_find_connection(endpoint, &remote, remote_len, &local,
                                      version_cid.dcid, version_cid.dcidlen,
                                      (((uint8_t)ZSTR_VAL(datagram)[0]) & 0x80) == 0);
     if (connection == NULL) {
@@ -2351,7 +2378,7 @@ PHP_METHOD(Http3Endpoint, receive)
             && connection->pending_local_len == local_len
             && memcmp(&connection->pending_local, &local, local_len) == 0
             && (((uint8_t)ZSTR_VAL(datagram)[0]) & 0x80) == 0)) {
-            if (!(endpoint->raw_mode && (endpoint->allow_rebinding || endpoint->client_migration)))
+            if (!(endpoint->raw_mode && (endpoint->allow_rebinding || endpoint->client_migration || endpoint->local_address_metadata)))
                 h3_close_connection(endpoint, connection, "local_path_changed");
             RETURN_NULL();
         }
@@ -2367,7 +2394,7 @@ PHP_METHOD(Http3Endpoint, receive)
     if (rv == NGTCP2_ERR_RETRY && endpoint->local_is_server) {
         if (ngtcp2_accept(&hd, (const uint8_t *)ZSTR_VAL(datagram), ZSTR_LEN(datagram)) == 0
             && hd.type == NGTCP2_PKT_INITIAL && hd.tokenlen == 0) {
-            h3_emit_retry(endpoint, &hd, &remote, remote_len, ZSTR_LEN(datagram));
+            h3_emit_retry(endpoint, &hd, &remote, remote_len, &local, ZSTR_LEN(datagram));
         }
         h3_discard_connection(endpoint, connection);
         RETURN_NULL();
@@ -3471,6 +3498,12 @@ PHP_METHOD(QuicEndpoint, routePacket)
     RETURN_LONG(worker);
 }
 
+PHP_METHOD(QuicEndpoint, supportsLocalAddressMetadata)
+{
+    ZEND_PARSE_PARAMETERS_NONE();
+    RETURN_TRUE;
+}
+
 PHP_METHOD(QuicEndpoint, supportsPeerIpMigration)
 {
     ZEND_PARSE_PARAMETERS_NONE();
@@ -3980,6 +4013,12 @@ PHP_METHOD(Http3Endpoint, __construct)
         }
         if (!h3_read_limit(options, "client_migration", sizeof("client_migration") - 1,
                            &endpoint->client_migration, 0, 0, 1)) goto failed;
+        if (!h3_read_limit(options, "local_address_metadata", sizeof("local_address_metadata") - 1,
+                           &endpoint->local_address_metadata, 0, 0, 1)) goto failed;
+        if (client_mode && endpoint->local_address_metadata) {
+            zend_value_error("local_address_metadata requires raw QUIC server mode.");
+            goto failed;
+        }
         if (!client_mode && endpoint->client_migration) {
             zend_value_error("client_migration requires raw QUIC client mode.");
             goto failed;
@@ -4178,6 +4217,7 @@ static const zend_function_entry quic_endpoint_methods[] = {
     PHP_ME(QuicEndpoint, getPathMaxUdpPayloadSize, arginfo_h3_close, ZEND_ACC_PUBLIC)
     PHP_ME(QuicEndpoint, supportsRebinding, arginfo_h3_none, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_ME(QuicEndpoint, supportsPeerIpMigration, arginfo_h3_none, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+    PHP_ME(QuicEndpoint, supportsLocalAddressMetadata, arginfo_h3_none, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_ME(QuicEndpoint, routePacket, arginfo_quic_route_packet, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_ME(QuicEndpoint, configurePmtuSocket, arginfo_quic_udp_socket, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_ME(QuicEndpoint, markBrokerSocketCloseOnExec, arginfo_quic_udp_socket, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
