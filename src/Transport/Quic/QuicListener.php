@@ -62,7 +62,13 @@ final class QuicListener
         if (!is_string($local) || $local === '') {
             throw new RuntimeException('Unable to determine bound QUIC address.');
         }
-        $this->engine = new QuicServerEngine(self::options($server, $ssl));
+        $options = self::options($server, $ssl);
+        $pmtuSocket = ($options['pmtu_socket'] ?? 0) === 1;
+        unset($options['pmtu_socket']);
+        if ($pmtuSocket) {
+            QuicEndpoint::configurePmtuSocket($socket);
+        }
+        $this->engine = new QuicServerEngine($options);
         $this->runtime = new DatagramTransportRuntime(
             $this->engine,
             $loop,
@@ -76,6 +82,7 @@ final class QuicListener
                 ConnectionInterface::$statistics['bytes_written'] += $bytes;
             },
             fn (Throwable $error) => $this->reportError($error),
+            sender: $pmtuSocket ? QuicEndpoint::sendUdpPacket(...) : null,
         );
         $this->engine->onProgress = function (): void {
             $this->runtime->flushOutput();
@@ -150,6 +157,15 @@ final class QuicListener
             throw new InvalidArgumentException('ssl.alpn_protocols must match quic.alpn for a raw QUIC listener.');
         }
         // Новые параметры не подставляем автоматически для старых ABI.
+        if (array_key_exists('pmtu_socket', $options)) {
+            $policy = $options['pmtu_socket'];
+            if (!is_int($policy) || ($policy !== 0 && $policy !== 1)) {
+                throw new InvalidArgumentException('Invalid QUIC pmtu_socket option.');
+            }
+            if ($policy === 1) {
+                QuicUdpSocket::requireSupport();
+            }
+        }
         $pathLimits = [
             'max_tx_udp_payload_size' => [1200, 1452],
             'max_datagram_payload_size' => [1, 1388],
@@ -197,7 +213,7 @@ final class QuicListener
         }
         $options['max_half_open_connections'] = $halfOpen;
         foreach (array_keys($options) as $key) {
-            if ($key !== 'alpn' && $key !== 'max_half_open_connections' && !isset($limits[$key]) && !isset($pathLimits[$key])) {
+            if ($key !== 'alpn' && $key !== 'max_half_open_connections' && !isset($limits[$key]) && !isset($pathLimits[$key]) && $key !== 'pmtu_socket') {
                 throw new InvalidArgumentException("Unknown QUIC option {$key}.");
             }
         }

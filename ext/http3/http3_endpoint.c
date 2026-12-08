@@ -9,6 +9,7 @@
 #endif
 
 #include "php.h"
+#include "main/php_streams.h"
 #include "php_localzet_http3.h"
 #include "Zend/zend_exceptions.h"
 #include "ext/spl/spl_exceptions.h"
@@ -1888,6 +1889,16 @@ ZEND_BEGIN_ARG_INFO_EX(arginfo_quic_datagram, 0, 0, 2)
     ZEND_ARG_TYPE_INFO(0, data, IS_STRING, 0)
 ZEND_END_ARG_INFO()
 
+ZEND_BEGIN_ARG_INFO_EX(arginfo_quic_udp_socket, 0, 0, 1)
+    ZEND_ARG_INFO(0, socket)
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_quic_udp_send, 0, 0, 3)
+    ZEND_ARG_INFO(0, socket)
+    ZEND_ARG_TYPE_INFO(0, address, IS_STRING, 0)
+    ZEND_ARG_TYPE_INFO(0, data, IS_STRING, 0)
+ZEND_END_ARG_INFO()
+
 ZEND_BEGIN_ARG_INFO_EX(arginfo_quic_tracked_datagram, 0, 0, 3)
     ZEND_ARG_TYPE_INFO(0, connectionId, IS_LONG, 0)
     ZEND_ARG_TYPE_INFO(0, data, IS_STRING, 0)
@@ -2487,6 +2498,94 @@ static size_t quic_max_datagram_size(h3_connection *connection)
 }
 
 /* Возвращаем именно оценку UDP payload текущего пути, не IP MTU. */
+/* Заимствуем descriptor PHP stream только на время системного вызова.
+ * Не закрываем его и не меняем владельца ресурса. */
+static int quic_udp_fd(zval *resource, int *fd, int *family)
+{
+    php_stream *stream;
+    struct sockaddr_storage local;
+    socklen_t local_len = sizeof(local), type_len = sizeof(int);
+    int type = 0;
+    php_stream_from_zval_no_verify(stream, resource);
+    if (stream == NULL || php_stream_cast(stream, PHP_STREAM_AS_SOCKETD, (void **)fd, 0) != SUCCESS
+        || getsockname(*fd, (struct sockaddr *)&local, &local_len) != 0
+        || getsockopt(*fd, SOL_SOCKET, SO_TYPE, &type, &type_len) != 0
+        || type != SOCK_DGRAM || (local.ss_family != AF_INET && local.ss_family != AF_INET6)) {
+        zend_throw_exception(spl_ce_LogicException, "Expected an IPv4 or IPv6 UDP stream.", 0);
+        return -1;
+    }
+    *family = local.ss_family;
+    return 0;
+}
+
+/* Linux PROBE: запрещаем локальную IP-фрагментацию, но оставляем
+ * размер проб под управлением ngtcp2, а не кэша ICMP в ядре. */
+PHP_METHOD(QuicEndpoint, configurePmtuSocket)
+{
+    zval *resource;
+    int fd, family;
+    ZEND_PARSE_PARAMETERS_START(1, 1)
+        Z_PARAM_RESOURCE(resource)
+    ZEND_PARSE_PARAMETERS_END();
+    if (quic_udp_fd(resource, &fd, &family) != 0) RETURN_THROWS();
+#if defined(__linux__) && defined(IP_MTU_DISCOVER) && defined(IP_PMTUDISC_PROBE) && defined(IPV6_MTU_DISCOVER) && defined(IPV6_PMTUDISC_PROBE)
+    {
+        int level = family == AF_INET ? IPPROTO_IP : IPPROTO_IPV6;
+        int option = family == AF_INET ? IP_MTU_DISCOVER : IPV6_MTU_DISCOVER;
+        int value = family == AF_INET ? IP_PMTUDISC_PROBE : IPV6_PMTUDISC_PROBE;
+        int actual = -1;
+        socklen_t len = sizeof(actual);
+        if (setsockopt(fd, level, option, &value, sizeof(value)) != 0
+            || getsockopt(fd, level, option, &actual, &len) != 0 || actual != value) {
+            zend_throw_exception(spl_ce_RuntimeException, "Unable to enable UDP PMTU probe socket policy.", 0);
+            RETURN_THROWS();
+        }
+    }
+#else
+    zend_throw_exception(spl_ce_RuntimeException, "UDP PMTU probe socket policy is unavailable on this platform.", 0);
+    RETURN_THROWS();
+#endif
+}
+
+/* null: временно недоступна запись; false: пакет слишком велик, его
+ * следует отбросить и позволить QUIC обнаружить потерю по таймеру.
+ * Не считаем такой пакет успешно записанным и не повторяем его в UDP FIFO. */
+PHP_METHOD(QuicEndpoint, sendUdpPacket)
+{
+    zval *resource;
+    zend_string *address, *data;
+    struct sockaddr_storage remote;
+    socklen_t remote_len;
+    int fd, family;
+    ssize_t sent;
+    ZEND_PARSE_PARAMETERS_START(3, 3)
+        Z_PARAM_RESOURCE(resource)
+        Z_PARAM_STR(address)
+        Z_PARAM_STR(data)
+    ZEND_PARSE_PARAMETERS_END();
+    if (quic_udp_fd(resource, &fd, &family) != 0) RETURN_THROWS();
+    if (ZSTR_LEN(data) > H3_MAX_DATAGRAM_BYTES
+        || h3_parse_address(ZSTR_VAL(address), ZSTR_LEN(address), &remote, &remote_len) != 0
+        || remote.ss_family != family) {
+        zend_value_error("Invalid UDP packet or destination address.");
+        RETURN_THROWS();
+    }
+    sent = sendto(fd, ZSTR_VAL(data), ZSTR_LEN(data), MSG_DONTWAIT,
+                  (struct sockaddr *)&remote, remote_len);
+    if (sent < 0) {
+        int error = errno;
+        if (error == EAGAIN || error == EWOULDBLOCK || error == EINTR) RETURN_NULL();
+        if (error == EMSGSIZE) RETURN_FALSE;
+        zend_throw_exception_ex(spl_ce_RuntimeException, error, "UDP sendto failed (errno %d).", error);
+        RETURN_THROWS();
+    }
+    if ((size_t)sent != ZSTR_LEN(data)) {
+        zend_throw_exception(spl_ce_RuntimeException, "Partial UDP packet write.", 0);
+        RETURN_THROWS();
+    }
+    RETURN_LONG((zend_long)sent);
+}
+
 PHP_METHOD(QuicEndpoint, getPathMaxUdpPayloadSize)
 {
     zend_long connection_id;
@@ -3145,6 +3244,8 @@ static const zend_function_entry quic_endpoint_methods[] = {
     PHP_ME(QuicEndpoint, connect, arginfo_quic_connect, ZEND_ACC_PUBLIC)
     PHP_ME(QuicEndpoint, getMaxDatagramSize, arginfo_h3_close, ZEND_ACC_PUBLIC)
     PHP_ME(QuicEndpoint, getPathMaxUdpPayloadSize, arginfo_h3_close, ZEND_ACC_PUBLIC)
+    PHP_ME(QuicEndpoint, configurePmtuSocket, arginfo_quic_udp_socket, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+    PHP_ME(QuicEndpoint, sendUdpPacket, arginfo_quic_udp_send, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_ME(QuicEndpoint, sendDatagram, arginfo_quic_datagram, ZEND_ACC_PUBLIC)
     PHP_ME(QuicEndpoint, sendTrackedDatagram, arginfo_quic_tracked_datagram, ZEND_ACC_PUBLIC)
     PHP_ME(QuicEndpoint, openStream, arginfo_quic_open, ZEND_ACC_PUBLIC)

@@ -89,6 +89,16 @@ final class QuicEndpoint
     }
 
     /** Консервативный предел payload; 0 означает отсутствие поддержки. */
+    /** @param resource $socket */
+    public static function configurePmtuSocket($socket): void
+    {
+    }
+
+    /** @param resource $socket */
+    public static function sendUdpPacket($socket, string $address, string $data): int|false|null
+    {
+    }
+
     public function getPathMaxUdpPayloadSize(int $connectionId): int
     {
     }

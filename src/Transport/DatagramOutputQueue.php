@@ -83,6 +83,17 @@ final class DatagramOutputQueue
         $this->bytes -= $written;
     }
 
+    /** Удаляет пакет, который транспорт явно признал непригодным к отправке. */
+    public function discard(): void
+    {
+        $packet = $this->peek();
+        if ($packet === null) {
+            throw new LogicException('Cannot discard an empty datagram queue.');
+        }
+        $this->packets->dequeue();
+        $this->bytes -= strlen($packet['datagram']);
+    }
+
     public function getByteCount(): int
     {
         return $this->bytes;
