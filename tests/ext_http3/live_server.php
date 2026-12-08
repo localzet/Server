@@ -90,6 +90,24 @@ $handleRequest = static function (HttpRequestInterface $request, \localzet\Serve
         );
         return;
     }
+    if ($request->getPath() === '/response-headers') {
+        $request->respond(200, [
+            'X-Trace-Alpha' => 'alpha',
+            'X-Trace-Bravo' => 'bravo',
+            'X-Trace-Empty' => [],
+            'X-Trace-Repeat' => ['first', 'second'],
+        ], 'headers-ok');
+        return;
+    }
+    if ($request->getPath() === '/invalid-header-name') {
+        $accepted = $request->respond(200, ["x-invalid\0name" => 'value'], '');
+        file_put_contents(
+            (string)getenv('LOCALZET_TEST_HTTP3_NEGATIVE_FILE'),
+            '/invalid-header-name=' . (int)$accepted . "\n",
+            FILE_APPEND | LOCK_EX,
+        );
+        return;
+    }
     if ($request->getPath() === '/invalid-content-length') {
         $accepted = $request->respond(200, ['content-length' => '2'], 'x');
         file_put_contents(

@@ -414,6 +414,7 @@ static zend_bool h3_header_name_valid(zend_string *name)
     if (ZSTR_LEN(name) == 0) return 0;
     for (i = 0; i < ZSTR_LEN(name); i++) {
         unsigned char ch = (unsigned char)ZSTR_VAL(name)[i];
+        if (ch == 0) return 0;
         if (!(ch >= 'A' && ch <= 'Z') && !(ch >= 'a' && ch <= 'z')
             && !(ch >= '0' && ch <= '9') && strchr("!#$%&'*+-.^_`|~", ch) == NULL) return 0;
     }
@@ -1638,6 +1639,8 @@ PHP_METHOD(Http3Endpoint, submitResponse)
     h3_stream *stream;
     nghttp3_nv *nva;
     size_t nvlen = 1, field_count = 0, total_bytes = 0, index = 1;
+    size_t name_offset = 0;
+    uint8_t *name_storage;
     zend_bool response_cl_seen = 0;
     uint64_t response_cl = 0;
     zend_string *status_value;
@@ -1751,6 +1754,9 @@ PHP_METHOD(Http3Endpoint, submitResponse)
         RETURN_THROWS();
     }
     nva = ecalloc(nvlen, sizeof(*nva));
+    /* nghttp3 копирует поля только при submit_response. Храним нормализованные
+     * имена в одном ограниченном буфере, который живёт до завершения вызова. */
+    name_storage = emalloc(total_bytes > 0 ? total_bytes : 1);
     status_value = strpprintf(0, "%ld", status);
     nva[0].name = (uint8_t *)":status";
     nva[0].namelen = sizeof(":status") - 1;
@@ -1759,55 +1765,33 @@ PHP_METHOD(Http3Endpoint, submitResponse)
     nva[0].flags = NGHTTP3_NV_FLAG_NONE;
     ZEND_HASH_FOREACH_STR_KEY_VAL(headers, key, value) {
         zval *header_value;
-        zend_string *lower = zend_string_init(ZSTR_VAL(key), ZSTR_LEN(key), 0);
-        size_t i;
-        for (i = 0; i < ZSTR_LEN(lower); i++) {
-            unsigned char ch = (unsigned char)ZSTR_VAL(lower)[i];
-            if (ch >= 'A' && ch <= 'Z') ZSTR_VAL(lower)[i] = (char)(ch + ('a' - 'A'));
-            else if (!(ch >= 'a' && ch <= 'z') && !(ch >= '0' && ch <= '9')
-                     && strchr("!#$%&'*+-.^_`|~", ch) == NULL) {
-                zend_string_release(lower);
-                efree(nva);
-                zend_string_release(status_value);
-                zend_value_error("HTTP/3 response header name contains an invalid byte.");
-                RETURN_THROWS();
-            }
-        }
-        if (zend_string_equals_literal(lower, "connection")
-            || zend_string_equals_literal(lower, "proxy-connection")
-            || zend_string_equals_literal(lower, "keep-alive")
-            || zend_string_equals_literal(lower, "transfer-encoding")
-            || zend_string_equals_literal(lower, "upgrade")) {
-            zend_string_release(lower);
-            efree(nva);
-            zend_string_release(status_value);
-            zend_value_error("HTTP/3 response cannot contain connection-specific headers.");
-            RETURN_THROWS();
+        uint8_t *lower;
+        size_t i, name_len = ZSTR_LEN(key);
+        /* Все типы, имена и длины уже проверены первым проходом.
+         * Пустой список не создаёт полей и не занимает место в буфере. */
+        if (Z_TYPE_P(value) == IS_ARRAY && zend_hash_num_elements(Z_ARRVAL_P(value)) == 0)
+            continue;
+        lower = name_storage + name_offset;
+        name_offset += name_len;
+        for (i = 0; i < name_len; i++) {
+            unsigned char ch = (unsigned char)ZSTR_VAL(key)[i];
+            lower[i] = ch >= 'A' && ch <= 'Z' ? (uint8_t)(ch + ('a' - 'A')) : ch;
         }
         if (Z_TYPE_P(value) == IS_STRING) {
-            header_value = value;
-            nva[index].name = (uint8_t *)ZSTR_VAL(lower);
-            nva[index].namelen = ZSTR_LEN(lower);
-            nva[index].value = (uint8_t *)Z_STRVAL_P(header_value);
-            nva[index].valuelen = Z_STRLEN_P(header_value);
+            nva[index].name = lower;
+            nva[index].namelen = name_len;
+            nva[index].value = (uint8_t *)Z_STRVAL_P(value);
+            nva[index].valuelen = Z_STRLEN_P(value);
             nva[index++].flags = NGHTTP3_NV_FLAG_NONE;
         } else {
             ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(value), header_value) {
-                if (Z_TYPE_P(header_value) != IS_STRING) {
-                    zend_string_release(lower);
-                    efree(nva);
-                    zend_string_release(status_value);
-                    zend_value_error("HTTP/3 response header list items must be strings.");
-                    RETURN_THROWS();
-                }
-                nva[index].name = (uint8_t *)ZSTR_VAL(lower);
-                nva[index].namelen = ZSTR_LEN(lower);
+                nva[index].name = lower;
+                nva[index].namelen = name_len;
                 nva[index].value = (uint8_t *)Z_STRVAL_P(header_value);
                 nva[index].valuelen = Z_STRLEN_P(header_value);
                 nva[index++].flags = NGHTTP3_NV_FLAG_NONE;
             } ZEND_HASH_FOREACH_END();
         }
-        zend_string_release(lower);
     } ZEND_HASH_FOREACH_END();
     if (ZSTR_LEN(body) > 0) {
         stream->response_body = emalloc(ZSTR_LEN(body));
@@ -1820,12 +1804,15 @@ PHP_METHOD(Http3Endpoint, submitResponse)
         reader_ptr = &reader;
     }
     rv = nghttp3_conn_submit_response(connection->http, stream->id, nva, nvlen, reader_ptr);
+    efree(name_storage);
     efree(nva);
     zend_string_release(status_value);
     if (rv != 0) {
         if (stream->response_body != NULL) {
             connection->buffered_bytes -= stream->response_len;
             endpoint->total_buffered_bytes -= stream->response_len;
+            stream->buffered_bytes -= stream->response_len;
+            stream->response_offset = 0;
             efree(stream->response_body);
             stream->response_body = NULL;
             stream->response_len = 0;
