@@ -110,7 +110,8 @@ final class QuicListener
      */
     public static function options(Server $server, array $ssl): array
     {
-        if (!class_exists(QuicEndpoint::class) || !method_exists(QuicEndpoint::class, 'getWritableBytes')) {
+        if (!class_exists(QuicEndpoint::class) || !method_exists(QuicEndpoint::class, 'consumeStream')
+            || !method_exists(QuicEndpoint::class, 'getWritableBytes')) {
             throw new RuntimeException('quic:// requires the native QUIC stream extension.');
         }
         if ($server->count !== 1 || $server->reusePort || $server->protocol !== null) {
@@ -121,7 +122,11 @@ final class QuicListener
         }
         $host = parse_url($server->getSocketName(), PHP_URL_HOST);
         $host = is_string($host) ? trim($host, '[]') : '';
-        if (!filter_var($host, FILTER_VALIDATE_IP) || $host === '0.0.0.0' || $host === '::') {
+        // Сравниваем бинарное представление: текстовые формы IPv6 могут
+        // различаться, а адрес привязки при этом остаётся wildcard.
+        $packedHost = filter_var($host, FILTER_VALIDATE_IP) !== false ? inet_pton($host) : false;
+        if ($packedHost === false || $packedHost === str_repeat("\0", strlen($packedHost))
+            || $packedHost === inet_pton('::ffff:0.0.0.0')) {
             throw new InvalidArgumentException('quic:// requires a concrete numeric local IP address.');
         }
         Http3::validateTlsOptions($ssl);
