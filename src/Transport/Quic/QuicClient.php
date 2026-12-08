@@ -94,7 +94,8 @@ final class QuicClient
             throw new InvalidArgumentException('Invalid QUIC client IP address.');
         }
         $this->remoteAddress = (strlen($packed) === 16 ? '[' . $ip . ']' : $ip) . ':' . $port;
-        $allowed = ['alpn', 'ca_file', 'max_streams', 'max_body_bytes', 'max_buffer_bytes', 'idle_timeout_ms', 'max_output_bytes', 'max_datagram_frame_size'];
+        $allowed = ['alpn', 'ca_file', 'max_streams', 'max_body_bytes', 'max_buffer_bytes', 'idle_timeout_ms', 'max_output_bytes', 'max_datagram_frame_size',
+            'max_tx_udp_payload_size', 'max_datagram_payload_size', 'pmtud'];
         foreach (array_keys($options) as $key) {
             if (!in_array($key, $allowed, true)) {
                 throw new InvalidArgumentException("Unknown QUIC client option {$key}.");

@@ -50,8 +50,10 @@
 #define H3_QUIC_MAX_CID 18
 #define H3_QUIC_DATAGRAM_CHUNK 65535
 /* Консервативный лимит raw DATAGRAM: без фрагментации и зависимости от PMTUD. */
-#define QUIC_MAX_DATAGRAM_FRAME_SIZE 1200U
-#define QUIC_MAX_DATAGRAM_PAYLOAD 1100U
+#define QUIC_RAW_MAX_UDP_PAYLOAD 1452U
+#define QUIC_MAX_DATAGRAM_FRAME_SIZE 1452U
+#define QUIC_DEFAULT_DATAGRAM_PAYLOAD 1100U
+#define QUIC_MAX_DATAGRAM_PAYLOAD (QUIC_RAW_MAX_UDP_PAYLOAD - 64U)
 #define QUIC_MAX_DATAGRAM_EVENT_BYTES (1024U * 1024U)
 #define H3_RETRY_TOKEN_TTL_NS (10 * 60 * NGTCP2_SECONDS)
 
@@ -190,6 +192,9 @@ typedef struct _h3_endpoint {
     size_t streaming_receive;
     size_t manual_receive_credit;
     size_t max_datagram_frame_size;
+    size_t max_datagram_payload_size;
+    size_t max_tx_udp_payload_size;
+    size_t pmtud;
     size_t datagram_event_bytes;
     zend_string *raw_alpn;
     zend_object std;
@@ -1611,7 +1616,11 @@ static int h3_create_connection(h3_endpoint *endpoint, const ngtcp2_pkt_hd *hd,
     callbacks.delete_crypto_cipher_ctx = ngtcp2_crypto_delete_crypto_cipher_ctx_cb;
     ngtcp2_settings_default(&settings);
     settings.initial_ts = connection->created_at_ns;
-    settings.max_tx_udp_payload_size = H3_MAX_DATAGRAM_BYTES;
+    settings.max_tx_udp_payload_size = endpoint->raw_mode
+        ? endpoint->max_tx_udp_payload_size : H3_MAX_DATAGRAM_BYTES;
+    if (endpoint->raw_mode) {
+        settings.no_pmtud = !endpoint->pmtud || endpoint->max_tx_udp_payload_size == 1200;
+    }
     if (retried) {
         settings.token = hd->token;
         settings.tokenlen = hd->tokenlen;
@@ -2463,7 +2472,7 @@ PHP_METHOD(Http3Endpoint, submitResponse)
 static size_t quic_max_datagram_size(h3_connection *connection)
 {
     const ngtcp2_transport_params *peer;
-    size_t path_size, size = QUIC_MAX_DATAGRAM_PAYLOAD;
+    size_t path_size, size = connection->endpoint->max_datagram_payload_size;
     if (!connection->connected || connection->closing
         || !connection->endpoint->max_datagram_frame_size) return 0;
     peer = ngtcp2_conn_get_remote_transport_params(connection->quic);
@@ -2475,6 +2484,28 @@ static size_t quic_max_datagram_size(h3_connection *connection)
     if (path_size <= 64) return 0;
     if (path_size - 64 < size) size = path_size - 64;
     return size;
+}
+
+/* Возвращаем именно оценку UDP payload текущего пути, не IP MTU. */
+PHP_METHOD(QuicEndpoint, getPathMaxUdpPayloadSize)
+{
+    zend_long connection_id;
+    h3_endpoint *endpoint = Z_H3_ENDPOINT_P(ZEND_THIS);
+    h3_connection *connection = endpoint->connections;
+    size_t size;
+    const ngtcp2_transport_params *peer;
+    ZEND_PARSE_PARAMETERS_START(1, 1)
+        Z_PARAM_LONG(connection_id)
+    ZEND_PARSE_PARAMETERS_END();
+    if (connection_id <= 0) RETURN_LONG(0);
+    while (connection != NULL && connection->id != (uint64_t)connection_id) connection = connection->next;
+    if (connection == NULL || !connection->connected || connection->closing) RETURN_LONG(0);
+    size = ngtcp2_conn_get_path_max_tx_udp_payload_size(connection->quic);
+    peer = ngtcp2_conn_get_remote_transport_params(connection->quic);
+    if (peer != NULL && peer->max_udp_payload_size < size)
+        size = (size_t)peer->max_udp_payload_size;
+    if (endpoint->max_tx_udp_payload_size < size) size = endpoint->max_tx_udp_payload_size;
+    RETURN_LONG((zend_long)size);
 }
 
 PHP_METHOD(QuicEndpoint, getMaxDatagramSize)
@@ -2952,6 +2983,12 @@ PHP_METHOD(Http3Endpoint, __construct)
         if (!h3_read_limit(options, "client", sizeof("client") - 1, &client_mode, 0, 0, 1)) goto failed;
         if (!h3_read_limit(options, "max_datagram_frame_size", sizeof("max_datagram_frame_size") - 1,
                            &endpoint->max_datagram_frame_size, 0, 0, QUIC_MAX_DATAGRAM_FRAME_SIZE)) goto failed;
+        if (!h3_read_limit(options, "max_tx_udp_payload_size", sizeof("max_tx_udp_payload_size") - 1,
+                           &endpoint->max_tx_udp_payload_size, QUIC_RAW_MAX_UDP_PAYLOAD, 1200, QUIC_RAW_MAX_UDP_PAYLOAD)
+            || !h3_read_limit(options, "max_datagram_payload_size", sizeof("max_datagram_payload_size") - 1,
+                              &endpoint->max_datagram_payload_size, QUIC_DEFAULT_DATAGRAM_PAYLOAD, 1, QUIC_MAX_DATAGRAM_PAYLOAD)
+            || !h3_read_limit(options, "pmtud", sizeof("pmtud") - 1,
+                              &endpoint->pmtud, 1, 0, 1)) goto failed;
         if (!h3_read_limit(options, "streaming_receive", sizeof("streaming_receive") - 1,
                            &endpoint->streaming_receive, 0, 0, 1)) goto failed;
         if (!h3_read_limit(options, "manual_receive_credit", sizeof("manual_receive_credit") - 1,
@@ -3004,6 +3041,9 @@ PHP_METHOD(Http3Endpoint, __construct)
         goto failed;
     }
     endpoint->idle_timeout_ms = (uint64_t)idle_timeout_ms;
+    /* Не генерируем пакет, заведомо превышающий весь output budget. */
+    if (endpoint->raw_mode && endpoint->max_tx_udp_payload_size > endpoint->max_output_bytes)
+        endpoint->max_tx_udp_payload_size = endpoint->max_output_bytes;
 
     if (gnutls_rnd(GNUTLS_RND_RANDOM, endpoint->reset_secret, sizeof(endpoint->reset_secret)) != 0) {
         zend_throw_exception(spl_ce_RuntimeException, "Unable to initialize HTTP/3 reset-token secret.", 0);
@@ -3104,6 +3144,7 @@ static const zend_function_entry quic_endpoint_methods[] = {
     PHP_ME(Http3Endpoint, closeConnection, arginfo_h3_close, ZEND_ACC_PUBLIC)
     PHP_ME(QuicEndpoint, connect, arginfo_quic_connect, ZEND_ACC_PUBLIC)
     PHP_ME(QuicEndpoint, getMaxDatagramSize, arginfo_h3_close, ZEND_ACC_PUBLIC)
+    PHP_ME(QuicEndpoint, getPathMaxUdpPayloadSize, arginfo_h3_close, ZEND_ACC_PUBLIC)
     PHP_ME(QuicEndpoint, sendDatagram, arginfo_quic_datagram, ZEND_ACC_PUBLIC)
     PHP_ME(QuicEndpoint, sendTrackedDatagram, arginfo_quic_tracked_datagram, ZEND_ACC_PUBLIC)
     PHP_ME(QuicEndpoint, openStream, arginfo_quic_open, ZEND_ACC_PUBLIC)

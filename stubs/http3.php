@@ -89,6 +89,10 @@ final class QuicEndpoint
     }
 
     /** Консервативный предел payload; 0 означает отсутствие поддержки. */
+    public function getPathMaxUdpPayloadSize(int $connectionId): int
+    {
+    }
+
     public function getMaxDatagramSize(int $connectionId): int
     {
     }

@@ -38,7 +38,7 @@ use Throwable;
  * Общий QUIC-движок с объектами соединений и потоков.
  * Сокет и event loop остаются во владении внешнего пакетного runtime.
  */
-abstract class QuicEngine implements PacketEngineInterface, QuicStreamEngine, QuicDatagramEngine, QuicDatagramFeedbackEngine
+abstract class QuicEngine implements PacketEngineInterface, QuicStreamEngine, QuicDatagramEngine, QuicDatagramFeedbackEngine, QuicPathEngine
 {
     /** @var array<int,QuicConnection> */
     private array $connections = [];
@@ -65,6 +65,11 @@ abstract class QuicEngine implements PacketEngineInterface, QuicStreamEngine, Qu
             && (!method_exists(QuicEndpoint::class, 'sendDatagram')
                 || !method_exists(QuicEndpoint::class, 'getMaxDatagramSize'))) {
             throw new LogicException('The native QUIC DATAGRAM extension is required.');
+        }
+        if (!method_exists(QuicEndpoint::class, 'getPathMaxUdpPayloadSize')
+            && (isset($options['max_tx_udp_payload_size']) || isset($options['max_datagram_payload_size'])
+                || isset($options['pmtud']) || ($options['max_datagram_frame_size'] ?? 0) > 1200)) {
+            throw new LogicException('Native QUIC path MTU options require a compatible extension.');
         }
         $this->endpoint = new QuicEndpoint(array_replace($options, [
             'client' => $localIsServer ? 0 : 1,
@@ -101,6 +106,12 @@ abstract class QuicEngine implements PacketEngineInterface, QuicStreamEngine, Qu
     public function native(): QuicEndpoint
     {
         return $this->endpoint;
+    }
+
+    public function getPathMaxUdpPayloadSize(int $connectionId): int
+    {
+        return method_exists($this->endpoint, 'getPathMaxUdpPayloadSize')
+            ? $this->endpoint->getPathMaxUdpPayloadSize($connectionId) : 0;
     }
 
     public function getMaxDatagramSize(int $connectionId): int

@@ -149,6 +149,23 @@ final class QuicListener
         if (isset($ssl['alpn_protocols']) && $ssl['alpn_protocols'] !== $alpn) {
             throw new InvalidArgumentException('ssl.alpn_protocols must match quic.alpn for a raw QUIC listener.');
         }
+        // Новые параметры не подставляем автоматически для старых ABI.
+        $pathLimits = [
+            'max_tx_udp_payload_size' => [1200, 1452],
+            'max_datagram_payload_size' => [1, 1388],
+            'pmtud' => [0, 1],
+        ];
+        foreach ($pathLimits as $name => [$min, $max]) {
+            if (array_key_exists($name, $options)) {
+                if (!method_exists(QuicEndpoint::class, 'getPathMaxUdpPayloadSize')) {
+                    throw new RuntimeException('quic:// path MTU options require a compatible native extension.');
+                }
+                $value = $options[$name];
+                if (!is_int($value) || $value < $min || $value > $max) {
+                    throw new InvalidArgumentException("Invalid QUIC limit {$name}.");
+                }
+            }
+        }
         $limits = [
             'max_connections' => [1, 8192, $server->maxConnections > 0 ? $server->maxConnections : 1024],
             'max_streams' => [1, 10000, 100],
@@ -156,7 +173,7 @@ final class QuicListener
             'max_buffer_bytes' => [1024, 128 * 1024 * 1024, 8 * 1024 * 1024],
             'idle_timeout_ms' => [1000, 86400000, $server->idleTimeout > 0 ? (int)($server->idleTimeout * 1000) : 30000],
             'max_output_bytes' => [1200, 1024 * 1024, 1024 * 1024],
-            'max_datagram_frame_size' => [0, 1200, 0],
+            'max_datagram_frame_size' => [0, 1452, 0],
         ];
         foreach ($limits as $name => [$min, $max, $default]) {
             $value = $options[$name] ?? $default;
@@ -170,13 +187,17 @@ final class QuicListener
                 || !method_exists(QuicEndpoint::class, 'getMaxDatagramSize'))) {
             throw new RuntimeException('quic:// DATAGRAM requires a compatible native extension.');
         }
+        if ($options['max_datagram_frame_size'] > 1200
+            && !method_exists(QuicEndpoint::class, 'getPathMaxUdpPayloadSize')) {
+            throw new RuntimeException('quic:// larger DATAGRAM frames require a compatible native extension.');
+        }
         $halfOpen = $options['max_half_open_connections'] ?? min(128, $options['max_connections']);
         if (!is_int($halfOpen) || $halfOpen < 1 || $halfOpen > $options['max_connections']) {
             throw new InvalidArgumentException('Invalid QUIC max_half_open_connections.');
         }
         $options['max_half_open_connections'] = $halfOpen;
         foreach (array_keys($options) as $key) {
-            if ($key !== 'alpn' && $key !== 'max_half_open_connections' && !isset($limits[$key])) {
+            if ($key !== 'alpn' && $key !== 'max_half_open_connections' && !isset($limits[$key]) && !isset($pathLimits[$key])) {
                 throw new InvalidArgumentException("Unknown QUIC option {$key}.");
             }
         }
