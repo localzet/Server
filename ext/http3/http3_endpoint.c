@@ -200,6 +200,9 @@ typedef struct _h3_endpoint {
     uint8_t reset_secret[32];
     uint8_t retry_secret[32];
     uint8_t routing_secret[32];
+    uint8_t worker_route_key[32];
+    size_t worker_id;
+    zend_bool worker_routing;
     uint64_t next_connection_id;
     zend_bool initialized;
     zend_bool draining;
@@ -1071,13 +1074,75 @@ static h3_connection *h3_find_id(h3_endpoint *endpoint, uint64_t id)
     return zend_hash_index_find_ptr(&endpoint->id_routes, (zend_ulong)id);
 }
 
+/* Формат CID v1 (18 байт): worker BE16, случайные 8 байт, HMAC tag 8 байт.
+ * Маркер маршрутизации не аутентифицирует QUIC пакет и не заменяет AEAD.
+ * Раздельные домены HMAC для выданных CID и первоначального выбора worker. */
+static int quic_worker_cid_tag(const uint8_t key[32], const uint8_t *cid, uint8_t digest[32])
+{
+    uint8_t input[11];
+    input[0] = 1;
+    memcpy(input + 1, cid, 10);
+    return gnutls_hmac_fast(GNUTLS_MAC_SHA256, key, 32, input, sizeof(input), digest);
+}
+
+static int quic_worker_cid_owner(const uint8_t key[32], const uint8_t *cid, size_t cidlen)
+{
+    uint8_t digest[32];
+    if (cidlen != H3_QUIC_MAX_CID || quic_worker_cid_tag(key, cid, digest) != 0
+        || gnutls_memcmp(cid + 10, digest, 8) != 0) return -1;
+    return ((int)cid[0] << 8) | cid[1];
+}
+
+static int quic_generate_local_cid(h3_endpoint *endpoint, ngtcp2_cid *cid, size_t cidlen)
+{
+    uint8_t digest[32];
+    cid->datalen = cidlen;
+    if (!endpoint->worker_routing)
+        return gnutls_rnd(GNUTLS_RND_RANDOM, cid->data, cidlen);
+    if (cidlen != H3_QUIC_MAX_CID) return -1;
+    cid->data[0] = (uint8_t)(endpoint->worker_id >> 8);
+    cid->data[1] = (uint8_t)endpoint->worker_id;
+    if (gnutls_rnd(GNUTLS_RND_RANDOM, cid->data + 2, 8) != 0
+        || quic_worker_cid_tag(endpoint->worker_route_key, cid->data, digest) != 0) return -1;
+    memcpy(cid->data + 10, digest, 8);
+    return 0;
+}
+
+/* Initial без выданного CID стабильно распределяем по DCID, независимо
+ * от NAT tuple. Только корректный v1 Initial может создать новый маршрут. */
+static int quic_packet_worker(const uint8_t *packet, size_t len, const uint8_t key[32], size_t count)
+{
+    ngtcp2_version_cid vc;
+    ngtcp2_pkt_hd hd;
+    uint8_t input[1 + NGTCP2_MAX_CIDLEN], digest[32];
+    uint32_t hash;
+    int owner;
+    zend_bool short_header;
+    if (len == 0 || len > H3_MAX_DATAGRAM_BYTES
+        || ngtcp2_pkt_decode_version_cid(&vc, packet, len, H3_QUIC_MAX_CID) != 0
+        || vc.dcidlen == 0 || vc.dcidlen > NGTCP2_MAX_CIDLEN) return -1;
+    short_header = (packet[0] & 0x80) == 0;
+    if (!short_header && vc.version != NGTCP2_PROTO_VER_V1) return -1;
+    owner = quic_worker_cid_owner(key, vc.dcid, vc.dcidlen);
+    if (owner >= 0) return (size_t)owner < count ? owner : -1;
+    if (short_header || len < H3_MIN_INITIAL_DATAGRAM_BYTES
+        || ngtcp2_accept(&hd, packet, len) != 0 || hd.type != NGTCP2_PKT_INITIAL
+        || hd.tokenlen != 0) return -1;
+    input[0] = 2;
+    memcpy(input + 1, vc.dcid, vc.dcidlen);
+    if (gnutls_hmac_fast(GNUTLS_MAC_SHA256, key, 32, input, vc.dcidlen + 1, digest) != 0) return -1;
+    hash = ((uint32_t)digest[0] << 24) | ((uint32_t)digest[1] << 16)
+        | ((uint32_t)digest[2] << 8) | digest[3];
+    return (int)(hash % count);
+}
+
 static int h3_register_cid(h3_connection *connection, ngtcp2_cid *cid, size_t cidlen)
 {
     unsigned int attempt;
     if (cidlen == 0 || cidlen > sizeof(cid->data) || connection->cid_count >= 8) return -1;
     cid->datalen = cidlen;
     for (attempt = 0; attempt < 4; attempt++) {
-        if (gnutls_rnd(GNUTLS_RND_RANDOM, cid->data, cidlen) != 0) return -1;
+        if (quic_generate_local_cid(connection->endpoint, cid, cidlen) != 0) return -1;
         if (zend_hash_str_add_ptr(&connection->endpoint->cid_routes,
                 (const char *)cid->data, cidlen, connection) != NULL) {
             connection->cids[connection->cid_count++] = *cid;
@@ -1701,7 +1766,7 @@ static int h3_emit_retry(h3_endpoint *endpoint, const ngtcp2_pkt_hd *hd,
     ngtcp2_ssize packet_len;
     memset(&retry_scid, 0, sizeof(retry_scid));
     retry_scid.datalen = H3_QUIC_MAX_CID;
-    if (gnutls_rnd(GNUTLS_RND_RANDOM, retry_scid.data, retry_scid.datalen) != 0) {
+    if (quic_generate_local_cid(endpoint, &retry_scid, H3_QUIC_MAX_CID) != 0) {
         atomic_store(&h3_random_failed, 1);
         return -1;
     }
@@ -1987,6 +2052,7 @@ static void h3_endpoint_free_object(zend_object *obj)
     memset(endpoint->reset_secret, 0, sizeof(endpoint->reset_secret));
     memset(endpoint->retry_secret, 0, sizeof(endpoint->retry_secret));
     memset(endpoint->routing_secret, 0, sizeof(endpoint->routing_secret));
+    memset(endpoint->worker_route_key, 0, sizeof(endpoint->worker_route_key));
     zend_object_std_dtor(&endpoint->std);
 }
 
@@ -2049,6 +2115,12 @@ ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_h3_close, 0, 0, 1)
     ZEND_ARG_TYPE_INFO(0, connectionId, IS_LONG, 0)
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_quic_route_packet, 0, 0, 3)
+    ZEND_ARG_TYPE_INFO(0, datagram, IS_STRING, 0)
+    ZEND_ARG_TYPE_INFO(0, key, IS_STRING, 0)
+    ZEND_ARG_TYPE_INFO(0, workerCount, IS_LONG, 0)
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_quic_migrate, 0, 0, 2)
@@ -2225,6 +2297,10 @@ PHP_METHOD(Http3Endpoint, receive)
     rv = ngtcp2_pkt_decode_version_cid(&version_cid,
         (const uint8_t *)ZSTR_VAL(datagram), ZSTR_LEN(datagram), H3_QUIC_MAX_CID);
     if (rv != 0 || version_cid.dcidlen == 0) RETURN_NULL();
+    if (endpoint->worker_routing) {
+        int owner = quic_worker_cid_owner(endpoint->worker_route_key, version_cid.dcid, version_cid.dcidlen);
+        if (owner >= 0 && (size_t)owner != endpoint->worker_id) RETURN_NULL();
+    }
     connection = h3_find_connection(endpoint, &remote, remote_len,
                                      version_cid.dcid, version_cid.dcidlen,
                                      (((uint8_t)ZSTR_VAL(datagram)[0]) & 0x80) == 0);
@@ -3037,6 +3113,26 @@ PHP_METHOD(QuicEndpoint, migrateLocalAddress)
     RETURN_TRUE;
 }
 
+PHP_METHOD(QuicEndpoint, routePacket)
+{
+    zend_string *datagram, *key;
+    zend_long count;
+    int worker;
+    ZEND_PARSE_PARAMETERS_START(3, 3)
+        Z_PARAM_STR(datagram)
+        Z_PARAM_STR(key)
+        Z_PARAM_LONG(count)
+    ZEND_PARSE_PARAMETERS_END();
+    if (ZSTR_LEN(key) != 32 || count < 1 || count > 65536) {
+        zend_value_error("QUIC routing requires a 32-byte key and 1..65536 workers.");
+        RETURN_THROWS();
+    }
+    worker = quic_packet_worker((const uint8_t *)ZSTR_VAL(datagram), ZSTR_LEN(datagram),
+                                (const uint8_t *)ZSTR_VAL(key), (size_t)count);
+    if (worker < 0) RETURN_NULL();
+    RETURN_LONG(worker);
+}
+
 PHP_METHOD(QuicEndpoint, supportsPeerIpMigration)
 {
     ZEND_PARSE_PARAMETERS_NONE();
@@ -3521,6 +3617,7 @@ PHP_METHOD(Http3Endpoint, __construct)
     zend_string *raw_alpn = NULL;
     zend_string *ca_file = NULL;
     size_t client_mode = 0;
+    zval *worker_key, *worker_id;
     size_t idle_timeout_ms;
     int rv;
 
@@ -3575,6 +3672,20 @@ PHP_METHOD(Http3Endpoint, __construct)
             zend_value_error("QUIC ALPN must be 1..255 bytes and must not identify HTTP/3.");
             goto failed;
         }
+    }
+
+    worker_key = zend_hash_str_find(options, "worker_route_key", sizeof("worker_route_key") - 1);
+    worker_id = zend_hash_str_find(options, "worker_id", sizeof("worker_id") - 1);
+    if (worker_key != NULL || worker_id != NULL) {
+        if (!endpoint->raw_mode || client_mode || worker_key == NULL || worker_id == NULL
+            || Z_TYPE_P(worker_key) != IS_STRING || Z_STRLEN_P(worker_key) != 32
+            || Z_TYPE_P(worker_id) != IS_LONG || Z_LVAL_P(worker_id) < 0 || Z_LVAL_P(worker_id) > 65535) {
+            zend_value_error("QUIC worker routing requires a raw server, 32-byte key and worker_id 0..65535.");
+            goto failed;
+        }
+        memcpy(endpoint->worker_route_key, Z_STRVAL_P(worker_key), 32);
+        endpoint->worker_id = (size_t)Z_LVAL_P(worker_id);
+        endpoint->worker_routing = 1;
     }
 
     endpoint->local_is_server = !client_mode;
@@ -3690,6 +3801,8 @@ failed:
     if (certificate != NULL) zend_string_release(certificate);
     if (private_key != NULL) zend_string_release(private_key);
     if (password != NULL) h3_string_wipe_release(password);
+    memset(endpoint->worker_route_key, 0, sizeof(endpoint->worker_route_key));
+    endpoint->worker_routing = 0;
     RETURN_THROWS();
 }
 
@@ -3727,6 +3840,7 @@ static const zend_function_entry quic_endpoint_methods[] = {
     PHP_ME(QuicEndpoint, getPathMaxUdpPayloadSize, arginfo_h3_close, ZEND_ACC_PUBLIC)
     PHP_ME(QuicEndpoint, supportsRebinding, arginfo_h3_none, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_ME(QuicEndpoint, supportsPeerIpMigration, arginfo_h3_none, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+    PHP_ME(QuicEndpoint, routePacket, arginfo_quic_route_packet, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_ME(QuicEndpoint, configurePmtuSocket, arginfo_quic_udp_socket, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_ME(QuicEndpoint, sendUdpPacket, arginfo_quic_udp_send, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_ME(QuicEndpoint, receiveUdpPacket, arginfo_quic_udp_socket, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
