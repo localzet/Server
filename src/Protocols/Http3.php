@@ -17,6 +17,8 @@ use localzet\Server;
 use localzet\Timer;
 use localzet\Server\Connection\ConnectionInterface;
 use localzet\Server\Connection\Http3Connection;
+use localzet\Server\Transport\DatagramOutputQueue;
+use localzet\Server\Transport\DatagramSocketIo;
 use Localzet\Server\Native\Http3Endpoint;
 use RuntimeException;
 use Throwable;
@@ -24,10 +26,9 @@ use Throwable;
 /** Coordinates HTTP/3 datagrams, endpoint events, and listener lifecycle. */
 final class Http3
 {
-    private const MAX_DATAGRAM_BYTES = 65535;
     private const MAX_OUTPUT_QUEUE_BYTES = 1024 * 1024;
 
-    /** @var array<int,array{endpoint:Http3Endpoint,socket:resource,local_address:string,connections:array<int,Http3Connection>,timer:int,queue:list<array{address:string,datagram:string}>,queue_bytes:int,writable:bool}> */
+    /** @var array<int,array{endpoint:Http3Endpoint,socket:resource,local_address:string,connections:array<int,Http3Connection>,timer:int,queue:DatagramOutputQueue,writable:bool}> */
     private static array $states = [];
 
     /**
@@ -143,8 +144,7 @@ final class Http3
             // Сопоставление нативных идентификаторов с объектами только этого endpoint-а.
             'connections' => [],
             'timer' => 0,
-            'queue' => [],
-            'queue_bytes' => 0,
+            'queue' => new DatagramOutputQueue(self::MAX_OUTPUT_QUEUE_BYTES),
             'writable' => false,
         ];
         self::scheduleTimeout($server);
@@ -197,20 +197,14 @@ final class Http3
      */
     public static function acceptDatagram(Server $server, $socket, array $sslOptions): bool
     {
-        $remote = '';
-        $warning = null;
-        $datagram = self::captureStreamWarning(
-            static function () use ($socket, &$remote) {
-                return stream_socket_recvfrom($socket, self::MAX_DATAGRAM_BYTES, 0, $remote);
-            },
-            $warning,
-        );
-        if (!is_string($datagram) || $datagram === '' || $remote === '') {
-            if ($warning !== null && !self::isWouldBlock($warning)) {
-                throw new RuntimeException('Unable to receive an HTTP/3 datagram: ' . $warning);
-            }
+        $packet = DatagramSocketIo::receive($socket);
+        // Пустая UDP-датаграмма корректна на транспортном уровне,
+        // но не содержит QUIC packet и не передаётся нативному endpoint.
+        if ($packet === null || $packet['datagram'] === '') {
             return false;
         }
+        $datagram = $packet['datagram'];
+        $remote = $packet['address'];
 
         try {
             self::initialize($server, $socket, $sslOptions);
@@ -310,7 +304,7 @@ final class Http3
     {
         $state = self::$states[spl_object_id($server)] ?? null;
         return $state !== null && method_exists($state['endpoint'], 'hasPendingDrain')
-            && ($state['queue_bytes'] > 0 || $state['endpoint']->hasPendingDrain());
+            && (!$state['queue']->isEmpty() || $state['endpoint']->hasPendingDrain());
     }
 
     /**
@@ -463,17 +457,9 @@ final class Http3
             $state['writable'] = false;
         }
 
-        // Drain only with an empty socket queue so a bounded native batch is never truncated.
-        $packets = $state['endpoint']->drainOutput();
-        $batchBytes = 0;
-        foreach ($packets as $packet) {
-            $batchBytes += strlen($packet['datagram']);
-        }
-        if ($batchBytes > self::MAX_OUTPUT_QUEUE_BYTES) {
-            throw new RuntimeException('The HTTP/3 native output batch exceeded its configured byte limit.');
-        }
-        $state['queue'] = $packets;
-        $state['queue_bytes'] = $batchBytes;
+        // Забираем native batch только после отправки предыдущей очереди,
+        // чтобы не потерять пакеты при временной недоступности UDP-сокета.
+        $state['queue']->appendBatch($state['endpoint']->drainOutput());
 
         self::sendQueuedDatagrams($server, $socket, $state);
     }
@@ -483,31 +469,18 @@ final class Http3
      *
      * @param Server $server Listener that owns the endpoint.
      * @param resource $socket Bound UDP listener socket.
-     * @param array{endpoint:Http3Endpoint,socket:resource,local_address:string,connections:array<int,Http3Connection>,timer:int,queue:list<array{address:string,datagram:string}>,queue_bytes:int,writable:bool} $state Mutable endpoint state.
+     * @param array{endpoint:Http3Endpoint,socket:resource,local_address:string,connections:array<int,Http3Connection>,timer:int,queue:DatagramOutputQueue,writable:bool} $state Mutable endpoint state.
      * @return bool Whether the entire queue was sent.
      */
     private static function sendQueuedDatagrams(Server $server, $socket, array &$state): bool
     {
-        while ($state['queue'] !== []) {
-            $packet = $state['queue'][0];
-            $warning = null;
-            $sent = self::captureStreamWarning(
-                static fn () => stream_socket_sendto($socket, $packet['datagram'], 0, $packet['address']),
-                $warning,
-            );
-            if ($sent === false && ($warning === null || self::isWouldBlock($warning))) {
-                self::watchWritable($server, $socket, $state);
-                return false;
-            }
-            if (!is_int($sent) || $sent !== strlen($packet['datagram'])) {
-                throw new RuntimeException('Unable to send an HTTP/3 datagram: ' . ($warning ?? 'partial datagram write.'));
-            }
-            ConnectionInterface::$statistics['bytes_written'] += $sent;
-            array_shift($state['queue']);
-            $state['queue_bytes'] -= $sent;
+        $drained = DatagramSocketIo::flush($socket, $state['queue'], static function (int $bytes): void {
+            ConnectionInterface::$statistics['bytes_written'] += $bytes;
+        });
+        if (!$drained) {
+            self::watchWritable($server, $socket, $state);
         }
-
-        return true;
+        return $drained;
     }
 
     /**
@@ -515,7 +488,7 @@ final class Http3
      *
      * @param Server $server Listener that owns the endpoint.
      * @param resource $socket Bound UDP listener socket.
-     * @param array{endpoint:Http3Endpoint,socket:resource,local_address:string,connections:array<int,Http3Connection>,timer:int,queue:list<array{address:string,datagram:string}>,queue_bytes:int,writable:bool} $state Mutable endpoint state.
+     * @param array{endpoint:Http3Endpoint,socket:resource,local_address:string,connections:array<int,Http3Connection>,timer:int,queue:DatagramOutputQueue,writable:bool} $state Mutable endpoint state.
      * @return void
      */
     private static function watchWritable(Server $server, $socket, array &$state): void
@@ -527,55 +500,6 @@ final class Http3
         Server::$globalEvent->onWritable($socket, static function () use ($server): void {
             self::flushOutput($server);
         });
-    }
-
-    /**
-     * Execute a stream operation and retain its warning for explicit handling.
-     *
-     * @param callable():mixed $operation Stream operation to invoke.
-     * @param string|null $warning Captured PHP warning, if one was raised.
-     * @return mixed Operation result.
-     */
-    private static function captureStreamWarning(callable $operation, ?string &$warning): mixed
-    {
-        $warning = null;
-        set_error_handler(static function (int $severity, string $message) use (&$warning): bool {
-            if ($severity !== E_WARNING) {
-                return false;
-            }
-            $warning = $message;
-            return true;
-        });
-        try {
-            return $operation();
-        } finally {
-            restore_error_handler();
-        }
-    }
-
-    /**
-     * Check whether a non-blocking stream operation only needs another readiness notification.
-     *
-     * @param string $warning Captured warning text.
-     * @return bool Whether the operation should be retried after readiness notification.
-     */
-    private static function isWouldBlock(string $warning): bool
-    {
-        $warning = strtolower($warning);
-        foreach ([
-            'temporarily unavailable',
-            'resource temporarily unavailable',
-            'operation would block',
-            'would block',
-            'try again',
-            'eagain',
-            'ewouldblock',
-        ] as $pattern) {
-            if (str_contains($warning, $pattern)) {
-                return true;
-            }
-        }
-        return false;
     }
 
     /**

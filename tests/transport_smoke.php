@@ -129,6 +129,81 @@ $destination->destroy();
 fclose($sourcePeer);
 fclose($destinationPeer);
 
+// QUIC output использует общую ограниченную очередь UDP-датаграмм.
+$queue = new \localzet\Server\Transport\DatagramOutputQueue(5, 3);
+$packetA = ['address' => '127.0.0.1:10001', 'datagram' => 'abc'];
+$packetB = ['address' => '127.0.0.1:10002', 'datagram' => 'de'];
+$packetC = ['address' => '127.0.0.1:10003', 'datagram' => ''];
+$queue->appendBatch([$packetA, $packetB]);
+transportOk($queue->getByteCount() === 5 && $queue->getPacketCount() === 2, 'datagram queue counts bytes and packets');
+transportOk($queue->peek() === $packetA && $queue->peek() === $packetA, 'would-block retry keeps first datagram intact');
+$rejected = false;
+try {
+    $queue->appendBatch([$packetC, $packetA]);
+} catch (OverflowException) {
+    $rejected = true;
+}
+transportOk($rejected && $queue->getByteCount() === 5 && $queue->getPacketCount() === 2, 'datagram batch overflow is atomic');
+$rejected = false;
+try {
+    $queue->acknowledge(2);
+} catch (LogicException) {
+    $rejected = true;
+}
+transportOk($rejected && $queue->peek() === $packetA, 'partial write cannot discard datagram');
+$queue->appendBatch([$packetC]);
+$rejected = false;
+try {
+    $queue->appendBatch([$packetC]);
+} catch (OverflowException) {
+    $rejected = true;
+}
+transportOk($rejected && $queue->getPacketCount() === 3, 'empty datagrams obey packet count limit');
+$queue->acknowledge(3);
+transportOk($queue->peek() === $packetB && $queue->getByteCount() === 2, 'datagram queue preserves FIFO order and peer addresses');
+$queue->acknowledge(2);
+transportOk(!$queue->isEmpty() && $queue->getByteCount() === 0 && $queue->peek() === $packetC, 'zero-byte packet remains pending');
+$queue->acknowledge(0);
+transportOk($queue->isEmpty() && $queue->peek() === null, 'datagram queue drains cleanly');
+$queue->appendBatch([$packetA]);
+$queue->acknowledge(3);
+transportOk($queue->isEmpty() && $queue->getByteCount() === 0, 'datagram queue can be reused after drain');
+
+// Проверяем общий UDP I/O независимо от нативной библиотеки HTTP/3.
+$io = \localzet\Server\Transport\DatagramSocketIo::class;
+$ioSocket = stream_socket_server('udp://127.0.0.1:0', $errno, $error, STREAM_SERVER_BIND);
+$ioPeer = stream_socket_server('udp://127.0.0.1:0', $errno, $error, STREAM_SERVER_BIND);
+if (!is_resource($ioSocket) || !is_resource($ioPeer)) {
+    throw new RuntimeException('Unable to create datagram I/O fixtures.');
+}
+stream_set_blocking($ioSocket, false);
+stream_set_blocking($ioPeer, false);
+$ioAddress = stream_socket_get_name($ioSocket, false);
+$ioPeerAddress = stream_socket_get_name($ioPeer, false);
+try {
+    transportOk($io::receive($ioSocket) === null, 'nonblocking datagram receive distinguishes no packet');
+    transportOk($io::send($ioPeer, $ioAddress, '') === 0, 'datagram I/O sends empty packet');
+    transportOk($io::receive($ioSocket) === ['address' => $ioPeerAddress, 'datagram' => ''], 'datagram I/O receives empty packet with sender address');
+    $ioQueue = new \localzet\Server\Transport\DatagramOutputQueue(16, 3);
+    $ioQueue->appendBatch([
+        ['address' => $ioPeerAddress, 'datagram' => 'abc'],
+        ['address' => $ioPeerAddress, 'datagram' => ''],
+        ['address' => $ioPeerAddress, 'datagram' => 'def'],
+    ]);
+    $writes = [];
+    transportOk($io::flush($ioSocket, $ioQueue, static function (int $bytes) use (&$writes): void {
+        $writes[] = $bytes;
+    }), 'datagram I/O flushes bounded queue');
+    transportOk($writes === [3, 0, 3] && $ioQueue->isEmpty(), 'datagram I/O accounts for each successful packet');
+    foreach (['abc', '', 'def'] as $expected) {
+        transportOk($io::receive($ioPeer) === ['address' => $ioAddress, 'datagram' => $expected], 'datagram I/O preserves packet boundaries and source address');
+    }
+    transportOk($io::receive($ioPeer) === null, 'no extra datagrams after flush');
+} finally {
+    fclose($ioSocket);
+    fclose($ioPeer);
+}
+
 // Сокеты принадлежат Server, а операции привязки и watcher lifecycle вынесены.
 $listener = \localzet\Server\Runtime\ListenerSocket::bind('tcp://127.0.0.1:0', 'test listener', false, null, 16, false);
 $companion = \localzet\Server\Runtime\ListenerSocket::bindCompanionUdp($listener, 'test listener');
