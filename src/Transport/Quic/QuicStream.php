@@ -71,18 +71,18 @@ final class QuicStream implements MultiplexedStreamInterface
     }
     public function isLocallyInitiated(): bool
     {
-        return StreamId::isLocallyInitiated($this->id, true);
+        return StreamId::isLocallyInitiated($this->id, $this->connection->isServer());
     }
 
     public function canSend(): bool
     {
-        return StreamId::allowsSend($this->id, true) && !$this->sendFinished
+        return StreamId::allowsSend($this->id, $this->connection->isServer()) && !$this->sendFinished
             && !$this->transportClosed && !$this->connection->isClosed();
     }
 
     public function canReceive(): bool
     {
-        return StreamId::allowsReceive($this->id, true) && !$this->receiveFinished
+        return StreamId::allowsReceive($this->id, $this->connection->isServer()) && !$this->receiveFinished
             && !$this->receiveStopped && !$this->transportClosed && $this->readError === null;
     }
 
@@ -94,14 +94,14 @@ final class QuicStream implements MultiplexedStreamInterface
     public function getWritableBytes(): int
     {
         return $this->canSend()
-            ? $this->connection->engine()->native()->getWritableBytes($this->connection->getId(), $this->id)
+            ? $this->connection->engine()->getWritableBytes($this->connection->getId(), $this->id)
             : 0;
     }
 
     public function write(string $data): int
     {
         $this->requireSend();
-        $written = $this->connection->engine()->native()->writeStream($this->connection->getId(), $this->id, $data);
+        $written = $this->connection->engine()->writeStream($this->connection->getId(), $this->id, $data);
         // Пустая запись не создаёт новый переход готовности.
         if ($written > 0 || $this->getWritableBytes() === 0) {
             $this->writableNotified = false;
@@ -116,7 +116,7 @@ final class QuicStream implements MultiplexedStreamInterface
         if ($maxBytes <= 0) {
             throw new InvalidArgumentException('Read size must be positive.');
         }
-        if (!StreamId::allowsReceive($this->id, true)) {
+        if (!StreamId::allowsReceive($this->id, $this->connection->isServer())) {
             throw new LogicException('QUIC stream does not permit reading.');
         }
         if ($this->input !== '') {
@@ -169,7 +169,7 @@ final class QuicStream implements MultiplexedStreamInterface
     public function finish(): void
     {
         $this->requireSend();
-        $this->connection->engine()->native()->finishStream($this->connection->getId(), $this->id);
+        $this->connection->engine()->finishStream($this->connection->getId(), $this->id);
         $this->sendFinished = true;
         $this->writable = null;
         $this->connection->engine()->changed();
@@ -178,7 +178,7 @@ final class QuicStream implements MultiplexedStreamInterface
     public function reset(int $applicationErrorCode = 0): void
     {
         $this->requireSend();
-        $this->connection->engine()->native()->resetStream($this->connection->getId(), $this->id, $applicationErrorCode);
+        $this->connection->engine()->resetStream($this->connection->getId(), $this->id, $applicationErrorCode);
         $this->sendFinished = true;
         $this->writable = null;
         $this->connection->engine()->changed();
@@ -186,14 +186,14 @@ final class QuicStream implements MultiplexedStreamInterface
 
     public function stopReceiving(int $applicationErrorCode = 0): void
     {
-        if (!StreamId::allowsReceive($this->id, true)) {
+        if (!StreamId::allowsReceive($this->id, $this->connection->isServer())) {
             throw new LogicException('QUIC stream does not permit reading.');
         }
         if ($this->receiveStopped) {
             return;
         }
         if ($this->canReceive()) {
-            $this->connection->engine()->native()->stopReceiving($this->connection->getId(), $this->id, $applicationErrorCode);
+            $this->connection->engine()->stopReceiving($this->connection->getId(), $this->id, $applicationErrorCode);
         }
         $this->receiveStopped = true;
         $bytes = strlen($this->input);
@@ -239,7 +239,7 @@ final class QuicStream implements MultiplexedStreamInterface
         $notify = !$this->transportClosed && $this->canReceive();
         $this->transportClosed = true;
         $this->writable = null;
-        if (StreamId::allowsReceive($this->id, true) && !$this->receiveFinished && !$this->receiveStopped
+        if (StreamId::allowsReceive($this->id, $this->connection->isServer()) && !$this->receiveFinished && !$this->receiveStopped
             && $this->readError === null && ($connectionClosed || $errorCode !== null)) {
             $this->readError = $errorCode ?? 0;
             $notify = true;
@@ -253,7 +253,7 @@ final class QuicStream implements MultiplexedStreamInterface
     private function consume(int $bytes): void
     {
         if ($bytes > 0 && !$this->connection->isClosed()) {
-            $this->connection->engine()->native()->consumeStream($this->connection->getId(), $this->id, $bytes);
+            $this->connection->engine()->consumeStream($this->connection->getId(), $this->id, $bytes);
             $this->connection->engine()->changed();
         }
     }
