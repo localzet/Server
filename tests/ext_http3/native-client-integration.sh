@@ -31,4 +31,5 @@ for _ in $(seq 1 100); do
 done
 [[ -s "$DIR/ready" ]]
 php -d"extension=$EXTENSION" tests/ext_http3/native-quic-client.php "$(cat "$DIR/ready")" "$DIR/cert.pem" "$DIR/other-cert.pem"
+php -d"extension=$EXTENSION" tests/ext_http3/async-quic-client.php "$(cat "$DIR/ready")" "$DIR/cert.pem" "$DIR/other-cert.pem"
 kill -0 "$PID"
