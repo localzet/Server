@@ -146,6 +146,8 @@ struct _h3_connection {
     zend_string *server_name;
     ngtcp2_crypto_conn_ref conn_ref;
     ngtcp2_cid initial_dcid;
+    uint8_t initial_route_key[32];
+    zend_bool initial_route_registered;
     ngtcp2_cid server_scid;
     ngtcp2_cid cids[8];
     size_t cid_count;
@@ -188,6 +190,9 @@ typedef struct _h3_endpoint {
     size_t output_bytes;
     size_t total_buffered_bytes;
     h3_connection *connections;
+    HashTable cid_routes;
+    HashTable initial_routes;
+    HashTable id_routes;
     h3_output *output_head;
     h3_output *output_tail;
     h3_event *event_head;
@@ -1044,17 +1049,78 @@ static void h3_rand(uint8_t *dest, size_t len, const ngtcp2_rand_ctx *ctx)
     }
 }
 
+/* Собственные CID уникальны в пределах endpoint. Initial DCID выбирается
+ * peer-ом, поэтому индексируем его отдельно с исходным UDP tuple и keyed
+ * digest: произвольный DCID не должен перезаписать чужой маршрут. */
+static int h3_initial_route_key(h3_endpoint *endpoint, const struct sockaddr_storage *remote,
+                                const uint8_t *cid, size_t cid_len, uint8_t key[32])
+{
+    uint8_t input[sizeof(*remote) + 1 + NGTCP2_MAX_CIDLEN];
+    if (cid_len == 0 || cid_len > NGTCP2_MAX_CIDLEN) return -1;
+    memcpy(input, remote, sizeof(*remote));
+    input[sizeof(*remote)] = (uint8_t)cid_len;
+    memcpy(input + sizeof(*remote) + 1, cid, cid_len);
+    return gnutls_hmac_fast(GNUTLS_MAC_SHA256, endpoint->retry_secret, sizeof(endpoint->retry_secret),
+                            input, sizeof(*remote) + 1 + cid_len, key);
+}
+
+static h3_connection *h3_find_id(h3_endpoint *endpoint, uint64_t id)
+{
+    if (id == 0 || id > (uint64_t)ZEND_LONG_MAX) return NULL;
+    return zend_hash_index_find_ptr(&endpoint->id_routes, (zend_ulong)id);
+}
+
+static int h3_register_cid(h3_connection *connection, ngtcp2_cid *cid, size_t cidlen)
+{
+    unsigned int attempt;
+    if (cidlen == 0 || cidlen > sizeof(cid->data) || connection->cid_count >= 8) return -1;
+    cid->datalen = cidlen;
+    for (attempt = 0; attempt < 4; attempt++) {
+        if (gnutls_rnd(GNUTLS_RND_RANDOM, cid->data, cidlen) != 0) return -1;
+        if (zend_hash_str_add_ptr(&connection->endpoint->cid_routes,
+                (const char *)cid->data, cidlen, connection) != NULL) {
+            connection->cids[connection->cid_count++] = *cid;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static void h3_unregister_cid(h3_connection *connection, const ngtcp2_cid *cid)
+{
+    HashTable *routes = &connection->endpoint->cid_routes;
+    if (zend_hash_str_find_ptr(routes, (const char *)cid->data, cid->datalen) == connection)
+        zend_hash_str_del(routes, (const char *)cid->data, cid->datalen);
+}
+
+static void h3_unregister_routes(h3_connection *connection)
+{
+    h3_endpoint *endpoint = connection->endpoint;
+    size_t i;
+    for (i = 0; i < connection->cid_count; i++)
+        h3_unregister_cid(connection, &connection->cids[i]);
+    if (connection->initial_route_registered) {
+        zend_hash_str_del(&endpoint->initial_routes, (const char *)connection->initial_route_key,
+                          sizeof(connection->initial_route_key));
+        connection->initial_route_registered = 0;
+    }
+    if (h3_find_id(endpoint, connection->id) == connection)
+        zend_hash_index_del(&endpoint->id_routes, (zend_ulong)connection->id);
+}
+
 static int h3_get_new_cid(ngtcp2_conn *conn, ngtcp2_cid *cid, uint8_t *token,
                           size_t cidlen, void *user_data)
 {
     h3_connection *connection = (h3_connection *)user_data;
     int rv;
-    if (cidlen > sizeof(cid->data) || connection == NULL || connection->cid_count >= 8
-        || gnutls_rnd(GNUTLS_RND_RANDOM, cid->data, cidlen) != 0) return NGTCP2_ERR_CALLBACK_FAILURE;
-    cid->datalen = cidlen;
+    if (connection == NULL || h3_register_cid(connection, cid, cidlen) != 0)
+        return NGTCP2_ERR_CALLBACK_FAILURE;
     rv = ngtcp2_crypto_generate_stateless_reset_token(token, connection->endpoint->reset_secret,
                                                       sizeof(connection->endpoint->reset_secret), cid);
-    if (rv == 0) connection->cids[connection->cid_count++] = *cid;
+    if (rv != 0) {
+        h3_unregister_cid(connection, cid);
+        --connection->cid_count;
+    }
     (void)conn;
     return rv == 0 ? 0 : NGTCP2_ERR_CALLBACK_FAILURE;
 }
@@ -1067,6 +1133,7 @@ static int h3_remove_cid(ngtcp2_conn *conn, const ngtcp2_cid *cid, void *user_da
     for (i = 0; i < connection->cid_count; i++) {
         if (connection->cids[i].datalen == cid->datalen
             && memcmp(connection->cids[i].data, cid->data, cid->datalen) == 0) {
+            h3_unregister_cid(connection, cid);
             connection->cids[i] = connection->cids[--connection->cid_count];
             return 0;
         }
@@ -1570,21 +1637,24 @@ static h3_connection *h3_find_connection(h3_endpoint *endpoint,
                                          const uint8_t *dcid, size_t dcid_len, zend_bool short_header)
 {
     h3_connection *connection;
-    for (connection = endpoint->connections; connection != NULL; connection = connection->next) {
+    uint8_t key[32];
+    if (dcid_len == 0 || dcid_len > NGTCP2_MAX_CIDLEN) return NULL;
+    connection = zend_hash_str_find_ptr(&endpoint->cid_routes, (const char *)dcid, dcid_len);
+    if (connection != NULL) {
         zend_bool same_remote = connection->remote_len == remote_len
             && memcmp(&connection->remote, remote, remote_len) == 0;
         if (same_remote || (endpoint->raw_mode && endpoint->local_is_server
             && endpoint->allow_rebinding && connection->connected && short_header
             && connection->remote.ss_family == remote->ss_family
-            && (endpoint->allow_ip_migration || quic_same_ip(&connection->remote, remote)))) {
-            size_t i;
-            if (same_remote && endpoint->local_is_server && connection->initial_dcid.datalen == dcid_len
-                && memcmp(connection->initial_dcid.data, dcid, dcid_len) == 0) return connection;
-            for (i = 0; i < connection->cid_count; i++) {
-                if (connection->cids[i].datalen == dcid_len
-                    && memcmp(connection->cids[i].data, dcid, dcid_len) == 0) return connection;
-            }
-        }
+            && (endpoint->allow_ip_migration || quic_same_ip(&connection->remote, remote))))
+            return connection;
+    }
+    /* Initial alias никогда не даёт разрешения на rebinding. */
+    if (!short_header && endpoint->local_is_server
+        && h3_initial_route_key(endpoint, remote, dcid, dcid_len, key) == 0) {
+        connection = zend_hash_str_find_ptr(&endpoint->initial_routes, (const char *)key, sizeof(key));
+        if (connection != NULL && connection->remote_len == remote_len
+            && memcmp(&connection->remote, remote, remote_len) == 0) return connection;
     }
     return NULL;
 }
@@ -1683,11 +1753,15 @@ static int h3_create_connection(h3_endpoint *endpoint, const ngtcp2_pkt_hd *hd,
         if (gnutls_rnd(GNUTLS_RND_RANDOM, dcid.data, dcid.datalen) != 0) goto failed;
         connection->server_name = zend_string_copy(server_name);
     }
-    scid.datalen = H3_QUIC_MAX_CID;
-    if (gnutls_rnd(GNUTLS_RND_RANDOM, scid.data, scid.datalen) != 0) goto failed;
+    if (endpoint->local_is_server) {
+        if (h3_initial_route_key(endpoint, remote, hd->dcid.data, hd->dcid.datalen,
+                                 connection->initial_route_key) != 0
+            || zend_hash_str_add_ptr(&endpoint->initial_routes, (const char *)connection->initial_route_key,
+                    sizeof(connection->initial_route_key), connection) == NULL) goto failed;
+        connection->initial_route_registered = 1;
+    }
+    if (h3_register_cid(connection, &scid, H3_QUIC_MAX_CID) != 0) goto failed;
     connection->server_scid = scid;
-    connection->cids[0] = scid;
-    connection->cid_count = 1;
     memset(&path, 0, sizeof(path));
     path.local.addr = (struct sockaddr *)&connection->local;
     path.local.addrlen = connection->local_len;
@@ -1792,6 +1866,8 @@ static int h3_create_connection(h3_endpoint *endpoint, const ngtcp2_pkt_hd *hd,
         gnutls_session_set_verify_cert(connection->tls, ZSTR_VAL(connection->server_name), 0);
     }
     ngtcp2_conn_set_tls_native_handle(connection->quic, connection->tls);
+    if (zend_hash_index_add_ptr(&endpoint->id_routes, (zend_ulong)connection->id, connection) == NULL)
+        goto failed;
     connection->next = endpoint->connections;
     endpoint->connections = connection;
     endpoint->connection_count++;
@@ -1801,6 +1877,7 @@ static int h3_create_connection(h3_endpoint *endpoint, const ngtcp2_pkt_hd *hd,
 failed:
     if (connection->tls != NULL) gnutls_deinit(connection->tls);
     if (connection->quic != NULL) ngtcp2_conn_del(connection->quic);
+    h3_unregister_routes(connection);
     if (connection->server_name != NULL) zend_string_release(connection->server_name);
     efree(connection);
     return -1;
@@ -1839,6 +1916,9 @@ static zend_object *h3_endpoint_create_object(zend_class_entry *ce)
     endpoint->max_output_bytes = H3_DEFAULT_MAX_OUTPUT_BYTES;
     endpoint->idle_timeout_ms = 30000;
     endpoint->next_connection_id = 1;
+    zend_hash_init(&endpoint->cid_routes, 8, NULL, NULL, 0);
+    zend_hash_init(&endpoint->initial_routes, 8, NULL, NULL, 0);
+    zend_hash_init(&endpoint->id_routes, 8, NULL, NULL, 0);
     zend_object_std_init(&endpoint->std, ce);
     object_properties_init(&endpoint->std, ce);
     endpoint->std.handlers = &h3_endpoint_handlers;
@@ -1860,6 +1940,7 @@ static void h3_connection_destroy(h3_connection *connection)
     /* Сначала уничтожаем движки, которые могут удерживать указатели на буферы. */
     if (connection->http != NULL) nghttp3_conn_del(connection->http);
     if (connection->quic != NULL) ngtcp2_conn_del(connection->quic);
+    h3_unregister_routes(connection);
     while (stream != NULL) {
         h3_stream *next = stream->next;
         h3_stream_destroy(stream);
@@ -1881,6 +1962,9 @@ static void h3_endpoint_free_object(zend_object *obj)
         h3_connection_destroy(connection);
         connection = next;
     }
+    zend_hash_destroy(&endpoint->cid_routes);
+    zend_hash_destroy(&endpoint->initial_routes);
+    zend_hash_destroy(&endpoint->id_routes);
     while (output != NULL) {
         h3_output *next = output->next;
         efree(output->address);
@@ -2262,9 +2346,7 @@ PHP_METHOD(Http3Endpoint, pollEvents)
             endpoint->total_buffered_bytes -= event->buffered_bytes;
         if (event->raw_datagram) endpoint->datagram_event_bytes -= event->buffered_bytes;
         if (event->credit_connection_id != 0 && event->credit_bytes != 0) {
-            h3_connection *connection = endpoint->connections;
-            while (connection != NULL && connection->id != event->credit_connection_id)
-                connection = connection->next;
+            h3_connection *connection = h3_find_id(endpoint, event->credit_connection_id);
             if (connection != NULL) {
                 if (endpoint->manual_receive_credit)
                     quic_record_delivered_credit(connection, event->credit_stream_id, event->credit_bytes);
@@ -2306,13 +2388,9 @@ PHP_METHOD(Http3Endpoint, drainOutput)
         endpoint->output_head = output->next;
         if (endpoint->output_head == NULL) endpoint->output_tail = NULL;
         endpoint->output_bytes -= output->datagram_len;
-        for (connection = endpoint->connections; connection != NULL; connection = connection->next) {
-            if (connection->id == output->connection_id
-                && connection->output_bytes >= output->datagram_len) {
-                connection->output_bytes -= output->datagram_len;
-                break;
-            }
-        }
+        connection = h3_find_id(endpoint, output->connection_id);
+        if (connection != NULL && connection->output_bytes >= output->datagram_len)
+            connection->output_bytes -= output->datagram_len;
         array_init(&item);
         add_assoc_stringl(&item, "address", output->address, output->address_len);
         if (output->local_address_len)
@@ -2398,6 +2476,17 @@ PHP_METHOD(Http3Endpoint, handleTimeout)
     }
 }
 
+/* Диагностика количества маршрутов, без раскрытия CID или адресов. */
+PHP_METHOD(Http3Endpoint, getRoutingStats)
+{
+    h3_endpoint *endpoint = Z_H3_ENDPOINT_P(ZEND_THIS);
+    ZEND_PARSE_PARAMETERS_NONE();
+    array_init(return_value);
+    add_assoc_long(return_value, "connections", (zend_long)zend_hash_num_elements(&endpoint->id_routes));
+    add_assoc_long(return_value, "active_cids", (zend_long)zend_hash_num_elements(&endpoint->cid_routes));
+    add_assoc_long(return_value, "initial_aliases", (zend_long)zend_hash_num_elements(&endpoint->initial_routes));
+}
+
 PHP_METHOD(Http3Endpoint, closeConnection)
 {
     zend_long connection_id;
@@ -2448,8 +2537,7 @@ PHP_METHOD(Http3Endpoint, submitResponse)
         zend_value_error("HTTP/3 response status or stream identifier is invalid.");
         RETURN_THROWS();
     }
-    connection = endpoint->connections;
-    while (connection != NULL && connection->id != (uint64_t)connection_id) connection = connection->next;
+    connection = h3_find_id(endpoint, (uint64_t)connection_id);
     stream = connection != NULL ? h3_stream_find(connection, (int64_t)stream_id) : NULL;
     if (connection == NULL || stream == NULL || !stream->complete || stream->response_submitted) {
         zend_throw_exception(spl_ce_LogicException, "HTTP/3 request stream is unavailable for a response.", 0);
@@ -2913,7 +3001,7 @@ PHP_METHOD(QuicEndpoint, migrateLocalAddress)
         RETURN_THROWS();
     }
     if (connection_id <= 0) RETURN_FALSE;
-    while (connection != NULL && connection->id != (uint64_t)connection_id) connection = connection->next;
+    connection = h3_find_id(endpoint, (uint64_t)connection_id);
     if (connection == NULL || !connection->connected || connection->closing || connection->pending_local_len)
         RETURN_FALSE;
     if (h3_parse_address(ZSTR_VAL(local_text), ZSTR_LEN(local_text), &local, &local_len) != 0
@@ -2965,14 +3053,14 @@ PHP_METHOD(QuicEndpoint, getPathMaxUdpPayloadSize)
 {
     zend_long connection_id;
     h3_endpoint *endpoint = Z_H3_ENDPOINT_P(ZEND_THIS);
-    h3_connection *connection = endpoint->connections;
+    h3_connection *connection;
     size_t size;
     const ngtcp2_transport_params *peer;
     ZEND_PARSE_PARAMETERS_START(1, 1)
         Z_PARAM_LONG(connection_id)
     ZEND_PARSE_PARAMETERS_END();
     if (connection_id <= 0) RETURN_LONG(0);
-    while (connection != NULL && connection->id != (uint64_t)connection_id) connection = connection->next;
+    connection = h3_find_id(endpoint, (uint64_t)connection_id);
     if (connection == NULL || !connection->connected || connection->closing) RETURN_LONG(0);
     size = ngtcp2_conn_get_path_max_tx_udp_payload_size(connection->quic);
     peer = ngtcp2_conn_get_remote_transport_params(connection->quic);
@@ -2986,12 +3074,12 @@ PHP_METHOD(QuicEndpoint, getMaxDatagramSize)
 {
     zend_long connection_id;
     h3_endpoint *endpoint = Z_H3_ENDPOINT_P(ZEND_THIS);
-    h3_connection *connection = endpoint->connections;
+    h3_connection *connection;
     ZEND_PARSE_PARAMETERS_START(1, 1)
         Z_PARAM_LONG(connection_id)
     ZEND_PARSE_PARAMETERS_END();
     if (connection_id <= 0) RETURN_LONG(0);
-    while (connection != NULL && connection->id != (uint64_t)connection_id) connection = connection->next;
+    connection = h3_find_id(endpoint, (uint64_t)connection_id);
     RETURN_LONG(connection != NULL ? (zend_long)quic_max_datagram_size(connection) : 0);
 }
 
@@ -3001,7 +3089,7 @@ static void quic_send_datagram(INTERNAL_FUNCTION_PARAMETERS, zend_long connectio
                                zend_string *data, zend_long datagram_id, zend_bool tracked)
 {
     h3_endpoint *endpoint = Z_H3_ENDPOINT_P(ZEND_THIS);
-    h3_connection *connection = endpoint->connections;
+    h3_connection *connection;
     uint8_t packet[H3_QUIC_DATAGRAM_CHUNK];
     ngtcp2_path_storage path;
     ngtcp2_pkt_info pi;
@@ -3013,7 +3101,7 @@ static void quic_send_datagram(INTERNAL_FUNCTION_PARAMETERS, zend_long connectio
         zend_value_error("QUIC connection ID must be positive.");
         RETURN_THROWS();
     }
-    while (connection != NULL && connection->id != (uint64_t)connection_id) connection = connection->next;
+    connection = h3_find_id(endpoint, (uint64_t)connection_id);
     if (connection == NULL || !connection->connected || connection->closing) {
         zend_throw_exception(spl_ce_LogicException, "QUIC connection is unavailable.", 0);
         RETURN_THROWS();
@@ -3095,8 +3183,7 @@ PHP_METHOD(QuicEndpoint, openStream)
         zend_value_error("QUIC connection ID must be positive.");
         RETURN_THROWS();
     }
-    connection = endpoint->connections;
-    while (connection != NULL && connection->id != (uint64_t)connection_id) connection = connection->next;
+    connection = h3_find_id(endpoint, (uint64_t)connection_id);
     if (connection == NULL || !connection->connected || connection->closing || endpoint->draining) {
         zend_throw_exception(spl_ce_LogicException, "QUIC connection is unavailable for new streams.", 0);
         RETURN_THROWS();
@@ -3144,8 +3231,7 @@ PHP_METHOD(QuicEndpoint, consumeStream)
         zend_value_error("Invalid QUIC receive credit.");
         RETURN_THROWS();
     }
-    connection = endpoint->connections;
-    while (connection != NULL && connection->id != (uint64_t)connection_id) connection = connection->next;
+    connection = h3_find_id(endpoint, (uint64_t)connection_id);
     if (connection == NULL || connection->closing) {
         zend_throw_exception(spl_ce_LogicException, "QUIC connection is unavailable.", 0);
         RETURN_THROWS();
@@ -3180,13 +3266,13 @@ PHP_METHOD(QuicEndpoint, consumeStream)
 static h3_stream *quic_get_incremental_writer(h3_endpoint *endpoint, zend_long connection_id,
                                               zend_long stream_id, h3_connection **result)
 {
-    h3_connection *connection = endpoint->connections;
+    h3_connection *connection;
     h3_stream *stream;
     if (connection_id <= 0 || !quic_stream_allows_send(endpoint, stream_id)) {
         zend_value_error("QUIC stream does not permit local writes.");
         return NULL;
     }
-    while (connection != NULL && connection->id != (uint64_t)connection_id) connection = connection->next;
+    connection = h3_find_id(endpoint, (uint64_t)connection_id);
     stream = connection != NULL ? h3_stream_find(connection, (int64_t)stream_id) : NULL;
     if (stream == NULL || connection->closing || stream->response_submitted
         || stream->raw_fin_sent || stream->raw_write_cancelled) {
@@ -3218,14 +3304,14 @@ PHP_METHOD(QuicEndpoint, getWritableBytes)
 {
     zend_long connection_id, stream_id;
     h3_endpoint *endpoint = Z_H3_ENDPOINT_P(ZEND_THIS);
-    h3_connection *connection = endpoint->connections;
+    h3_connection *connection;
     h3_stream *stream;
     ZEND_PARSE_PARAMETERS_START(2, 2)
         Z_PARAM_LONG(connection_id)
         Z_PARAM_LONG(stream_id)
     ZEND_PARSE_PARAMETERS_END();
     if (connection_id <= 0 || stream_id < 0) RETURN_LONG(0);
-    while (connection != NULL && connection->id != (uint64_t)connection_id) connection = connection->next;
+    connection = h3_find_id(endpoint, (uint64_t)connection_id);
     stream = connection != NULL ? h3_stream_find(connection, stream_id) : NULL;
     RETURN_LONG(stream != NULL ? (zend_long)quic_writable_bytes(connection, stream) : 0);
 }
@@ -3234,7 +3320,7 @@ PHP_METHOD(QuicEndpoint, abortConnection)
 {
     zend_long connection_id, error_code = 0;
     h3_endpoint *endpoint = Z_H3_ENDPOINT_P(ZEND_THIS);
-    h3_connection *connection = endpoint->connections;
+    h3_connection *connection;
     ZEND_PARSE_PARAMETERS_START(1, 2)
         Z_PARAM_LONG(connection_id)
         Z_PARAM_OPTIONAL
@@ -3244,7 +3330,7 @@ PHP_METHOD(QuicEndpoint, abortConnection)
         zend_value_error("Invalid QUIC connection identifier or application error code.");
         RETURN_THROWS();
     }
-    while (connection != NULL && connection->id != (uint64_t)connection_id) connection = connection->next;
+    connection = h3_find_id(endpoint, (uint64_t)connection_id);
     if (connection == NULL) RETURN_NULL();
     connection->raw_close_error = (uint64_t)error_code;
     h3_close_connection(endpoint, connection, "local_abort");
@@ -3333,8 +3419,7 @@ static void quic_cancel_direction(INTERNAL_FUNCTION_PARAMETERS, zend_bool write)
         zend_value_error("Invalid QUIC stream direction or application error code.");
         RETURN_THROWS();
     }
-    connection = endpoint->connections;
-    while (connection != NULL && connection->id != (uint64_t)connection_id) connection = connection->next;
+    connection = h3_find_id(endpoint, (uint64_t)connection_id);
     stream = connection != NULL ? h3_stream_find(connection, stream_id) : NULL;
     if (stream == NULL || connection->closing) {
         zend_throw_exception(spl_ce_LogicException, "QUIC stream is unavailable.", 0);
@@ -3393,8 +3478,7 @@ PHP_METHOD(QuicEndpoint, submitStream)
         zend_value_error("QUIC stream does not permit local writes.");
         RETURN_THROWS();
     }
-    connection = endpoint->connections;
-    while (connection != NULL && connection->id != (uint64_t)connection_id) connection = connection->next;
+    connection = h3_find_id(endpoint, (uint64_t)connection_id);
     stream = connection != NULL ? h3_stream_find(connection, (int64_t)stream_id) : NULL;
     if (stream == NULL || connection->closing || stream->response_submitted || stream->raw_incremental_write
         || stream->raw_write_cancelled
@@ -3609,6 +3693,7 @@ static const zend_function_entry h3_endpoint_methods[] = {
     PHP_ME(Http3Endpoint, receive, arginfo_h3_receive, ZEND_ACC_PUBLIC)
     PHP_ME(Http3Endpoint, pollEvents, arginfo_h3_none, ZEND_ACC_PUBLIC)
     PHP_ME(Http3Endpoint, drainOutput, arginfo_h3_none, ZEND_ACC_PUBLIC)
+    PHP_ME(Http3Endpoint, getRoutingStats, arginfo_h3_none, ZEND_ACC_PUBLIC)
     PHP_ME(Http3Endpoint, beginDrain, arginfo_h3_none, ZEND_ACC_PUBLIC)
     PHP_ME(Http3Endpoint, hasPendingDrain, arginfo_h3_none, ZEND_ACC_PUBLIC)
     PHP_ME(Http3Endpoint, nextTimeout, arginfo_h3_none, ZEND_ACC_PUBLIC)
@@ -3625,6 +3710,7 @@ static const zend_function_entry quic_endpoint_methods[] = {
     PHP_ME(Http3Endpoint, receive, arginfo_h3_receive, ZEND_ACC_PUBLIC)
     PHP_ME(Http3Endpoint, pollEvents, arginfo_h3_none, ZEND_ACC_PUBLIC)
     PHP_ME(Http3Endpoint, drainOutput, arginfo_h3_none, ZEND_ACC_PUBLIC)
+    PHP_ME(Http3Endpoint, getRoutingStats, arginfo_h3_none, ZEND_ACC_PUBLIC)
     PHP_ME(Http3Endpoint, beginDrain, arginfo_h3_none, ZEND_ACC_PUBLIC)
     PHP_ME(Http3Endpoint, hasPendingDrain, arginfo_h3_none, ZEND_ACC_PUBLIC)
     PHP_ME(Http3Endpoint, nextTimeout, arginfo_h3_none, ZEND_ACC_PUBLIC)
