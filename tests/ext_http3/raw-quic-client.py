@@ -93,6 +93,15 @@ async def run(address, trace):
         else:
             raise AssertionError("server initiated streams did not finish")
         assert client.server_streams == {1: b"server-bidi\x00", 3: b"server-uni\x00"}, client.server_streams
+    # Локальный endpoint поддерживает DATAGRAM, но второй peer не рекламирует
+    # max_datagram_frame_size. Надёжный поток остаётся доступен.
+    config.max_datagram_frame_size = None
+    async with connect(host, int(port), configuration=config) as client:
+        reader, writer = await client.create_stream()
+        writer.write(b"datagram-no-peer")
+        writer.write_eof()
+        assert await asyncio.wait_for(reader.read(), 5) == b"datagram-no-peer"
+    print("NATIVE_RAW_QUIC_DATAGRAM_PEER_NEGOTIATION=ok")
     print("NATIVE_RAW_QUIC_BUFFERED_STREAMS=ok")
     print("NATIVE_RAW_QUIC_SERVER_INITIATED_STREAMS=ok")
 
