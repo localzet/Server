@@ -14,10 +14,9 @@ namespace localzet\Server\Protocols;
 
 use InvalidArgumentException;
 use localzet\Server;
-use localzet\Timer;
 use localzet\Server\Connection\ConnectionInterface;
 use localzet\Server\Connection\Http3Connection;
-use localzet\Server\Transport\DatagramOutputQueue;
+use localzet\Server\Transport\DatagramTransportRuntime;
 use localzet\Server\Transport\DatagramSocketIo;
 use Localzet\Server\Native\Http3Endpoint;
 use RuntimeException;
@@ -28,7 +27,7 @@ final class Http3
 {
     private const MAX_OUTPUT_QUEUE_BYTES = 1024 * 1024;
 
-    /** @var array<int,array{endpoint:Http3Endpoint,socket:resource,local_address:string,connections:array<int,Http3Connection>,timer:int,queue:DatagramOutputQueue,writable:bool}> */
+    /** @var array<int,array{endpoint:Http3Endpoint,socket:resource,local_address:string,connections:array<int,Http3Connection>,runtime:DatagramTransportRuntime}> */
     private static array $states = [];
 
     /**
@@ -137,17 +136,37 @@ final class Http3
         }
         $endpoint = new Http3Endpoint($options);
 
+        $runtime = new DatagramTransportRuntime(
+            new Http3PacketEngine($endpoint),
+            Server::getEventLoop(),
+            $socket,
+            $localAddress,
+            static fn () => self::processEvents($server),
+            static function (int $bytes): void {
+                ConnectionInterface::$statistics['bytes_read'] += $bytes;
+            },
+            static function (int $bytes): void {
+                ConnectionInterface::$statistics['bytes_written'] += $bytes;
+            },
+            static fn (Throwable $e) => Server::log($e),
+            self::MAX_OUTPUT_QUEUE_BYTES,
+        );
+
         self::$states[$id] = [
             'endpoint' => $endpoint,
             'socket' => $socket,
             'local_address' => $localAddress,
             // Сопоставление нативных идентификаторов с объектами только этого endpoint-а.
             'connections' => [],
-            'timer' => 0,
-            'queue' => new DatagramOutputQueue(self::MAX_OUTPUT_QUEUE_BYTES),
-            'writable' => false,
+            'runtime' => $runtime,
         ];
-        self::scheduleTimeout($server);
+        try {
+            $runtime->refreshTimeout();
+        } catch (Throwable $e) {
+            $runtime->close();
+            unset(self::$states[$id]);
+            throw $e;
+        }
     }
 
     /**
@@ -209,11 +228,7 @@ final class Http3
         try {
             self::initialize($server, $socket, $sslOptions);
             $state = & self::$states[spl_object_id($server)];
-            $state['endpoint']->receive($datagram, $remote, $state['local_address']);
-            ConnectionInterface::$statistics['bytes_read'] += strlen($datagram);
-            self::processEvents($server);
-            self::flushOutput($server);
-            self::scheduleTimeout($server);
+            $state['runtime']->receive($datagram, $remote);
         } catch (Throwable $e) {
             ConnectionInterface::$statistics['throw_exception']++;
             Server::log($e);
@@ -304,7 +319,7 @@ final class Http3
     {
         $state = self::$states[spl_object_id($server)] ?? null;
         return $state !== null && method_exists($state['endpoint'], 'hasPendingDrain')
-            && (!$state['queue']->isEmpty() || $state['endpoint']->hasPendingDrain());
+            && ($state['runtime']->hasPendingOutput() || $state['endpoint']->hasPendingDrain());
     }
 
     /**
@@ -331,13 +346,7 @@ final class Http3
         if (!isset(self::$states[$id])) {
             return;
         }
-        $state = self::$states[$id];
-        if ($state['timer'] !== 0) {
-            Timer::del($state['timer']);
-        }
-        if ($state['writable'] && is_resource($state['socket'])) {
-            Server::$globalEvent?->offWritable($state['socket']);
-        }
+        self::$states[$id]['runtime']->close();
         unset(self::$states[$id]);
     }
 
@@ -351,9 +360,10 @@ final class Http3
     {
         $id = spl_object_id($server);
         $state = & self::$states[$id];
+        $runtime = $state['runtime'];
         foreach ($state['endpoint']->pollEvents() as $event) {
-            // Пользовательский обработчик может остановить listener во время обработки пакета.
-            if (!isset(self::$states[$id])) {
+            // Не передаём старые события, если callback пересоздал endpoint.
+            if ((self::$states[$id]['runtime'] ?? null) !== $runtime) {
                 return;
             }
             $type = $event['type'] ?? '';
@@ -432,110 +442,15 @@ final class Http3
         return $connection;
     }
 
-    /**
-     * Send queued datagrams and retain unsent packets until the socket is writable.
-     *
-     * @param Server $server Listener that owns the endpoint.
-     * @return void
-     */
+    /** Передаёт исходящие датаграммы через общий transport runtime. */
     private static function flushOutput(Server $server): void
     {
-        if (!isset(self::$states[spl_object_id($server)])) {
-            return;
-        }
-        $state = & self::$states[spl_object_id($server)];
-        $socket = $state['socket'];
-        if (!is_resource($socket)) {
-            return;
-        }
-        if (!self::sendQueuedDatagrams($server, $socket, $state)) {
-            return;
-        }
-
-        if ($state['writable']) {
-            Server::$globalEvent?->offWritable($socket);
-            $state['writable'] = false;
-        }
-
-        // Забираем native batch только после отправки предыдущей очереди,
-        // чтобы не потерять пакеты при временной недоступности UDP-сокета.
-        $state['queue']->appendBatch($state['endpoint']->drainOutput());
-
-        self::sendQueuedDatagrams($server, $socket, $state);
+        (self::$states[spl_object_id($server)]['runtime'] ?? null)?->flushOutput();
     }
 
-    /**
-     * Send queued UDP packets until the socket would block.
-     *
-     * @param Server $server Listener that owns the endpoint.
-     * @param resource $socket Bound UDP listener socket.
-     * @param array{endpoint:Http3Endpoint,socket:resource,local_address:string,connections:array<int,Http3Connection>,timer:int,queue:DatagramOutputQueue,writable:bool} $state Mutable endpoint state.
-     * @return bool Whether the entire queue was sent.
-     */
-    private static function sendQueuedDatagrams(Server $server, $socket, array &$state): bool
-    {
-        $drained = DatagramSocketIo::flush($socket, $state['queue'], static function (int $bytes): void {
-            ConnectionInterface::$statistics['bytes_written'] += $bytes;
-        });
-        if (!$drained) {
-            self::watchWritable($server, $socket, $state);
-        }
-        return $drained;
-    }
-
-    /**
-     * Register one writable callback for a listener with pending output.
-     *
-     * @param Server $server Listener that owns the endpoint.
-     * @param resource $socket Bound UDP listener socket.
-     * @param array{endpoint:Http3Endpoint,socket:resource,local_address:string,connections:array<int,Http3Connection>,timer:int,queue:DatagramOutputQueue,writable:bool} $state Mutable endpoint state.
-     * @return void
-     */
-    private static function watchWritable(Server $server, $socket, array &$state): void
-    {
-        if ($state['writable'] || Server::$globalEvent === null) {
-            return;
-        }
-        $state['writable'] = true;
-        Server::$globalEvent->onWritable($socket, static function () use ($server): void {
-            self::flushOutput($server);
-        });
-    }
-
-    /**
-     * Schedule the next native QUIC timeout with the event loop timer.
-     *
-     * @param Server $server Listener that owns the endpoint.
-     * @return void
-     */
+    /** Обновляет deadline пакетного движка на его событийной петле. */
     private static function scheduleTimeout(Server $server): void
     {
-        if (!isset(self::$states[spl_object_id($server)])) {
-            return;
-        }
-        $state = & self::$states[spl_object_id($server)];
-        if ($state['timer'] !== 0) {
-            Timer::del($state['timer']);
-            $state['timer'] = 0;
-        }
-        $timeout = $state['endpoint']->nextTimeout();
-        if ($timeout === null) {
-            return;
-        }
-        $state['timer'] = Timer::delay(max(0.001, (float)$timeout), static function () use ($server): void {
-            if (!isset(self::$states[spl_object_id($server)])) {
-                return;
-            }
-            $state = & self::$states[spl_object_id($server)];
-            $state['timer'] = 0;
-            try {
-                $state['endpoint']->handleTimeout();
-                self::processEvents($server);
-                self::flushOutput($server);
-                self::scheduleTimeout($server);
-            } catch (Throwable $e) {
-                Server::log($e);
-            }
-        });
+        (self::$states[spl_object_id($server)]['runtime'] ?? null)?->refreshTimeout();
     }
 }
