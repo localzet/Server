@@ -47,6 +47,8 @@ final class QuicSocketBroker
 {
     private bool $started = false;
     private bool $closed = false;
+    /** @var list<QuicIpcChannel|null> */
+    private array $channels;
     public int $forwarded = 0;
     public int $sent = 0;
     public int $dropped = 0;
@@ -54,13 +56,13 @@ final class QuicSocketBroker
 
     /**
      * @param resource $socket
-     * @param list<QuicIpcChannel> $channels Фиксированные worker IDs 0..N-1.
+     * @param list<QuicIpcChannel|null> $channels Фиксированные worker IDs 0..N-1.
      * @param Closure(Throwable):void $onError
      */
     public function __construct(
         private $socket,
         private readonly EventInterface $loop,
-        private readonly array $channels,
+        array $channels,
         private readonly string $routingKey,
         private readonly Closure $onError,
     ) {
@@ -69,6 +71,7 @@ final class QuicSocketBroker
             || !method_exists(QuicEndpoint::class, 'routePacket')) {
             throw new InvalidArgumentException('Invalid QUIC broker configuration.');
         }
+        $this->channels = $channels;
         // Не принимаем wildcard: исходящий IP должен совпадать с входящим.
         $local = stream_socket_get_name($socket, false);
         if (!is_string($local)) {
@@ -92,12 +95,60 @@ final class QuicSocketBroker
         try {
             $this->loop->onReadable($this->socket, $this->readUdp(...));
             foreach ($this->channels as $channel) {
-                $this->loop->onReadable($channel->socket(), fn () => $this->readWorker($channel));
+                if ($channel !== null) {
+                    $this->loop->onReadable($channel->socket(), fn () => $this->readWorker($channel));
+                }
             }
         } catch (Throwable $error) {
             $this->close();
             throw $error;
         }
+    }
+
+    /**
+     * В master нет event loop: supervisor собирает descriptors всех broker-ов
+     * в один stream_select. Список обновляется после reap/fork.
+     * @return list<resource>
+     */
+    public function readableSockets(): array
+    {
+        if ($this->closed || $this->started) {
+            return [];
+        }
+        $sockets = [$this->socket];
+        foreach ($this->channels as $channel) {
+            if ($channel !== null) {
+                $sockets[] = $channel->socket();
+            }
+        }
+        return $sockets;
+    }
+
+    /** @param resource $socket */
+    public function dispatchReadable($socket): void
+    {
+        if ($this->closed || $this->started) {
+            return;
+        }
+        if ($socket === $this->socket) {
+            $this->readUdp();
+            return;
+        }
+        foreach ($this->channels as $channel) {
+            if ($channel !== null && $channel->socket() === $socket) {
+                $this->readWorker($channel);
+                return;
+            }
+        }
+    }
+
+    /** Меняем только слот, а не число worker-ов или routing key поколения. */
+    public function setChannel(int $worker, ?QuicIpcChannel $channel): void
+    {
+        if ($this->closed || $this->started || !array_key_exists($worker, $this->channels)) {
+            throw new InvalidArgumentException('Cannot replace QUIC broker slot.');
+        }
+        $this->channels[$worker] = $channel;
     }
 
     private function readUdp(): void
@@ -109,7 +160,8 @@ final class QuicSocketBroker
                     break;
                 }
                 $worker = QuicEndpoint::routePacket($packet['datagram'], $this->routingKey, count($this->channels));
-                if ($worker === null || !$this->channels[$worker]->send($packet['address'], $packet['datagram'])) {
+                if ($worker === null || $this->channels[$worker] === null
+                    || !$this->channels[$worker]->send($packet['address'], $packet['datagram'])) {
                     ++$this->dropped;
                 } else {
                     ++$this->forwarded;
@@ -156,7 +208,9 @@ final class QuicSocketBroker
         if ($this->started) {
             $this->loop->offReadable($this->socket);
             foreach ($this->channels as $channel) {
-                $this->loop->offReadable($channel->socket());
+                if ($channel !== null) {
+                    $this->loop->offReadable($channel->socket());
+                }
             }
         }
     }
