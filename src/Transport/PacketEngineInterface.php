@@ -20,7 +20,7 @@ interface PacketEngineInterface
 {
     public function receive(string $datagram, string $remoteAddress, string $localAddress): void;
 
-    /** @return list<array{address:string,datagram:string}> */
+    /** @return list<array{address:string,datagram:string,local_address?:string}> */
     public function drainOutput(): array;
 
     /** Задержка до ближайшего транспортного deadline в секундах. */

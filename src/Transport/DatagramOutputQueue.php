@@ -26,7 +26,7 @@ use SplQueue;
  */
 final class DatagramOutputQueue
 {
-    /** @var SplQueue<array{address:string,datagram:string}> */
+    /** @var SplQueue<array{address:string,datagram:string,local_address?:string}> */
     private SplQueue $packets;
     private int $bytes = 0;
 
@@ -38,7 +38,7 @@ final class DatagramOutputQueue
         $this->packets = new SplQueue();
     }
 
-    /** @param list<array{address:string,datagram:string}> $batch */
+    /** @param list<array{address:string,datagram:string,local_address?:string}> $batch */
     public function appendBatch(array $batch): void
     {
         if (count($batch) > $this->maxPackets - $this->packets->count()) {
@@ -48,7 +48,8 @@ final class DatagramOutputQueue
         $batchBytes = 0;
         foreach ($batch as $packet) {
             if (!is_string($packet['address'] ?? null) || $packet['address'] === ''
-                || !is_string($packet['datagram'] ?? null)) {
+                || !is_string($packet['datagram'] ?? null)
+                || (array_key_exists('local_address', $packet) && (!is_string($packet['local_address']) || $packet['local_address'] === ''))) {
                 throw new InvalidArgumentException('Invalid queued datagram.');
             }
             $length = strlen($packet['datagram']);
@@ -63,7 +64,7 @@ final class DatagramOutputQueue
         $this->bytes += $batchBytes;
     }
 
-    /** @return array{address:string,datagram:string}|null */
+    /** @return array{address:string,datagram:string,local_address?:string}|null */
     public function peek(): ?array
     {
         return $this->packets->isEmpty() ? null : $this->packets->bottom();

@@ -13,6 +13,7 @@ declare(strict_types=1);
 namespace localzet\Server\Transport;
 
 use Closure;
+use LogicException;
 use localzet\Server\Events\EventInterface;
 use Throwable;
 
@@ -26,7 +27,10 @@ final class DatagramTransportRuntime
     private ?DatagramOutputQueue $output;
     private ?int $timerId = null;
     private int $timerGeneration = 0;
-    private bool $writable = false;
+    /** @var resource|null */
+    private $writableSocket = null;
+    /** @var array<string,resource> */
+    private array $paths = [];
     private bool $closed = false;
 
     /**
@@ -50,16 +54,54 @@ final class DatagramTransportRuntime
         int $maxOutputBytes = 1048576,
         private readonly ?Closure $sender = null,
         private readonly ?Closure $onDropped = null,
+        private readonly bool $multiPath = false,
     ) {
         $this->output = new DatagramOutputQueue($maxOutputBytes);
+        $this->paths[$localAddress] = $socket;
     }
 
-    public function receive(string $datagram, string $remoteAddress): void
+    /** @param resource $socket */
+    public function addPath(string $localAddress, $socket): void
+    {
+        if (!$this->multiPath || $this->closed || isset($this->paths[$localAddress])
+            || count($this->paths) >= 2 || !is_resource($socket)) {
+            throw new LogicException('Unable to register UDP path.');
+        }
+        $this->paths[$localAddress] = $socket;
+    }
+
+    /** Снимаем watcher до закрытия ресурса его владельцем. */
+    public function removePath(string $localAddress): void
+    {
+        if (!$this->multiPath || !isset($this->paths[$localAddress])) {
+            return;
+        }
+        if ($this->writableSocket === $this->paths[$localAddress]) {
+            $this->unwatchWritable();
+        }
+        unset($this->paths[$localAddress]);
+    }
+
+    /** @param array{address:string,datagram:string,local_address?:string} $packet
+     * @return resource|null
+     */
+    private function resolveSocket(array $packet)
+    {
+        return $this->multiPath
+            ? ($this->paths[$packet['local_address'] ?? ''] ?? null)
+            : $this->socket;
+    }
+
+    public function receive(string $datagram, string $remoteAddress, ?string $localAddress = null): void
     {
         if ($this->closed) {
             return;
         }
-        $this->engine->receive($datagram, $remoteAddress, $this->localAddress);
+        $localAddress ??= $this->localAddress;
+        if (!isset($this->paths[$localAddress])) {
+            return;
+        }
+        $this->engine->receive($datagram, $remoteAddress, $localAddress);
         ($this->onRead)(strlen($datagram));
         $this->progress();
     }
@@ -77,17 +119,17 @@ final class DatagramTransportRuntime
 
     public function flushOutput(): void
     {
-        if ($this->closed || !is_resource($this->socket) || $this->output === null) {
+        if ($this->closed || $this->paths === [] || $this->output === null) {
             return;
         }
         // Не извлекаем новый native batch, пока предыдущий не передан сокету.
-        if (!DatagramSocketIo::flush($this->socket, $this->output, $this->onSent, $this->sender, $this->onDropped)) {
+        if (!DatagramSocketIo::flush(reset($this->paths), $this->output, $this->onSent, $this->sender, $this->onDropped, $this->multiPath ? $this->resolveSocket(...) : null)) {
             $this->watchWritable();
             return;
         }
         $this->unwatchWritable();
         $this->output->appendBatch($this->engine->drainOutput());
-        if (!DatagramSocketIo::flush($this->socket, $this->output, $this->onSent, $this->sender, $this->onDropped)) {
+        if (!DatagramSocketIo::flush(reset($this->paths), $this->output, $this->onSent, $this->sender, $this->onDropped, $this->multiPath ? $this->resolveSocket(...) : null)) {
             $this->watchWritable();
         }
     }
@@ -99,11 +141,14 @@ final class DatagramTransportRuntime
 
     private function watchWritable(): void
     {
-        if ($this->closed || $this->writable || !is_resource($this->socket)) {
+        $packet = $this->output?->peek();
+        $socket = $packet === null ? null : $this->resolveSocket($packet);
+        if ($this->closed || !is_resource($socket) || $this->writableSocket === $socket) {
             return;
         }
-        $this->loop->onWritable($this->socket, function (): void {
-            if ($this->closed) {
+        $this->unwatchWritable();
+        $this->loop->onWritable($socket, function () use ($socket): void {
+            if ($this->closed || $this->writableSocket !== $socket) {
                 return;
             }
             try {
@@ -113,16 +158,15 @@ final class DatagramTransportRuntime
                 ($this->onError)($e);
             }
         });
-        $this->writable = true;
+        $this->writableSocket = $socket;
     }
 
     private function unwatchWritable(): void
     {
-        if ($this->writable) {
-            $this->writable = false;
-            if (is_resource($this->socket)) {
-                $this->loop->offWritable($this->socket);
-            }
+        $socket = $this->writableSocket;
+        $this->writableSocket = null;
+        if (is_resource($socket)) {
+            $this->loop->offWritable($socket);
         }
     }
 
@@ -174,5 +218,6 @@ final class DatagramTransportRuntime
         $this->unwatchWritable();
         $this->output = null;
         $this->socket = null;
+        $this->paths = [];
     }
 }

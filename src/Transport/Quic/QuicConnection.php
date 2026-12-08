@@ -53,9 +53,15 @@ final class QuicConnection implements MultiplexedConnectionInterface
         private readonly QuicStreamEngine $engine,
         private readonly int $id,
         private string $remoteAddress,
-        private readonly string $localAddress,
+        private string $localAddress,
         private readonly bool $localIsServer = true,
     ) {
+    }
+
+    /** @internal Только после подтверждения native пути. */
+    public function nativeLocalAddressChanged(string $address): void
+    {
+        $this->localAddress = $address;
     }
 
     public function getId(): int

@@ -86,11 +86,21 @@ abstract class QuicEngine implements PacketEngineInterface, QuicStreamEngine, Qu
 
     public function receive(string $datagram, string $remoteAddress, string $localAddress): void
     {
-        if ($this->localAddress !== null && $localAddress !== $this->localAddress) {
+        if (!$this->allowsLocalAddress($localAddress)) {
             throw new LogicException('A QUIC engine owns one local address.');
         }
-        $this->localAddress = $localAddress;
+        $this->localAddress ??= $localAddress;
         $this->endpoint->receive($datagram, $remoteAddress, $localAddress);
+    }
+
+    protected function allowsLocalAddress(string $address): bool
+    {
+        return $this->localAddress === null || $this->localAddress === $address;
+    }
+
+    protected function onNativeEvent(QuicConnection $connection, array $event): bool
+    {
+        return false;
     }
 
     public function drainOutput(): array
@@ -274,7 +284,9 @@ abstract class QuicEngine implements PacketEngineInterface, QuicStreamEngine, Qu
                         ($this->onConnection)($connection);
                     }
                 } elseif ($connection !== null && !$connection->isClosed()) {
-                    $connection->dispatch($event);
+                    if (!$this->onNativeEvent($connection, $event)) {
+                        $connection->dispatch($event);
+                    }
                 }
             } catch (Throwable $error) {
                 $this->failConnection($error, $connection);
