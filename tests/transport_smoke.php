@@ -80,4 +80,33 @@ transportOk(is_resource($udpSocket), 'server UDP peer does not own listening soc
 $client->close();
 fclose($udpSocket);
 
+// Сокеты принадлежат Server, а операции привязки и watcher lifecycle вынесены.
+$listener = \localzet\Server\Runtime\ListenerSocket::bind('tcp://127.0.0.1:0', 'test listener', false, null, 16, false);
+$companion = \localzet\Server\Runtime\ListenerSocket::bindCompanionUdp($listener, 'test listener');
+transportOk(stream_socket_get_name($listener, false) === stream_socket_get_name($companion, false), 'TCP and companion UDP share actual ephemeral port');
+transportOk(!stream_get_meta_data($listener)['blocked'] && !stream_get_meta_data($companion)['blocked'], 'listener sockets are nonblocking');
+$listenerAddress = stream_socket_get_name($listener, false);
+$connection = stream_socket_client('udp://' . $listenerAddress);
+$listenerLoop = new Select();
+$receivedCount = 0;
+$read = static function ($socket) use (&$receivedCount): void {
+    stream_socket_recvfrom($socket, 65535);
+    $receivedCount++;
+};
+\localzet\Server\Runtime\ListenerSocket::resume($companion, $listenerLoop, $read);
+\localzet\Server\Runtime\ListenerSocket::pause($companion, $listenerLoop);
+fwrite($connection, 'test');
+$listenerLoop->delay(0.01, static fn () => $listenerLoop->stop());
+$listenerLoop->run();
+transportOk($receivedCount === 0, 'paused listener does not dispatch readable events');
+\localzet\Server\Runtime\ListenerSocket::resume($companion, $listenerLoop, $read);
+$listenerLoop->delay(0.05, static fn () => $listenerLoop->stop());
+$listenerLoop->run();
+transportOk($receivedCount === 1, 'resumed listener dispatches queued datagram');
+\localzet\Server\Runtime\ListenerSocket::close($companion, $listenerLoop);
+\localzet\Server\Runtime\ListenerSocket::close($listener, $listenerLoop);
+\localzet\Server\Runtime\ListenerSocket::close($listener, $listenerLoop);
+transportOk($listener === null && $companion === null, 'listener close clears resources and is idempotent');
+fclose($connection);
+
 echo "TRANSPORT_CONTRACTS=ok\n";

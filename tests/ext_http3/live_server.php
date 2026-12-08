@@ -70,6 +70,9 @@ $handleRequest = static function (HttpRequestInterface $request, \localzet\Serve
                 FILE_APPEND | LOCK_EX,
             );
         });
+        // Проверяем остановку после pauseAccept: worker должен вновь читать
+        // QUIC ACK, не возобновляя приём TCP-соединений.
+        $connection->server->pauseAccept();
         file_put_contents((string)getenv('LOCALZET_TEST_HTTP3_DRAIN_FILE'), "accepted\n");
         return;
     }
