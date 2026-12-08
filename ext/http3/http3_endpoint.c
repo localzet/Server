@@ -1110,7 +1110,8 @@ static int quic_generate_local_cid(h3_endpoint *endpoint, ngtcp2_cid *cid, size_
 
 /* Initial без выданного CID стабильно распределяем по DCID, независимо
  * от NAT tuple. Только корректный v1 Initial может создать новый маршрут. */
-static int quic_packet_worker(const uint8_t *packet, size_t len, const uint8_t key[32], size_t count)
+static int quic_packet_worker(const uint8_t *packet, size_t len, const uint8_t key[32], size_t count,
+                              const uint8_t *accepting)
 {
     ngtcp2_version_cid vc;
     ngtcp2_pkt_hd hd;
@@ -1133,7 +1134,15 @@ static int quic_packet_worker(const uint8_t *packet, size_t len, const uint8_t k
     if (gnutls_hmac_fast(GNUTLS_MAC_SHA256, key, 32, input, vc.dcidlen + 1, digest) != 0) return -1;
     hash = ((uint32_t)digest[0] << 24) | ((uint32_t)digest[1] << 16)
         | ((uint32_t)digest[2] << 8) | digest[3];
-    return (int)(hash % count);
+    /* Только Initial без выданного CID может выбрать другой слот.
+     * Для уже выданных CID маска admission не меняет владельца. */
+    owner = (int)(hash % count);
+    if (accepting == NULL) return owner;
+    for (size_t i = 0; i < count; ++i) {
+        size_t candidate = ((size_t)owner + i) % count;
+        if (accepting[candidate] == 1) return (int)candidate;
+    }
+    return -1;
 }
 
 static int h3_register_cid(h3_connection *connection, ngtcp2_cid *cid, size_t cidlen)
@@ -2121,6 +2130,7 @@ ZEND_BEGIN_ARG_INFO_EX(arginfo_quic_route_packet, 0, 0, 3)
     ZEND_ARG_TYPE_INFO(0, datagram, IS_STRING, 0)
     ZEND_ARG_TYPE_INFO(0, key, IS_STRING, 0)
     ZEND_ARG_TYPE_INFO(0, workerCount, IS_LONG, 0)
+    ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, acceptingWorkers, IS_STRING, 1, "null")
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_quic_migrate, 0, 0, 2)
@@ -3115,20 +3125,35 @@ PHP_METHOD(QuicEndpoint, migrateLocalAddress)
 
 PHP_METHOD(QuicEndpoint, routePacket)
 {
-    zend_string *datagram, *key;
+    zend_string *datagram, *key, *accepting = NULL;
     zend_long count;
     int worker;
-    ZEND_PARSE_PARAMETERS_START(3, 3)
+    ZEND_PARSE_PARAMETERS_START(3, 4)
         Z_PARAM_STR(datagram)
         Z_PARAM_STR(key)
         Z_PARAM_LONG(count)
+        Z_PARAM_OPTIONAL
+        Z_PARAM_STR_OR_NULL(accepting)
     ZEND_PARSE_PARAMETERS_END();
     if (ZSTR_LEN(key) != 32 || count < 1 || count > 65536) {
         zend_value_error("QUIC routing requires a 32-byte key and 1..65536 workers.");
         RETURN_THROWS();
     }
+    if (accepting != NULL) {
+        if (ZSTR_LEN(accepting) != (size_t)count) {
+            zend_value_error("QUIC admission mask must contain one byte per worker.");
+            RETURN_THROWS();
+        }
+        for (size_t i = 0; i < (size_t)count; ++i) {
+            if ((unsigned char)ZSTR_VAL(accepting)[i] > 1) {
+                zend_value_error("QUIC admission mask bytes must be 0 or 1.");
+                RETURN_THROWS();
+            }
+        }
+    }
     worker = quic_packet_worker((const uint8_t *)ZSTR_VAL(datagram), ZSTR_LEN(datagram),
-                                (const uint8_t *)ZSTR_VAL(key), (size_t)count);
+                                (const uint8_t *)ZSTR_VAL(key), (size_t)count,
+                                accepting != NULL ? (const uint8_t *)ZSTR_VAL(accepting) : NULL);
     if (worker < 0) RETURN_NULL();
     RETURN_LONG(worker);
 }

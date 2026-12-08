@@ -2809,6 +2809,9 @@ class Server
         self::$gracefulStop = $graceful;
         self::$status = self::STATUS_SHUTDOWN;
         $signal = $graceful && defined('SIGQUIT') ? SIGQUIT : SIGINT;
+        foreach (self::$servers as $server) {
+            $server->quicSlots?->broker()->stopAdmissions();
+        }
         foreach (self::$pidMap as $pids) {
             foreach ($pids as $pid) {
                 @posix_kill($pid, $signal);
@@ -2877,6 +2880,10 @@ class Server
         }
         if ($next !== null) {
             self::$reloadCurrent = $next + ['started_at' => microtime(true)];
+            // До сигнала прекращаем новые Initial для заменяемого слота.
+            // Проверенные серверные CID продолжают идти прежнему владельцу.
+            $owner = self::$servers[$next['server_id']] ?? null;
+            $owner?->quicSlots?->broker()->drainWorker(self::$childIdMap[$next['pid']] ?? 0);
             $signal = $next['graceful'] && defined('SIGUSR2') ? SIGUSR2 : SIGUSR1;
             @posix_kill($next['pid'], $signal);
             self::writeMasterStatusSnapshot();

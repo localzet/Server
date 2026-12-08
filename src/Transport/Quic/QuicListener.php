@@ -162,7 +162,8 @@ final class QuicListener
             throw new InvalidArgumentException('quic:// requires one worker or worker_broker=1 with 2..64 workers, no reusePort and no byte-stream codec.');
         }
         if ($broker === 1 && (DIRECTORY_SEPARATOR !== '/' || !function_exists('pcntl_fork')
-            || !function_exists('posix_kill') || !method_exists(QuicEndpoint::class, 'routePacket'))) {
+            || !function_exists('posix_kill') || !method_exists(QuicEndpoint::class, 'routePacket')
+            || (new \ReflectionMethod(QuicEndpoint::class, 'routePacket'))->getNumberOfParameters() < 4)) {
             throw new RuntimeException('QUIC worker_broker requires Unix supervisor and native CID routing.');
         }
         if ($server->maxRequests > 0) {

@@ -128,7 +128,7 @@ final class QuicEndpoint
     }
 
     /** Маршрут по серверному CID или первоначальному v1 Initial; null — отбросить пакет. */
-    public static function routePacket(string $datagram, string $key, int $workerCount): ?int
+    public static function routePacket(string $datagram, string $key, int $workerCount, ?string $acceptingWorkers = null): ?int
     {
     }
 
