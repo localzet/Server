@@ -227,6 +227,30 @@ ok($pipeSource->getStatus() === TcpConnection::STATUS_CLOSED && $pipeDestination
 fclose($sourcePeer);
 fclose($destinationPeer);
 
+// Runtime-снимки не должны смешиваться между master/worker и запросами CLI.
+$snapshotStore = \localzet\Server\Runtime\RuntimeSnapshotStore::class;
+$snapshotDir = sys_get_temp_dir() . '/localzet-snapshot-' . bin2hex(random_bytes(8));
+ok(mkdir($snapshotDir, 0700), 'runtime snapshot fixture directory');
+$snapshotFile = $snapshotDir . '/worker-11.json';
+try {
+    $snapshot = ['master_pid' => 10, 'pid' => 11, 'updated_at' => 100.0, 'connection_details' => []];
+    $snapshotStore::writeAtomically($snapshotFile, json_encode($snapshot, JSON_PRESERVE_ZERO_FRACTION), 0600);
+    $read = $snapshotStore::readJson($snapshotFile);
+    ok($read === $snapshot, 'runtime snapshot atomically published');
+    ok($snapshotStore::matchesWorker($read, 10, 11, true, 100.0), 'fresh empty connection list is valid');
+    ok(!$snapshotStore::matchesWorker($read, 12, 11), 'runtime snapshot rejects stale master PID');
+    ok(!$snapshotStore::matchesWorker($read, 10, 12), 'runtime snapshot rejects wrong worker PID');
+    ok(!$snapshotStore::matchesWorker($read, 10, 11, true, 101.0), 'connections rejects stale snapshot');
+    $heartbeat = array_replace($snapshot, ['connection_details' => null]);
+    ok($snapshotStore::matchesWorker($heartbeat, 10, 11) && !$snapshotStore::matchesWorker($heartbeat, 10, 11, true), 'heartbeat is not a connection detail snapshot');
+    $snapshotStore::writeAtomically($snapshotFile, 'invalid json', 0600);
+    ok($snapshotStore::readJson($snapshotFile) === null, 'invalid snapshot is rejected');
+    ok(count(glob($snapshotDir . '/.*.tmp') ?: []) === 0, 'atomic publication leaves no temporary files');
+} finally {
+    @unlink($snapshotFile);
+    @rmdir($snapshotDir);
+}
+
 // Rolling reload выбирает только один живой PID, без реальных сигналов и fork.
 $reloadPolicy = \localzet\Server\Runtime\RollingReloadPolicy::class;
 $pidFixture = [1 => [11 => 11, 12 => 12], 2 => [21 => 21], 3 => [31 => 31]];
