@@ -280,9 +280,11 @@ foreach ([
 ] as [$remote, $local]) {
     foreach (['', "bin\0ary", str_repeat('x', 65535)] as $ipcData) {
         $frame = $ipc::encode($remote, $ipcData, $local);
-        transportOk(substr($frame, 0, 2) === "Q\x03" && strlen($frame) === 50 + strlen($ipcData)
+        transportOk(
+            substr($frame, 0, 2) === "Q\x03" && strlen($frame) === 50 + strlen($ipcData)
             && $ipc::decode($frame) === ['address' => $remote, 'datagram' => $ipcData, 'local_address' => $local],
-            'IPC v3 preserves scoped path and binary payload');
+            'IPC v3 preserves scoped path and binary payload'
+        );
     }
 }
 $v3 = $ipc::encode('[fe80::1%3]:1234', 'data', '[fe80::2%3]:443');
