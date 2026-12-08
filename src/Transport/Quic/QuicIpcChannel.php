@@ -112,7 +112,9 @@ final class QuicIpcChannel
     {
         $frame = self::encode($address, $datagram);
         $written = @stream_socket_sendto($this->socket, $frame);
-        if ($written === false) {
+        // PHP streams при EAGAIN могут вернуть 0 вместо false.
+        // Frame всегда содержит непустой заголовок; ноль означает отсутствие записи.
+        if ($written === false || $written === 0) {
             return false;
         }
         if ($written !== strlen($frame)) {
