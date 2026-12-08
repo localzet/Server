@@ -54,6 +54,26 @@ checkRouting($client->getRoutingStats() === $empty, 'Pending client routes leake
 unset($server, $client);
 echo "QUIC_INITIAL_ROUTE_ISOLATION=ok\n";
 
+// Одинаковые peer tuple и Initial DCID на разных локальных IP независимы.
+$server = new QuicEndpoint(array_replace($serverOptions, ['local_address_metadata' => 1]));
+$client = new QuicEndpoint($clientOptions);
+$cid = $client->connect($serverAddress, '127.0.0.1:20001', 'localhost');
+$initial = $client->drainOutput()[0]['datagram'];
+foreach (['127.0.0.1:4433', '127.0.0.2:4433'] as $local) {
+    $server->receive($initial, '127.0.0.1:20001', $local);
+    $output = $server->drainOutput();
+    checkRouting($output !== [], 'Missing local-path handshake output.');
+    foreach ($output as $packet) {
+        checkRouting(($packet['local_address'] ?? '') === $local, 'Handshake output used another local IP.');
+    }
+}
+checkRouting($server->getRoutingStats()['connections'] === 2, 'Initial aliases crossed local addresses.');
+$server->abortConnection(1);
+$server->abortConnection(2);
+checkRouting($server->getRoutingStats() === $empty, 'Multi-address routing entries leaked.');
+echo "QUIC_INITIAL_LOCAL_ADDRESS_ISOLATION=ok\n";
+unset($server, $client);
+
 // Независимые TLS-соединения с одинаковым stream ID на одном endpoint.
 $server = new QuicEndpoint($serverOptions);
 $clients = [];

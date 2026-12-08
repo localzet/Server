@@ -101,10 +101,14 @@ $onConnection = static function (QuicConnection $connection) use ($trace): void 
     };
 };
 if (getenv('LOCALZET_QUIC_SERVER_LISTENER')) {
-    $server = new Server('quic://127.0.0.1:0', [
+    $wildcard = getenv('LOCALZET_QUIC_WILDCARD') === '1';
+    $server = new Server($wildcard ? 'quic://0.0.0.0:0' : 'quic://127.0.0.1:0', [
         'ssl' => ['local_cert' => $certificate, 'local_pk' => $key],
         'quic' => ['alpn' => 'localzet-php-test/1', 'max_body_bytes' => 4096, 'max_streams' => 32, 'max_datagram_frame_size' => 1200, 'pmtu_socket' => 1, 'udp_error_queue' => 1, 'allow_rebinding' => 1, 'allow_ip_migration' => 1],
     ]);
+    if ($wildcard) {
+        $server->quicOptions['udp_pktinfo'] = 1;
+    }
     $server->name = 'integration-raw-quic';
     $server->count = 2;
     try {
@@ -116,7 +120,12 @@ if (getenv('LOCALZET_QUIC_SERVER_LISTENER')) {
         }
     }
     $server->count = 1;
-    $server->onQuicConnection = $onConnection;
+    $server->onQuicConnection = static function (QuicConnection $connection) use ($onConnection, $trace, $wildcard): void {
+        if ($wildcard) {
+            file_put_contents($trace . '.local', $connection->getLocalAddress() . "\n", FILE_APPEND);
+        }
+        $onConnection($connection);
+    };
     $server->onQuicPathValidated = static function (QuicConnection $connection, string $previous) use ($trace): void {
         file_put_contents($trace . '.path', $previous . ' ' . $connection->getRemoteAddress() . "\n", FILE_APPEND);
     };
