@@ -72,20 +72,8 @@ class AsyncUdpConnection extends ConnectionInterface implements JsonSerializable
 
         [$scheme, $address] = $this->parseRemoteAddress($remoteAddress);
         if ($scheme !== 'udp') {
-            $protocolName = ucfirst($scheme);
-            if (!preg_match('/^[A-Za-z][A-Za-z0-9]*$/D', $protocolName)) {
-                throw new RuntimeException("Invalid UDP protocol scheme: $scheme");
-            }
-
-            $globalProtocol = "\\Protocols\\$protocolName";
-            $localzetProtocol = "\\localzet\\Server\\Protocols\\$protocolName";
-            if (class_exists($globalProtocol)) {
-                $this->protocol = $globalProtocol;
-            } elseif (class_exists($localzetProtocol)) {
-                $this->protocol = $localzetProtocol;
-            } else {
-                throw new RuntimeException("UDP protocol class for scheme '$scheme' not found.");
-            }
+            $definition = \localzet\Server\Protocols\ProtocolRegistry::resolveClient($scheme, true);
+            $this->protocol = $definition['protocol'];
         }
 
         $this->remoteAddress = $address;
@@ -289,7 +277,7 @@ class AsyncUdpConnection extends ConnectionInterface implements JsonSerializable
     /** @return array{0:string,1:string} */
     protected function parseRemoteAddress(string $remoteAddress): array
     {
-        if (!preg_match('~^([A-Za-z][A-Za-z0-9]*)://(.+)$~D', $remoteAddress, $match)) {
+        if (!preg_match('~^([A-Za-z][A-Za-z0-9+.-]*)://(.+)$~D', $remoteAddress, $match)) {
             return ['udp', $remoteAddress];
         }
         return [strtolower($match[1]), $match[2]];

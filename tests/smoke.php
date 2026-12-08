@@ -186,6 +186,65 @@ ok($pipeSource->getStatus() === TcpConnection::STATUS_CLOSED && $pipeDestination
 fclose($sourcePeer);
 fclose($destinationPeer);
 
+// Проверяем подключение внешних кодеков без копирования в namespace Server.
+$registry = \localzet\Server\Protocols\ProtocolRegistry::class;
+$registry->register('smoke+tcp', 'tcp', BatchSmokeProtocol::class, BatchSmokeProtocol::class);
+$registry->register('smoke+tcp', 'tcp', BatchSmokeProtocol::class, BatchSmokeProtocol::class);
+$registry->register('smoke+udp', 'udp', BatchSmokeProtocol::class, BatchSmokeProtocol::class);
+$registry->register('smoke-tls', 'ssl', BatchSmokeProtocol::class, BatchSmokeProtocol::class);
+$registry->register('smoke-listener', 'tcp', BatchSmokeProtocol::class);
+$registry->register('smoke-client', 'tcp', null, BatchSmokeProtocol::class);
+foreach (['smoke+tcp' => 'tcp', 'smoke+udp' => 'udp', 'smoke-tls' => 'ssl'] as $scheme => $transport) {
+    $registeredServer = new Server($scheme . '://127.0.0.1:0');
+    ok($registeredServer->transport === $transport && $registeredServer->protocol === BatchSmokeProtocol::class, "registered $transport listener resolves codec");
+}
+$registeredTcp = new \localzet\Server\Connection\AsyncTcpConnection('smoke+tcp://127.0.0.1:1234', [], new Select());
+$registeredTls = new \localzet\Server\Connection\AsyncTcpConnection('smoke-tls://127.0.0.1:1234', [], new Select());
+$registeredUdp = new AsyncUdpConnection('smoke+udp://127.0.0.1:1234', [], new Select());
+ok($registeredTcp->protocol === BatchSmokeProtocol::class && $registeredTcp->transport === 'tcp', 'registered TCP client resolves codec');
+ok($registeredTls->protocol === BatchSmokeProtocol::class && $registeredTls->transport === 'ssl', 'registered TLS client resolves codec');
+ok($registeredUdp->protocol === BatchSmokeProtocol::class, 'registered UDP client resolves codec');
+$registeredTcp->destroy();
+$registeredTls->destroy();
+$registeredUdp->close();
+foreach ([
+    static fn () => $registry->register('https', 'tcp', BatchSmokeProtocol::class),
+    static fn () => $registry->register('smoke+tcp', 'udp', BatchSmokeProtocol::class),
+    static fn () => $registry->register('invalid', 'quic', BatchSmokeProtocol::class),
+    static fn () => $registry->register('invalid', 'tcp', stdClass::class),
+    static fn () => $registry->resolveListener('smoke-client://127.0.0.1:0'),
+    static fn () => $registry->resolveClient('smoke-listener'),
+    static fn () => $registry->resolveClient('smoke+udp'),
+    static fn () => $registry->resolveClient('smoke+tcp', true),
+] as $invalidRegistration) {
+    $rejected = false;
+    try {
+        $invalidRegistration();
+    } catch (InvalidArgumentException|RuntimeException) {
+        $rejected = true;
+    }
+    ok($rejected, 'registry rejects conflicting scheme, role or transport');
+}
+foreach ([
+    'tcp' => ['tcp', null, 'tcp'],
+    'udp' => ['udp', null, 'udp'],
+    'unix' => ['unix', null, 'unix'],
+    'ssl' => ['ssl', null, 'tcp'],
+    'http' => ['tcp', Http::class, 'tcp'],
+    'https' => ['ssl', Http::class, 'tcp'],
+    'h2' => ['ssl', \localzet\Server\Protocols\Http2::class, 'tcp'],
+    'ws' => ['tcp', Websocket::class, 'tcp'],
+    'wss' => ['ssl', Websocket::class, 'tcp'],
+    'text' => ['tcp', \localzet\Server\Protocols\Text::class, 'tcp'],
+    'frame' => ['tcp', Frame::class, 'tcp'],
+    'redis' => ['tcp', Redis::class, 'tcp'],
+] as $scheme => [$transport, $protocol, $socketScheme]) {
+    $address = $scheme === 'unix' ? '/tmp/localzet-registry.sock' : '127.0.0.1:0';
+    $definition = $registry->resolveListener("$scheme://$address");
+    ok($definition === ['scheme' => $scheme, 'transport' => $transport, 'protocol' => $protocol, 'socket' => "$socketScheme://$address"], "legacy $scheme listener unchanged");
+}
+ok($registry->resolveClient('text')['protocol'] === '\\localzet\\Server\\Protocols\\Text', 'legacy client protocol namespace unchanged');
+
 // Совместимость TLS проверяется и без установленного нативного расширения.
 $http3 = \localzet\Server\Protocols\Http3::class;
 ok($http3::supportsTlsOptions(['local_cert' => 'cert.pem', 'verify_peer' => false]), 'HTTP/3 accepts basic TLS policy');

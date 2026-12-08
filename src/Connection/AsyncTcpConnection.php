@@ -698,20 +698,9 @@ class AsyncTcpConnection extends TcpConnection
             $this->context->wsPath = $this->remoteURI;
             $this->context->wsHost = $host;
         } else {
-            if (!preg_match('/^[a-zA-Z][a-zA-Z0-9]*$/', $this->scheme)) {
-                throw new RuntimeException("Invalid protocol scheme '{$this->scheme}'.");
-            }
-            $class = ucfirst($this->scheme);
-            $global = "\\Protocols\\{$class}";
-            $local = "\\localzet\\Server\\Protocols\\{$class}";
-            if (class_exists($global)) {
-                $this->protocol = $global;
-            } elseif (class_exists($local)) {
-                $this->protocol = $local;
-            } else {
-                throw new RuntimeException("Application protocol for '{$this->scheme}' was not found.");
-            }
-            $this->transport = 'tcp';
+            $definition = \localzet\Server\Protocols\ProtocolRegistry::resolveClient($this->scheme);
+            $this->protocol = $definition['protocol'];
+            $this->transport = $definition['transport'];
         }
 
         $this->remotePort = isset($info['port']) ? (int)$info['port'] : $this->defaultPortForScheme($this->scheme);
