@@ -83,6 +83,10 @@ final class QuicEndpoint
     {
     }
 
+    public function openStream(int $connectionId, bool $bidirectional = true): ?int
+    {
+    }
+
     public function submitStream(int $connectionId, int $streamId, string $data): void
     {
     }

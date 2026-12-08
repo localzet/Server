@@ -56,8 +56,17 @@ while (hrtime(true) < $deadline) {
             'length' => strlen($event['data']),
             'sha256' => hash('sha256', $event['data']),
         ]) . "\n", FILE_APPEND);
-        if ($event['bidirectional']) {
+        if ($event['bidirectional'] && ($event['stream_id'] & 1) === 0) {
             $endpoint->submitStream($event['connection_id'], $event['stream_id'], $event['data']);
+        }
+        if ($event['data'] === 'open-server-streams') {
+            $bidi = $endpoint->openStream($event['connection_id']);
+            $uni = $endpoint->openStream($event['connection_id'], false);
+            if ($bidi === null || $uni === null || ($bidi & 3) !== 1 || ($uni & 3) !== 3) {
+                throw new RuntimeException('Unexpected server stream IDs or flow control.');
+            }
+            $endpoint->submitStream($event['connection_id'], $bidi, "server-bidi\x00");
+            $endpoint->submitStream($event['connection_id'], $uni, "server-uni\x00");
         }
     }
     foreach ($endpoint->drainOutput() as $packet) {
