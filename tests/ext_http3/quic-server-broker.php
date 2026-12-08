@@ -70,13 +70,16 @@ $server->onQuicUdpError = static function (): void {
 $server->onQuicError = static function (Throwable $error): void {
     fwrite(STDERR, (string)$error . "\n");
 };
+$server->onServerReload = static function (Server $server) use ($trace): void {
+    file_put_contents($trace . '.reload', $server->id . ' ' . getmypid() . "\n", FILE_APPEND | LOCK_EX);
+};
 $server->onServerStop = static function (Server $server) use ($trace): void {
     file_put_contents($trace . '.stop', $server->id . ' ' . getmypid() . "\n", FILE_APPEND | LOCK_EX);
 };
 Server::$pidFile = $ready . '.pid';
 Server::$statusFile = $ready . '.status';
 Server::$logFile = $ready . '.log';
-Server::$stopTimeout = 3;
+Server::$stopTimeout = 8;
 $argv = [$script, 'start'];
 $_SERVER['argv'] = $argv;
 Server::runAll();

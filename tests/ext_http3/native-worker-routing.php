@@ -80,6 +80,11 @@ for ($i = 0; $i < $count; ++$i) {
     $owner = QuicEndpoint::routePacket($initial, $key, $workerCount);
     routingAssert(is_int($owner) && $owner >= 0 && $owner < $workerCount
         && QuicEndpoint::routePacket($initial, $key, $workerCount) === $owner, 'Initial route unstable.');
+    $mask = str_repeat("\0", $workerCount);
+    routingAssert(QuicEndpoint::routePacket($initial, $key, $workerCount, $mask) === null, 'Initial admitted without an available worker.');
+    $alternate = ($owner + 1) % $workerCount;
+    $mask[$alternate] = "\1";
+    routingAssert(QuicEndpoint::routePacket($initial, $key, $workerCount, $mask) === $alternate, 'Initial was not reassigned.');
     $expectedWorkers[$address] = $owner;
     $seenWorkers[$owner] = true;
     $clients[$address] = [$client, $id, 'worker:' . $address];
@@ -147,6 +152,7 @@ while (count($echoed) < $count && hrtime(true) < $deadline) {
 routingAssert(count($echoed) === $count && count($shortPackets) === $count, 'Worker echo timed out.');
 foreach ($shortPackets as $address => $data) {
     $owner = $expectedWorkers[$address];
+    routingAssert(QuicEndpoint::routePacket($data, $key, $workerCount, str_repeat("\0", $workerCount)) === $owner, 'Established CID was rerouted during drain.');
     // Short header: первый байт, затем 18 байт CID. Проверяем каждый байт CID.
     for ($i = 1; $i <= 18; ++$i) {
         $altered = $data;

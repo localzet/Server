@@ -55,6 +55,8 @@ final class QuicSocketBroker
     public int $packetTooBig = 0;
     /** @var list<QuicIpcChannel|null> */
     private array $channels;
+    private string $acceptingWorkers;
+    private bool $admissionsStopped = false;
     public int $forwarded = 0;
     public int $sent = 0;
     public int $dropped = 0;
@@ -78,10 +80,12 @@ final class QuicSocketBroker
         $this->ownerPid = (int)getmypid();
         if (!is_resource($socket) || !array_is_list($channels) || count($channels) < 1
             || count($channels) > 65536 || strlen($routingKey) !== 32
-            || !method_exists(QuicEndpoint::class, 'routePacket')) {
+            || !method_exists(QuicEndpoint::class, 'routePacket')
+            || (new \ReflectionMethod(QuicEndpoint::class, 'routePacket'))->getNumberOfParameters() < 4) {
             throw new InvalidArgumentException('Invalid QUIC broker configuration.');
         }
         $this->channels = $channels;
+        $this->acceptingWorkers = implode('', array_map(static fn (?QuicIpcChannel $channel): string => $channel === null ? "\0" : "\1", $channels));
         // Не принимаем wildcard: исходящий IP должен совпадать с входящим.
         $local = stream_socket_get_name($socket, false);
         if (!is_string($local)) {
@@ -218,6 +222,21 @@ final class QuicSocketBroker
             throw new InvalidArgumentException('Cannot replace QUIC broker slot.');
         }
         $this->channels[$worker] = $channel;
+        $this->acceptingWorkers[$worker] = $channel !== null && !$this->admissionsStopped ? "\1" : "\0";
+    }
+
+    /** Прекращаем только admission; CID существующих соединений остаются привязаны к слоту. */
+    public function drainWorker(int $worker): void
+    {
+        if (array_key_exists($worker, $this->channels)) {
+            $this->acceptingWorkers[$worker] = "\0";
+        }
+    }
+
+    public function stopAdmissions(): void
+    {
+        $this->admissionsStopped = true;
+        $this->acceptingWorkers = str_repeat("\0", count($this->channels));
     }
 
     private function readUdp(): void
@@ -231,7 +250,7 @@ final class QuicSocketBroker
                 if ($packet === null) {
                     break;
                 }
-                $worker = QuicEndpoint::routePacket($packet['datagram'], $this->routingKey, count($this->channels));
+                $worker = QuicEndpoint::routePacket($packet['datagram'], $this->routingKey, count($this->channels), $this->acceptingWorkers);
                 if ($worker === null || $this->channels[$worker] === null
                     || !$this->channels[$worker]->send($packet['address'], $packet['datagram'])) {
                     ++$this->dropped;
