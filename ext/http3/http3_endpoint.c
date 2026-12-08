@@ -991,8 +991,8 @@ static int h3_reset_stream(nghttp3_conn *http, int64_t stream_id,
         ? 0 : NGHTTP3_ERR_CALLBACK_FAILURE;
 }
 
-/* Первый raw API буферизует один входящий поток до FIN. Он не разбирает
- * HTTP/3, не открывает локальные потоки и не обещает streaming flow control. */
+/* Raw API буферизует входящее направление до FIN, независимо от отправки.
+ * Он не разбирает HTTP/3 и пока не предоставляет streaming flow control. */
 static int quic_recv_raw_stream(h3_connection *connection, uint32_t flags,
                                 int64_t stream_id, uint64_t offset,
                                 const uint8_t *data, size_t len)
@@ -1002,10 +1002,11 @@ static int quic_recv_raw_stream(h3_connection *connection, uint32_t flags,
     size_t cap = endpoint->max_body_bytes < endpoint->max_buffer_bytes
         ? endpoint->max_body_bytes : endpoint->max_buffer_bytes;
     size_t extra = (flags & NGTCP2_STREAM_DATA_FLAG_FIN) != 0 ? 256 : 0;
-    if (!connection->connected || stream_id < 0 || (stream_id & 1) != 0)
+    if (!connection->connected || stream_id < 0 || (stream_id & 3) == 3)
         return NGTCP2_ERR_CALLBACK_FAILURE;
     if (stream == NULL) {
-        if (connection->streams_seen >= endpoint->max_streams * 2 || offset != 0)
+        /* Серверный bidi-поток обязан быть создан локально до получения ответа. */
+        if ((stream_id & 1) != 0 || connection->streams_seen >= endpoint->max_streams * 2 || offset != 0)
             return NGTCP2_ERR_CALLBACK_FAILURE;
         stream = ecalloc(1, sizeof(*stream));
         stream->id = stream_id;
@@ -1042,7 +1043,9 @@ static int quic_recv_raw_stream(h3_connection *connection, uint32_t flags,
     if ((flags & NGTCP2_STREAM_DATA_FLAG_FIN) != 0) {
         h3_event *event = emalloc(sizeof(*event));
         stream->complete = 1;
-        event->buffered_bytes = stream->buffered_bytes + extra;
+        /* В событие переносится только входящее тело. Буфер отправки может
+         * оставаться занят до ACK/stream_close на локальном bidi-потоке. */
+        event->buffered_bytes = stream->body_len + extra;
         array_init(&event->value);
         add_assoc_string(&event->value, "type", "stream");
         add_assoc_long(&event->value, "connection_id", (zend_long)connection->id);
@@ -1055,8 +1058,8 @@ static int quic_recv_raw_stream(h3_connection *connection, uint32_t flags,
         else endpoint->event_head = event;
         endpoint->event_tail = event;
         endpoint->total_buffered_bytes += extra;
-        connection->buffered_bytes -= stream->buffered_bytes;
-        stream->buffered_bytes = 0;
+        connection->buffered_bytes -= stream->body_len;
+        stream->buffered_bytes -= stream->body_len;
         if (stream->body != NULL) efree(stream->body);
         stream->body = NULL;
         stream->body_cap = stream->body_len = 0;
@@ -1498,6 +1501,11 @@ ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_h3_close, 0, 0, 1)
     ZEND_ARG_TYPE_INFO(0, connectionId, IS_LONG, 0)
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_quic_open, 0, 0, 1)
+    ZEND_ARG_TYPE_INFO(0, connectionId, IS_LONG, 0)
+    ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, bidirectional, _IS_BOOL, 0, "true")
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_quic_submit, 0, 0, 3)
@@ -1964,7 +1972,54 @@ PHP_METHOD(Http3Endpoint, submitResponse)
     RETURN_NULL();
 }
 
-/* Отправка одного ограниченного ответа и FIN на клиентском bidi-потоке. */
+/* Локальное открытие потока не выдаёт ID, пока peer не предоставил кредит. */
+PHP_METHOD(QuicEndpoint, openStream)
+{
+    zend_long connection_id;
+    zend_bool bidirectional = 1;
+    h3_endpoint *endpoint = Z_H3_ENDPOINT_P(ZEND_THIS);
+    h3_connection *connection;
+    h3_stream *stream;
+    int64_t stream_id;
+    int rv;
+    ZEND_PARSE_PARAMETERS_START(1, 2)
+        Z_PARAM_LONG(connection_id)
+        Z_PARAM_OPTIONAL
+        Z_PARAM_BOOL(bidirectional)
+    ZEND_PARSE_PARAMETERS_END();
+    if (connection_id <= 0) {
+        zend_value_error("QUIC connection ID must be positive.");
+        RETURN_THROWS();
+    }
+    connection = endpoint->connections;
+    while (connection != NULL && connection->id != (uint64_t)connection_id) connection = connection->next;
+    if (connection == NULL || !connection->connected || connection->closing || endpoint->draining) {
+        zend_throw_exception(spl_ce_LogicException, "QUIC connection is unavailable for new streams.", 0);
+        RETURN_THROWS();
+    }
+    if (connection->streams_seen >= endpoint->max_streams * 2) {
+        zend_throw_exception(spl_ce_LogicException, "QUIC lifetime stream limit exhausted.", 0);
+        RETURN_THROWS();
+    }
+    rv = bidirectional
+        ? ngtcp2_conn_open_bidi_stream(connection->quic, &stream_id, NULL)
+        : ngtcp2_conn_open_uni_stream(connection->quic, &stream_id, NULL);
+    if (rv == NGTCP2_ERR_STREAM_ID_BLOCKED) RETURN_NULL();
+    if (rv != 0) {
+        zend_throw_exception_ex(spl_ce_RuntimeException, 0, "Unable to open QUIC stream: %s.", ngtcp2_strerror(rv));
+        RETURN_THROWS();
+    }
+    stream = ecalloc(1, sizeof(*stream));
+    stream->id = stream_id;
+    ZVAL_UNDEF(&stream->headers);
+    ZVAL_UNDEF(&stream->trailers);
+    stream->next = connection->streams;
+    connection->streams = stream;
+    connection->streams_seen++;
+    RETURN_LONG((zend_long)stream_id);
+}
+
+/* Однократная запись ограниченного блока и FIN на доступном направлении. */
 PHP_METHOD(QuicEndpoint, submitStream)
 {
     zend_long connection_id, stream_id;
@@ -1978,15 +2033,16 @@ PHP_METHOD(QuicEndpoint, submitStream)
         Z_PARAM_LONG(stream_id)
         Z_PARAM_STR(data)
     ZEND_PARSE_PARAMETERS_END();
-    if (!endpoint->raw_mode || connection_id <= 0 || stream_id < 0 || (stream_id & 3) != 0) {
-        zend_value_error("A client-initiated bidirectional QUIC stream is required.");
+    if (!endpoint->raw_mode || connection_id <= 0 || stream_id < 0 || (stream_id & 3) == 2) {
+        zend_value_error("QUIC stream does not permit server writes.");
         RETURN_THROWS();
     }
     connection = endpoint->connections;
     while (connection != NULL && connection->id != (uint64_t)connection_id) connection = connection->next;
     stream = connection != NULL ? h3_stream_find(connection, (int64_t)stream_id) : NULL;
-    if (stream == NULL || !stream->complete || stream->response_submitted) {
-        zend_throw_exception(spl_ce_LogicException, "QUIC stream is unavailable for a buffered response.", 0);
+    if (stream == NULL || connection->closing || stream->response_submitted
+        || ((stream_id & 1) == 0 && !stream->complete)) {
+        zend_throw_exception(spl_ce_LogicException, "QUIC stream is unavailable for a buffered write.", 0);
         RETURN_THROWS();
     }
     len = ZSTR_LEN(data);
@@ -2156,6 +2212,7 @@ static const zend_function_entry quic_endpoint_methods[] = {
     PHP_ME(Http3Endpoint, nextTimeout, arginfo_h3_none, ZEND_ACC_PUBLIC)
     PHP_ME(Http3Endpoint, handleTimeout, arginfo_h3_none, ZEND_ACC_PUBLIC)
     PHP_ME(Http3Endpoint, closeConnection, arginfo_h3_close, ZEND_ACC_PUBLIC)
+    PHP_ME(QuicEndpoint, openStream, arginfo_quic_open, ZEND_ACC_PUBLIC)
     PHP_ME(QuicEndpoint, submitStream, arginfo_quic_submit, ZEND_ACC_PUBLIC)
     PHP_FE_END
 };
