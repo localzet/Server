@@ -778,9 +778,15 @@ class Server
             if (($this->quicOptions['worker_broker'] ?? 0) === 1 && $this->quicWorkerChannel === null) {
                 throw new RuntimeException('QUIC worker_broker requires Server::runAll() supervisor.');
             }
-            $this->quicListener = new QuicListener($this, self::$globalEvent,
-                $this->quicWorkerChannel?->socket() ?? $this->mainSocket, $this->sslOptions(),
-                $this->quicWorkerChannel, $this->quicBoundAddress, $this->quicRoutingOptions);
+            $this->quicListener = new QuicListener(
+                $this,
+                self::$globalEvent,
+                $this->quicWorkerChannel?->socket() ?? $this->mainSocket,
+                $this->sslOptions(),
+                $this->quicWorkerChannel,
+                $this->quicBoundAddress,
+                $this->quicRoutingOptions
+            );
         }
     }
 
@@ -2349,8 +2355,12 @@ class Server
     protected static function forkOne(self $server, int $id): void
     {
         if ($server->socketScheme === 'quic' && ($server->quicOptions['worker_broker'] ?? 0) === 1) {
-            $server->quicSlots ??= new QuicSupervisorSlots($server->mainSocket,
-                new \localzet\Server\Events\Select(), $server->count, static fn (Throwable $e) => self::log($e));
+            $server->quicSlots ??= new QuicSupervisorSlots(
+                $server->mainSocket,
+                new \localzet\Server\Events\Select(),
+                $server->count,
+                static fn (Throwable $e) => self::log($e)
+            );
             $server->quicSlots->prepare($id);
         }
         $pid = pcntl_fork();
