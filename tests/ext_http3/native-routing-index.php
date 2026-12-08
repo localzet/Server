@@ -1,0 +1,139 @@
+<?php
+
+declare(strict_types=1);
+
+use Localzet\Server\Native\QuicEndpoint;
+
+[$script, $certificate, $key] = $argv;
+$serverAddress = '127.0.0.1:4433';
+$serverOptions = [
+    'certificate' => $certificate,
+    'private_key' => $key,
+    'alpn' => 'localzet-routing/1',
+    'max_connections' => 64,
+    'max_half_open_connections' => 64,
+    'max_output_bytes' => 1048576,
+    'idle_timeout_ms' => 10000,
+];
+$clientOptions = [
+    'client' => 1,
+    'ca_file' => $certificate,
+    'alpn' => 'localzet-routing/1',
+    'idle_timeout_ms' => 10000,
+];
+$empty = ['connections' => 0, 'active_cids' => 0, 'initial_aliases' => 0];
+
+function checkRouting(bool $ok, string $reason): void
+{
+    if (!$ok) {
+        throw new RuntimeException($reason);
+    }
+}
+
+// Одинаковый Initial DCID от разных UDP tuple не должен смешивать handshake.
+$server = new QuicEndpoint(array_replace($serverOptions, ['max_half_open_connections' => 2]));
+$client = new QuicEndpoint($clientOptions);
+$cid = $client->connect($serverAddress, '127.0.0.1:20001', 'localhost');
+$initial = $client->drainOutput()[0]['datagram'];
+checkRouting($server->getRoutingStats() === $empty, 'New server has routing entries.');
+$server->receive($initial, '127.0.0.1:20001', $serverAddress);
+$first = $server->getRoutingStats();
+checkRouting($first['connections'] === 1 && $first['initial_aliases'] === 1 && $first['active_cids'] >= 1, 'Initial route missing.');
+$server->receive($initial, '127.0.0.1:20001', $serverAddress);
+checkRouting($server->getRoutingStats() === $first, 'Duplicate Initial allocated a second route.');
+$server->receive($initial, '127.0.0.1:20002', $serverAddress);
+$second = $server->getRoutingStats();
+checkRouting($second['connections'] === 2 && $second['initial_aliases'] === 2, 'Initial alias was not isolated by peer tuple.');
+$server->receive($initial, '127.0.0.1:20003', $serverAddress);
+checkRouting($server->getRoutingStats() === $second, 'Half-open limit was bypassed.');
+$server->abortConnection(1);
+$server->abortConnection(2);
+checkRouting($server->getRoutingStats() === $empty, 'Pending connection routes leaked.');
+$client->abortConnection($cid);
+checkRouting($client->getRoutingStats() === $empty, 'Pending client routes leaked.');
+unset($server, $client);
+echo "QUIC_INITIAL_ROUTE_ISOLATION=ok\n";
+
+// Независимые TLS-соединения с одинаковым stream ID на одном endpoint.
+$server = new QuicEndpoint($serverOptions);
+$clients = [];
+$serverIds = [];
+$echoed = [];
+$lastShort = [];
+$count = 24;
+for ($i = 0; $i < $count; ++$i) {
+    $address = '127.0.0.1:' . (21000 + $i);
+    $client = new QuicEndpoint($clientOptions);
+    $id = $client->connect($serverAddress, $address, 'localhost');
+    $clients[$address] = [$client, $id, 'payload:' . $address];
+}
+$deadline = hrtime(true) + 10_000_000_000;
+while (count($echoed) < $count && hrtime(true) < $deadline) {
+    foreach ($clients as $address => [$client, $id, $payload]) {
+        foreach ($client->drainOutput() as $packet) {
+            if ((ord($packet['datagram'][0]) & 0x80) === 0) {
+                $lastShort[$address] = $packet['datagram'];
+            }
+            $server->receive($packet['datagram'], $address, $serverAddress);
+        }
+        foreach ($client->pollEvents() as $event) {
+            checkRouting($event['connection_id'] === $id, 'Client ID crossed a route.');
+            if ($event['type'] === 'connected') {
+                $stream = $client->openStream($id);
+                checkRouting($stream === 0, 'Unexpected stream ID.');
+                $client->submitStream($id, $stream, $payload);
+            } elseif ($event['type'] === 'stream') {
+                checkRouting($event['data'] === $payload && $event['stream_id'] === 0, 'Echo crossed a connection.');
+                $echoed[$address] = true;
+            } elseif ($event['type'] === 'closed') {
+                throw new RuntimeException('Client closed before echo: ' . json_encode($event));
+            }
+        }
+        if (($timeout = $client->nextTimeout()) !== null && $timeout <= 0.0) {
+            $client->handleTimeout();
+        }
+    }
+    foreach ($server->pollEvents() as $event) {
+        $id = $event['connection_id'];
+        if ($event['type'] === 'connected') {
+            $address = $event['remote_address'];
+            checkRouting(isset($clients[$address]) && !isset($serverIds[$id]), 'Unexpected connected route.');
+            $serverIds[$id] = $address;
+        } elseif ($event['type'] === 'stream') {
+            $address = $serverIds[$id] ?? '';
+            checkRouting(isset($clients[$address]) && $event['data'] === $clients[$address][2], 'Server stream crossed a connection.');
+            $server->submitStream($id, $event['stream_id'], $event['data']);
+        } elseif ($event['type'] === 'closed') {
+            throw new RuntimeException('Server closed before echo: ' . json_encode($event));
+        }
+    }
+    if (($timeout = $server->nextTimeout()) !== null && $timeout <= 0.0) {
+        $server->handleTimeout();
+    }
+    foreach ($server->drainOutput() as $packet) {
+        $address = $packet['address'];
+        checkRouting(isset($clients[$address]), 'Unexpected output route.');
+        $clients[$address][0]->receive($packet['datagram'], $serverAddress, $address);
+    }
+    usleep(1000);
+}
+checkRouting(count($echoed) === $count && count($serverIds) === $count, 'Concurrent routing echo timed out.');
+$stats = $server->getRoutingStats();
+checkRouting($stats['connections'] === $count && $stats['initial_aliases'] === $count
+    && $stats['active_cids'] >= $count && $stats['active_cids'] <= 8 * $count, 'Invalid active routing cardinality.');
+foreach ($serverIds as $id => $address) {
+    $server->abortConnection($id);
+    checkRouting($server->getPathMaxUdpPayloadSize($id) === 0, 'Stale ID survived close.');
+}
+checkRouting($server->getRoutingStats() === $empty, 'Active server routes leaked.');
+// Старый short-header пакет не может создать новое соединение.
+foreach ($lastShort as $address => $packet) {
+    $server->receive($packet, $address, $serverAddress);
+}
+checkRouting($server->getRoutingStats() === $empty, 'Retired CID resurrected a connection.');
+foreach ($clients as [$client, $id]) {
+    $client->abortConnection($id);
+    checkRouting($client->getRoutingStats() === $empty, 'Active client routes leaked.');
+}
+echo "QUIC_CID_INDEX_CONCURRENT=ok\n";
+echo "QUIC_CID_INDEX_CLEANUP=ok\n";
