@@ -194,6 +194,7 @@ typedef struct _h3_endpoint {
     zend_bool initialized;
     zend_bool draining;
     zend_bool raw_mode;
+    size_t allow_rebinding;
     zend_bool local_is_server;
     size_t streaming_receive;
     size_t manual_receive_credit;
@@ -347,12 +348,22 @@ static int h3_output_enqueue_datagram(h3_endpoint *endpoint, uint64_t connection
     return 0;
 }
 
-static void h3_output_enqueue(h3_connection *connection, const uint8_t *data, size_t len)
+/* ngtcp2 возвращает путь конкретного пакета, включая PATH_CHALLENGE.
+ * Используем отдельное storage: encoder не должен менять sockaddr соединения. */
+static void h3_output_enqueue(h3_connection *connection, const ngtcp2_path *path, const uint8_t *data, size_t len)
 {
     h3_endpoint *endpoint = connection->endpoint;
+    struct sockaddr_storage remote;
+    if (path->remote.addr == NULL || path->remote.addrlen > sizeof(remote)
+        || path->remote.addrlen == 0) {
+        connection->closing = 1;
+        return;
+    }
+    memset(&remote, 0, sizeof(remote));
+    memcpy(&remote, path->remote.addr, path->remote.addrlen);
     if (len > endpoint->max_output_bytes
         || connection->output_bytes > endpoint->max_output_bytes - len
-        || h3_output_enqueue_datagram(endpoint, connection->id, &connection->remote, data, len) != 0) {
+        || h3_output_enqueue_datagram(endpoint, connection->id, &remote, data, len) != 0) {
         connection->closing = 1;
         return;
     }
@@ -363,14 +374,10 @@ static void h3_emit_packets(h3_connection *connection)
 {
     uint8_t packet[H3_QUIC_DATAGRAM_CHUNK];
     ngtcp2_pkt_info pi;
-    ngtcp2_path path;
+    ngtcp2_path_storage path;
     unsigned int emitted;
     if (connection->endpoint->local_is_server && !connection->initial_keys_installed) return;
-    memset(&path, 0, sizeof(path));
-    path.local.addr = (struct sockaddr *)&connection->local;
-    path.local.addrlen = connection->local_len;
-    path.remote.addr = (struct sockaddr *)&connection->remote;
-    path.remote.addrlen = connection->remote_len;
+    ngtcp2_path_storage_zero(&path);
     for (emitted = 0; emitted < 32; emitted++) {
         ngtcp2_ssize n;
         if (connection->http != NULL) {
@@ -390,7 +397,7 @@ static void h3_emit_packets(h3_connection *connection)
                 q_vec[i].len = h3_vec[i].len;
             }
             if (fin) flags |= NGTCP2_WRITE_STREAM_FLAG_FIN;
-            n = ngtcp2_conn_writev_stream(connection->quic, &path, &pi, packet, sizeof(packet),
+            n = ngtcp2_conn_writev_stream(connection->quic, &path.path, &pi, packet, sizeof(packet),
                                            &accepted, flags, stream_id, q_vec, (size_t)count, h3_now_ns());
             if (n == NGTCP2_ERR_STREAM_DATA_BLOCKED) {
                 nghttp3_conn_block_stream(connection->http, stream_id);
@@ -425,7 +432,7 @@ static void h3_emit_packets(h3_connection *connection)
                 vec.base = remaining != 0
                     ? (uint8_t *)stream->response_body + stream->response_offset : NULL;
                 vec.len = remaining;
-                n = ngtcp2_conn_writev_stream(connection->quic, &path, &pi, packet, sizeof(packet),
+                n = ngtcp2_conn_writev_stream(connection->quic, &path.path, &pi, packet, sizeof(packet),
                     &accepted, flags, stream->id,
                     remaining != 0 ? &vec : NULL, remaining != 0 ? 1 : 0, h3_now_ns());
                 if (n == NGTCP2_ERR_STREAM_DATA_BLOCKED) {
@@ -447,15 +454,15 @@ static void h3_emit_packets(h3_connection *connection)
             }
             if (connection->closing) break;
             if (n == 0)
-                n = ngtcp2_conn_write_pkt(connection->quic, &path, &pi,
+                n = ngtcp2_conn_write_pkt(connection->quic, &path.path, &pi,
                                           packet, sizeof(packet), h3_now_ns());
         } else {
-            n = ngtcp2_conn_write_pkt(connection->quic, &path, &pi,
+            n = ngtcp2_conn_write_pkt(connection->quic, &path.path, &pi,
                                       packet, sizeof(packet), h3_now_ns());
         }
         if (n < 0 && !connection->endpoint->local_is_server) connection->closing = 1;
         if (n <= 0 || atomic_load(&h3_random_failed)) break;
-        h3_output_enqueue(connection, packet, (size_t)n);
+        h3_output_enqueue(connection, &path.path, packet, (size_t)n);
         if (connection->closing) break;
     }
 }
@@ -464,20 +471,16 @@ static void h3_emit_close_packet(h3_connection *connection)
 {
     uint8_t packet[NGTCP2_MAX_UDP_PAYLOAD_SIZE];
     ngtcp2_pkt_info pi;
-    ngtcp2_path path;
+    ngtcp2_path_storage path;
     ngtcp2_ccerr error;
     ngtcp2_ssize n;
     if (!connection->initial_keys_installed) return;
-    memset(&path, 0, sizeof(path));
-    path.local.addr = (struct sockaddr *)&connection->local;
-    path.local.addrlen = connection->local_len;
-    path.remote.addr = (struct sockaddr *)&connection->remote;
-    path.remote.addrlen = connection->remote_len;
+    ngtcp2_path_storage_zero(&path);
     ngtcp2_ccerr_default(&error);
     ngtcp2_ccerr_set_application_error(&error, connection->endpoint->raw_mode ? connection->raw_close_error : NGHTTP3_H3_NO_ERROR, NULL, 0);
-    n = ngtcp2_conn_write_connection_close(connection->quic, &path, &pi,
+    n = ngtcp2_conn_write_connection_close(connection->quic, &path.path, &pi,
                                            packet, sizeof(packet), &error, h3_now_ns());
-    if (n > 0) h3_output_enqueue(connection, packet, (size_t)n);
+    if (n > 0) h3_output_enqueue(connection, &path.path, packet, (size_t)n);
 }
 
 static h3_stream *h3_stream_find(h3_connection *connection, int64_t stream_id)
@@ -851,6 +854,33 @@ static int h3_end_stream(nghttp3_conn *http, int64_t stream_id,
     connection->buffered_bytes -= stream->buffered_bytes;
     stream->buffered_bytes = 0;
     if (stream->body != NULL) { efree(stream->body); stream->body = NULL; stream->body_cap = 0; stream->body_len = 0; }
+    return 0;
+}
+
+/* Только успешный PATH_RESPONSE меняет публичный адрес peer-а.
+ * ngtcp2 самостоятельно управляет anti-amplification и fallback. */
+static zend_bool quic_same_ip(const struct sockaddr_storage *a, const struct sockaddr_storage *b);
+
+static int quic_path_validated(ngtcp2_conn *conn, uint32_t flags,
+                               const ngtcp2_path *path, const ngtcp2_path *old_path,
+                               ngtcp2_path_validation_result result, void *user_data)
+{
+    h3_connection *connection = (h3_connection *)user_data;
+    struct sockaddr_storage remote;
+    char address[INET6_ADDRSTRLEN + 10];
+    (void)conn; (void)flags; (void)old_path;
+    if (result != NGTCP2_PATH_VALIDATION_RESULT_SUCCESS || !connection->connected
+        || path->local.addrlen != connection->local_len
+        || memcmp(path->local.addr, &connection->local, connection->local_len) != 0
+        || path->remote.addrlen != connection->remote_len) return 0;
+    memset(&remote, 0, sizeof(remote));
+    memcpy(&remote, path->remote.addr, path->remote.addrlen);
+    if (!quic_same_ip(&connection->remote, &remote)
+        || memcmp(&connection->remote, &remote, connection->remote_len) == 0
+        || !h3_format_address(&remote, address, sizeof(address))) return 0;
+    connection->remote = remote;
+    memcpy(connection->remote_text, address, strlen(address) + 1);
+    h3_event_enqueue(connection->endpoint, "path_validated", connection, NULL);
     return 0;
 }
 
@@ -1464,17 +1494,38 @@ static int h3_setup_http(h3_connection *connection)
     return 0;
 }
 
+/* Первый этап rebinding ограничен сменой порта на том же IP. */
+static zend_bool quic_same_ip(const struct sockaddr_storage *a, const struct sockaddr_storage *b)
+{
+    if (a->ss_family != b->ss_family) return 0;
+    if (a->ss_family == AF_INET) {
+        const struct sockaddr_in *v4a = (const struct sockaddr_in *)a;
+        const struct sockaddr_in *v4b = (const struct sockaddr_in *)b;
+        return memcmp(&v4a->sin_addr, &v4b->sin_addr, sizeof(v4a->sin_addr)) == 0;
+    }
+    if (a->ss_family == AF_INET6) {
+        const struct sockaddr_in6 *v6a = (const struct sockaddr_in6 *)a;
+        const struct sockaddr_in6 *v6b = (const struct sockaddr_in6 *)b;
+        return v6a->sin6_scope_id == v6b->sin6_scope_id
+            && memcmp(&v6a->sin6_addr, &v6b->sin6_addr, sizeof(v6a->sin6_addr)) == 0;
+    }
+    return 0;
+}
+
 static h3_connection *h3_find_connection(h3_endpoint *endpoint,
                                          const struct sockaddr_storage *remote,
                                          socklen_t remote_len,
-                                         const uint8_t *dcid, size_t dcid_len)
+                                         const uint8_t *dcid, size_t dcid_len, zend_bool short_header)
 {
     h3_connection *connection;
     for (connection = endpoint->connections; connection != NULL; connection = connection->next) {
-        if (connection->remote_len == remote_len
-            && memcmp(&connection->remote, remote, remote_len) == 0) {
+        zend_bool same_remote = connection->remote_len == remote_len
+            && memcmp(&connection->remote, remote, remote_len) == 0;
+        if (same_remote || (endpoint->raw_mode && endpoint->local_is_server
+            && endpoint->allow_rebinding && connection->connected && short_header
+            && quic_same_ip(&connection->remote, remote))) {
             size_t i;
-            if (endpoint->local_is_server && connection->initial_dcid.datalen == dcid_len
+            if (same_remote && endpoint->local_is_server && connection->initial_dcid.datalen == dcid_len
                 && memcmp(connection->initial_dcid.data, dcid, dcid_len) == 0) return connection;
             for (i = 0; i < connection->cid_count; i++) {
                 if (connection->cids[i].datalen == dcid_len
@@ -1617,6 +1668,8 @@ static int h3_create_connection(h3_endpoint *endpoint, const ngtcp2_pkt_hd *hd,
     callbacks.get_new_connection_id = h3_get_new_cid;
     callbacks.remove_connection_id = h3_remove_cid;
     callbacks.get_path_challenge_data = ngtcp2_crypto_get_path_challenge_data_cb;
+    if (endpoint->raw_mode && endpoint->local_is_server && endpoint->allow_rebinding)
+        callbacks.path_validation = quic_path_validated;
     callbacks.update_key = h3_update_key;
     callbacks.delete_crypto_aead_ctx = ngtcp2_crypto_delete_crypto_aead_ctx_cb;
     callbacks.delete_crypto_cipher_ctx = ngtcp2_crypto_delete_crypto_cipher_ctx_cb;
@@ -2026,7 +2079,8 @@ PHP_METHOD(Http3Endpoint, receive)
         (const uint8_t *)ZSTR_VAL(datagram), ZSTR_LEN(datagram), H3_QUIC_MAX_CID);
     if (rv != 0 || version_cid.dcidlen == 0) RETURN_NULL();
     connection = h3_find_connection(endpoint, &remote, remote_len,
-                                     version_cid.dcid, version_cid.dcidlen);
+                                     version_cid.dcid, version_cid.dcidlen,
+                                     (((uint8_t)ZSTR_VAL(datagram)[0]) & 0x80) == 0);
     if (connection == NULL) {
         /* Во время остановки обрабатываем пакеты только известных соединений. */
         if (endpoint->draining || !endpoint->local_is_server) RETURN_NULL();
@@ -2047,14 +2101,15 @@ PHP_METHOD(Http3Endpoint, receive)
         created = 1;
     } else if (connection->local_len != local_len
                || memcmp(&connection->local, &local, local_len) != 0) {
-        h3_close_connection(endpoint, connection, "local_path_changed");
+        if (!(endpoint->raw_mode && endpoint->allow_rebinding))
+            h3_close_connection(endpoint, connection, "local_path_changed");
         RETURN_NULL();
     }
     memset(&path, 0, sizeof(path));
-    path.local.addr = (struct sockaddr *)&connection->local;
-    path.local.addrlen = connection->local_len;
-    path.remote.addr = (struct sockaddr *)&connection->remote;
-    path.remote.addrlen = connection->remote_len;
+    path.local.addr = (struct sockaddr *)&local;
+    path.local.addrlen = local_len;
+    path.remote.addr = (struct sockaddr *)&remote;
+    path.remote.addrlen = remote_len;
     memset(&pi, 0, sizeof(pi));
     rv = ngtcp2_conn_read_pkt(connection->quic, &path, &pi,
                               (const uint8_t *)ZSTR_VAL(datagram), ZSTR_LEN(datagram), h3_now_ns());
@@ -2767,6 +2822,12 @@ PHP_METHOD(QuicEndpoint, pollUdpErrors)
 #endif
 }
 
+PHP_METHOD(QuicEndpoint, supportsRebinding)
+{
+    ZEND_PARSE_PARAMETERS_NONE();
+    RETURN_TRUE;
+}
+
 PHP_METHOD(QuicEndpoint, getPathMaxUdpPayloadSize)
 {
     zend_long connection_id;
@@ -2809,7 +2870,7 @@ static void quic_send_datagram(INTERNAL_FUNCTION_PARAMETERS, zend_long connectio
     h3_endpoint *endpoint = Z_H3_ENDPOINT_P(ZEND_THIS);
     h3_connection *connection = endpoint->connections;
     uint8_t packet[H3_QUIC_DATAGRAM_CHUNK];
-    ngtcp2_path path;
+    ngtcp2_path_storage path;
     ngtcp2_pkt_info pi;
     ngtcp2_vec vec;
     ngtcp2_ssize n;
@@ -2837,15 +2898,11 @@ static void quic_send_datagram(INTERNAL_FUNCTION_PARAMETERS, zend_long connectio
     /* Не вызываем encoder, если готовый UDP пакет не поместится в очередь. */
     path_size = ngtcp2_conn_get_path_max_tx_udp_payload_size(connection->quic);
     if (path_size > endpoint->max_output_bytes - endpoint->output_bytes) RETURN_FALSE;
-    memset(&path, 0, sizeof(path));
+    ngtcp2_path_storage_zero(&path);
     memset(&pi, 0, sizeof(pi));
-    path.local.addr = (struct sockaddr *)&connection->local;
-    path.local.addrlen = connection->local_len;
-    path.remote.addr = (struct sockaddr *)&connection->remote;
-    path.remote.addrlen = connection->remote_len;
     vec.base = (uint8_t *)ZSTR_VAL(data);
     vec.len = ZSTR_LEN(data);
-    n = ngtcp2_conn_writev_datagram(connection->quic, &path, &pi, packet, sizeof(packet),
+    n = ngtcp2_conn_writev_datagram(connection->quic, &path.path, &pi, packet, sizeof(packet),
         &accepted, NGTCP2_WRITE_DATAGRAM_FLAG_NONE, (uint64_t)datagram_id,
         vec.len ? &vec : NULL, vec.len ? 1 : 0, h3_now_ns());
     if (n == NGTCP2_ERR_INVALID_STATE || n == NGTCP2_ERR_INVALID_ARGUMENT) RETURN_FALSE;
@@ -2854,7 +2911,7 @@ static void quic_send_datagram(INTERNAL_FUNCTION_PARAMETERS, zend_long connectio
         zend_throw_exception(spl_ce_RuntimeException, "QUIC DATAGRAM write failed.", 0);
         RETURN_THROWS();
     }
-    if (n > 0) h3_output_enqueue(connection, packet, (size_t)n);
+    if (n > 0) h3_output_enqueue(connection, &path.path, packet, (size_t)n);
     if (connection->closing) {
         h3_close_connection(endpoint, connection, "datagram_output_limit");
         zend_throw_exception(spl_ce_RuntimeException, "QUIC DATAGRAM output queue failed.", 0);
@@ -3261,6 +3318,12 @@ PHP_METHOD(Http3Endpoint, __construct)
 
     if (endpoint->raw_mode) {
         if (!h3_read_limit(options, "client", sizeof("client") - 1, &client_mode, 0, 0, 1)) goto failed;
+        if (!h3_read_limit(options, "allow_rebinding", sizeof("allow_rebinding") - 1,
+                           &endpoint->allow_rebinding, 0, 0, 1)) goto failed;
+        if (client_mode && endpoint->allow_rebinding) {
+            zend_value_error("allow_rebinding is a raw QUIC server option.");
+            goto failed;
+        }
         if (!h3_read_limit(options, "max_datagram_frame_size", sizeof("max_datagram_frame_size") - 1,
                            &endpoint->max_datagram_frame_size, 0, 0, QUIC_MAX_DATAGRAM_FRAME_SIZE)) goto failed;
         if (!h3_read_limit(options, "max_tx_udp_payload_size", sizeof("max_tx_udp_payload_size") - 1,
@@ -3425,6 +3488,7 @@ static const zend_function_entry quic_endpoint_methods[] = {
     PHP_ME(QuicEndpoint, connect, arginfo_quic_connect, ZEND_ACC_PUBLIC)
     PHP_ME(QuicEndpoint, getMaxDatagramSize, arginfo_h3_close, ZEND_ACC_PUBLIC)
     PHP_ME(QuicEndpoint, getPathMaxUdpPayloadSize, arginfo_h3_close, ZEND_ACC_PUBLIC)
+    PHP_ME(QuicEndpoint, supportsRebinding, arginfo_h3_none, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_ME(QuicEndpoint, configurePmtuSocket, arginfo_quic_udp_socket, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_ME(QuicEndpoint, sendUdpPacket, arginfo_quic_udp_send, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_ME(QuicEndpoint, receiveUdpPacket, arginfo_quic_udp_socket, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)

@@ -117,6 +117,10 @@ final class QuicEndpoint
     {
     }
 
+    public static function supportsRebinding(): bool
+    {
+    }
+
     public function getPathMaxUdpPayloadSize(int $connectionId): int
     {
     }

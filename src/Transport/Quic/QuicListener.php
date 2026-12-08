@@ -112,6 +112,11 @@ final class QuicListener
                     ($this->server->onQuicDatagramStatus)($connection, $id, $acknowledged);
                 }
             };
+            $connection->onPathValidated = function (QuicConnection $connection, string $previous): void {
+                if ($this->server->onQuicPathValidated !== null) {
+                    ($this->server->onQuicPathValidated)($connection, $previous);
+                }
+            };
             if ($this->server->onQuicConnection !== null) {
                 ($this->server->onQuicConnection)($connection);
             }
@@ -188,6 +193,7 @@ final class QuicListener
             }
         }
         $pathLimits = [
+            'allow_rebinding' => [0, 1],
             'max_tx_udp_payload_size' => [1200, 1452],
             'max_datagram_payload_size' => [1, 1388],
             'pmtud' => [0, 1],
@@ -198,6 +204,9 @@ final class QuicListener
                     throw new RuntimeException('quic:// path MTU options require a compatible native extension.');
                 }
                 $value = $options[$name];
+                if ($name === 'allow_rebinding' && $value === 1 && !method_exists(QuicEndpoint::class, 'supportsRebinding')) {
+                    throw new RuntimeException('quic:// rebinding requires a compatible native extension.');
+                }
                 if (!is_int($value) || $value < $min || $value > $max) {
                     throw new InvalidArgumentException("Invalid QUIC limit {$name}.");
                 }

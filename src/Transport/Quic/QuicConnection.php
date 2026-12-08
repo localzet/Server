@@ -45,12 +45,14 @@ final class QuicConnection implements MultiplexedConnectionInterface
     public ?Closure $onDatagram = null;
     /** @var (Closure(QuicConnection,int,bool):void)|null ACK=true, оценка потери=false. */
     public ?Closure $onDatagramStatus = null;
+    /** @var (Closure(QuicConnection,string):void)|null Старый проверенный адрес. */
+    public ?Closure $onPathValidated = null;
 
     /** @internal Создаётся движком после handshake. */
     public function __construct(
         private readonly QuicStreamEngine $engine,
         private readonly int $id,
-        private readonly string $remoteAddress,
+        private string $remoteAddress,
         private readonly string $localAddress,
         private readonly bool $localIsServer = true,
     ) {
@@ -175,6 +177,7 @@ final class QuicConnection implements MultiplexedConnectionInterface
         $this->closed = true;
         $this->onDatagram = null;
         $this->onDatagramStatus = null;
+        $this->onPathValidated = null;
         $streams = $this->streams;
         $this->streams = [];
         $error = null;
@@ -202,6 +205,14 @@ final class QuicConnection implements MultiplexedConnectionInterface
     public function dispatch(array $event): void
     {
         if ($this->closed) {
+            return;
+        }
+        if ($event['type'] === 'path_validated') {
+            $previous = $this->remoteAddress;
+            $this->remoteAddress = $event['remote_address'];
+            if ($this->onPathValidated !== null) {
+                ($this->onPathValidated)($this, $previous);
+            }
             return;
         }
         if ($event['type'] === 'datagram') {
