@@ -25,6 +25,9 @@ php -r '$k=openssl_pkey_new(["private_key_type"=>OPENSSL_KEYTYPE_RSA,"private_ke
 touch "$DIR/trace"
 FIXTURE=raw-quic
 if [[ "${LOCALZET_QUIC_PHP_API:-0}" == "1" ]]; then FIXTURE=php-quic; fi
+if [[ "${LOCALZET_QUIC_SERVER_LISTENER:-0}" == "1" ]]; then
+    php -d"extension=$EXTENSION" tests/ext_http3/php-quic-server.php "$DIR/cert.pem" "$DIR/key.pem" "$DIR/ready" "$DIR/trace" --validate-listener
+fi
 php -d"extension=$EXTENSION" "tests/ext_http3/$FIXTURE-server.php" "$DIR/cert.pem" "$DIR/key.pem" "$DIR/ready" "$DIR/trace" >"$DIR/server.log" 2>&1 &
 PID=$!
 for _ in $(seq 1 100); do
