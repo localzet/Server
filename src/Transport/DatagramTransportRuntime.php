@@ -35,6 +35,8 @@ final class DatagramTransportRuntime
      * @param Closure(int):void $onRead Учёт входящих байтов.
      * @param Closure(int):void $onSent Учёт записанных байтов.
      * @param Closure(Throwable):void $onError Ошибка асинхронного callback.
+     * @param null|Closure(resource,string,string):(int|false|null) $sender
+     * @param null|Closure(int):void $onDropped
      */
     public function __construct(
         private readonly PacketEngineInterface $engine,
@@ -46,6 +48,8 @@ final class DatagramTransportRuntime
         private readonly Closure $onSent,
         private readonly Closure $onError,
         int $maxOutputBytes = 1048576,
+        private readonly ?Closure $sender = null,
+        private readonly ?Closure $onDropped = null,
     ) {
         $this->output = new DatagramOutputQueue($maxOutputBytes);
     }
@@ -77,13 +81,13 @@ final class DatagramTransportRuntime
             return;
         }
         // Не извлекаем новый native batch, пока предыдущий не передан сокету.
-        if (!DatagramSocketIo::flush($this->socket, $this->output, $this->onSent)) {
+        if (!DatagramSocketIo::flush($this->socket, $this->output, $this->onSent, $this->sender, $this->onDropped)) {
             $this->watchWritable();
             return;
         }
         $this->unwatchWritable();
         $this->output->appendBatch($this->engine->drainOutput());
-        if (!DatagramSocketIo::flush($this->socket, $this->output, $this->onSent)) {
+        if (!DatagramSocketIo::flush($this->socket, $this->output, $this->onSent, $this->sender, $this->onDropped)) {
             $this->watchWritable();
         }
     }

@@ -74,12 +74,23 @@ final class DatagramSocketIo
      *
      * @param resource $socket
      * @param callable(int):void $onSent
-     * @return bool Очередь полностью отправлена.
+     * @param null|callable(resource,string,string):(int|false|null) $sender Специализированная отправка: false означает явный drop.
+     * @param null|callable(int):void $onDropped Учёт отброшенных байтов.
+     * @return bool Очередь полностью обработана.
      */
-    public static function flush($socket, DatagramOutputQueue $queue, callable $onSent): bool
+    public static function flush($socket, DatagramOutputQueue $queue, callable $onSent, ?callable $sender = null, ?callable $onDropped = null): bool
     {
         while (($packet = $queue->peek()) !== null) {
-            $sent = self::send($socket, $packet['address'], $packet['datagram']);
+            $sent = $sender === null
+                ? self::send($socket, $packet['address'], $packet['datagram'])
+                : $sender($socket, $packet['address'], $packet['datagram']);
+            if ($sent === false) {
+                $queue->discard();
+                if ($onDropped !== null) {
+                    $onDropped(strlen($packet['datagram']));
+                }
+                continue;
+            }
             if ($sent === null) {
                 return false;
             }

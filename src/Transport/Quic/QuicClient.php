@@ -33,6 +33,7 @@ use InvalidArgumentException;
 use localzet\Server\Events\EventInterface;
 use localzet\Server\Transport\DatagramSocketIo;
 use localzet\Server\Transport\DatagramTransportRuntime;
+use Localzet\Server\Native\QuicEndpoint;
 use LogicException;
 use RuntimeException;
 use Throwable;
@@ -45,6 +46,7 @@ final class QuicClient
 {
     private readonly QuicClientEngine $engine;
     private readonly string $remoteAddress;
+    private readonly bool $pmtuSocket;
     /** @var resource|null */
     private $socket = null;
     private ?DatagramTransportRuntime $runtime = null;
@@ -56,6 +58,7 @@ final class QuicClient
     private bool $errorReported = false;
     public int $bytesRead = 0;
     public int $bytesWritten = 0;
+    public int $droppedOutputPackets = 0;
     /** @var (Closure(QuicConnection):void)|null */
     public ?Closure $onConnect = null;
     /** @var (Closure(QuicStream):void)|null */
@@ -95,7 +98,7 @@ final class QuicClient
         }
         $this->remoteAddress = (strlen($packed) === 16 ? '[' . $ip . ']' : $ip) . ':' . $port;
         $allowed = ['alpn', 'ca_file', 'max_streams', 'max_body_bytes', 'max_buffer_bytes', 'idle_timeout_ms', 'max_output_bytes', 'max_datagram_frame_size',
-            'max_tx_udp_payload_size', 'max_datagram_payload_size', 'pmtud'];
+            'max_tx_udp_payload_size', 'max_datagram_payload_size', 'pmtud', 'pmtu_socket'];
         foreach (array_keys($options) as $key) {
             if (!in_array($key, $allowed, true)) {
                 throw new InvalidArgumentException("Unknown QUIC client option {$key}.");
@@ -104,6 +107,15 @@ final class QuicClient
         if (isset($options['max_body_bytes']) && (!is_int($options['max_body_bytes']) || $options['max_body_bytes'] <= 0)) {
             throw new InvalidArgumentException('QUIC client requires a positive stream receive window.');
         }
+        $policy = $options['pmtu_socket'] ?? 0;
+        if (!is_int($policy) || ($policy !== 0 && $policy !== 1)) {
+            throw new InvalidArgumentException('Invalid QUIC pmtu_socket option.');
+        }
+        $this->pmtuSocket = $policy === 1;
+        if ($this->pmtuSocket) {
+            QuicUdpSocket::requireSupport();
+        }
+        unset($options['pmtu_socket']);
         $this->engine = new QuicClientEngine($options);
     }
 
@@ -122,6 +134,9 @@ final class QuicClient
             }
             $this->socket = $socket;
             stream_set_blocking($socket, false);
+            if ($this->pmtuSocket) {
+                QuicEndpoint::configurePmtuSocket($socket);
+            }
             $local = stream_socket_get_name($socket, false);
             if (!is_string($local) || $local === '') {
                 throw new RuntimeException('Unable to determine local QUIC address.');
@@ -139,6 +154,10 @@ final class QuicClient
                     $this->bytesWritten += $bytes;
                 },
                 $this->fail(...),
+                sender: $this->pmtuSocket ? QuicEndpoint::sendUdpPacket(...) : null,
+                onDropped: function (int $bytes): void {
+                    ++$this->droppedOutputPackets;
+                },
             );
             $this->engine->onProgress = function (): void {
                 $this->runtime?->flushOutput();

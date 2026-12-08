@@ -19,6 +19,7 @@ function scenario(string $remote, string $caFile, string $name, bool $success, ?
         'ca_file' => $caFile,
         'max_body_bytes' => 4096,
         'max_datagram_frame_size' => 1200,
+        'pmtu_socket' => 1,
         'idle_timeout_ms' => 3000,
     ], $loop, 0.75 + ($expectedReason === 'handshake_timeout' ? 0 : 5));
     $connected = 0;

@@ -103,7 +103,7 @@ $onConnection = static function (QuicConnection $connection) use ($trace): void 
 if (getenv('LOCALZET_QUIC_SERVER_LISTENER')) {
     $server = new Server('quic://127.0.0.1:0', [
         'ssl' => ['local_cert' => $certificate, 'local_pk' => $key],
-        'quic' => ['alpn' => 'localzet-php-test/1', 'max_body_bytes' => 4096, 'max_streams' => 32, 'max_datagram_frame_size' => 1200],
+        'quic' => ['alpn' => 'localzet-php-test/1', 'max_body_bytes' => 4096, 'max_streams' => 32, 'max_datagram_frame_size' => 1200, 'pmtu_socket' => 1],
     ]);
     $server->name = 'integration-raw-quic';
     $server->count = 2;
