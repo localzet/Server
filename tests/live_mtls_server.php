@@ -56,8 +56,13 @@ $server->onError = static function (TcpConnection $connection, int $code, string
     file_put_contents($errorsFile, $message . "\n", FILE_APPEND | LOCK_EX);
 };
 $server->onMessage = static function (TcpConnection $connection, Request $request) use ($hitsFile): void {
-    file_put_contents($hitsFile, $request->path() . "\n", FILE_APPEND | LOCK_EX);
-    $body = json_encode(['path' => $request->path()], JSON_THROW_ON_ERROR);
+    // Служебный запрос подтверждает завершение onConnect, но не учитывается
+    // в числе прикладных запросов, проверяющих допуск по сертификату.
+    $path = $request->path();
+    if ($path !== '/health') {
+        file_put_contents($hitsFile, $path . "\n", FILE_APPEND | LOCK_EX);
+    }
+    $body = json_encode(['path' => $path], JSON_THROW_ON_ERROR);
     $connection->send(new Response(200, ['Content-Type' => 'application/json'], $body));
     $connection->close();
 };

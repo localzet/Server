@@ -1,0 +1,212 @@
+name: Publish 7.4.0
+
+# Одноразовый релиз: только после успешного CI именно на merge-коммите
+# этого PR в main. Не запускается на PR, форках, тегах и произвольных push.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-7-4-0
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: >-
+      github.repository == 'localzet/Server' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: read
+    env:
+      GH_REPO: ${{ github.repository }}
+      CI_SHA: ${{ github.event.workflow_run.head_sha }}
+      CI_RUN_ID: ${{ github.event.workflow_run.id }}
+      TAG: v7.4.0
+      RELEASE_BRANCH: chore/publish-7.4.0
+    steps:
+      - name: Verify the exact release merge
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Обычные последующие push не должны запустить повторный выпуск.
+          pr="$(gh api --method GET "repos/$GH_REPO/pulls" -f state=closed -f base=main -f head=localzet:chore/publish-7.4.0 --jq '.[] | select(.merged_at != null)')"
+          if [[ -z "$pr" ]]; then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          head="$(jq -er --arg sha "$CI_SHA" --arg branch "$RELEASE_BRANCH" --arg repo "$GH_REPO" 'select(.merge_commit_sha == $sha and .head.ref == $branch and (.head.repo.full_name | ascii_downcase) == ($repo | ascii_downcase) and .base.ref == "main") | .head.sha' <<< "$pr")" || {
+            echo "Not the approved release merge; skipping."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+          [[ "$head" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$CI_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq .object.sha)" == "$CI_SHA" ]]
+          # Запись уже опубликованного релиза не изменяем.
+          if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            echo "Release already exists."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "head=$head" >> "$GITHUB_OUTPUT"
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.gate.outputs.ready == 'true'
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0
+
+      - name: Verify and delete only integrated branches
+        if: steps.gate.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_HEAD: ${{ steps.gate.outputs.head }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$CI_SHA" ]]
+          git fetch origin '+refs/heads/*:refs/remotes/origin/*'
+          [[ "$(git rev-parse refs/remotes/origin/main)" == "$CI_SHA" ]]
+          # Не публикуем релиз, если остались открытые PR.
+          open_prs="$(gh api --paginate "repos/$GH_REPO/pulls?state=open&per_page=100" --jq '.[].number')"
+          [[ -z "$open_prs" ]]
+          [[ -z "$(git ls-remote --tags origin "refs/tags/$TAG")" ]]
+
+          declare -A expected proofs live
+          # Снимок веток, сверенных с main и merged PR.
+          while read -r name sha pr; do
+            expected["$name"]="$sha"
+            proofs["$name"]="$pr"
+          done <<'MANIFEST'
+          chore/release-7.4.0 449edf449ec3e95c48896fc7bbcb9211b9cdd61f 0
+          feat/multiplexed-stream-contracts fda380b7aedd33fde40eb2a43faf441a01b33c55 49
+          feat/native-quic-buffered-streams d147fd0384545a90dce00dc36f762a5776014253 50
+          feat/protocol-registry 567fbedad4796e9823c00feae8f85ff11a9c275e 41
+          feat/quic-async-client d8fe361b4a891f668121bb9d0622d1716a523b11 0
+          feat/quic-async-client-migration 1cc6408d5268fcf231d0275266c8d9bbb9c301a8 0
+          feat/quic-broker-graceful-reload 26c8b700b7a000f83f75c6aa680acf8c1abff147 0
+          feat/quic-broker-hot-upgrade 7ff6599ec91ffb90842a7eb23b77080df96c84e4 0
+          feat/quic-broker-pmtu-icmp 3af7cf560f39388d7e4050820491feb511b0753c 0
+          feat/quic-broker-wildcard 2318a6abf4105180547dca5af46c874723266138 0
+          feat/quic-datagram-feedback c5c4854d1ae6fb588ab97f2114ac1b63ecd71198 0
+          feat/quic-explicit-receive-credit 035788c6ec4b5754312d71f9fc90036ff81db49b 0
+          feat/quic-incremental-receive 84f9bae734780a01f873e4058d20e7272d3bddd0 0
+          feat/quic-incremental-write bdb3945acf55943ae44c89f3f2ef2aba04a35f79 0
+          feat/quic-ipc-broker 02c2d96b54b3535e43768d6081ffbd55f34ac0e2 0
+          feat/quic-ipv6-scope-native fa62b68dc13420a376012b35e4da9e4899ace415 0
+          feat/quic-local-address-runtime 42a80b65b31fcf21842b3a29ce6546ad76e5614a 0
+          feat/quic-local-stream-open 88300c2734dc2b308ba73e9b0da3b8180cb5f458 0
+          feat/quic-nat-rebinding 4d2bc994ad42f8eb8b273d560d7b3473f6527653 0
+          feat/quic-native-client 6a8227e639cf5f88e2eb6bca560f5dcfb12504a0 0
+          feat/quic-native-client-migration 042ae47f55dd2d264f6cca8e955113d644e7ca29 0
+          feat/quic-native-datagram da0c8e9ef94bf7a3da698a7206dff6401cff84b0 0
+          feat/quic-path-mtu aaf8bacafcccf193e0c3c5eab6f101434e15aabb 0
+          feat/quic-peer-ip-migration 8ec4c149c5c5b199bd1a63a41e839ebc74d62210 0
+          feat/quic-php-datagram 7ee890eef5a98dcf39c87584ca2e7f03f1dfe91e 0
+          feat/quic-php-stream-api c2561361b9ea0806aed75fabbc21508419c8346d 0
+          feat/quic-runtime-icmp 77ebf3144edf561e959c5ec48b14db25b80bea78 0
+          feat/quic-scoped-client 24e0c43d6ce492b9eae7695921fea6a17c524d15 0
+          feat/quic-scoped-ipc-runtime e5b9fe9e4ec9ff132f4e10701a98bea99522e88a 0
+          feat/quic-server-broker-integration 191dc029aff72b0cdc031b98cef00d662e3a4d8a 0
+          feat/quic-server-listener 8bfccd6b0477f4c2a7e3c0250485fafd94509f82 0
+          feat/quic-stream-cancellation 9d88eba26bc6073db804c1157ce370ff5092f5cc 0
+          feat/quic-supervisor-slots 14afc4007761c11b3938d98070324575284c7e3c 0
+          feat/quic-udp-dual-stack 8019aebd5ba27f49e6f2c4d6e76fa0f5812e654a 0
+          feat/quic-udp-error-queue 2e359cdb0076b573e72be2098e58303f9adf3d68 0
+          feat/quic-udp-pktinfo 535d2665009bd22b4ef1116a9639a3a65fe423fc 0
+          feat/quic-udp-pmtu-policy 5d116ec6a7a2e9e5d29278c9bb13f1be6d485fb5 0
+          feat/quic-worker-cid-routing 663ab92e7a0e3bc6ccda7881e6ade1b30e6a9e0a 0
+          feat/transport-contracts 197c077a59df1808e1c1bdc8e2e47889e1d81479 40
+          fix/http3-graceful-drain ffa740f4d97ce3e921f0db12d2ddb22666d9ffc4 38
+          fix/server-runtime-stabilization ade30afea095b34ebc4397407d82b1c663b94dbd 37
+          fix/tcp-proxy-backpressure 27b8408e16fd91f721a5f7ae4404147325628b2c 46
+          fix/tcp-send-integrity 2e4e9f60ba4d1983e91d9cf1acaede764a0cdd32 39
+          perf/quic-cid-routing-index 71c272a9875ae37ada330025f86d418eb7a27346 0
+          refactor/datagram-output-queue 5a9025841dca594f18b4d4afce4d37ecece93f79 47
+          refactor/listener-sockets 6ce407f764987a120ca741311b734a3b26402688 42
+          refactor/packet-transport-runtime a7d696fb2d9bfacb9853990097654652092a3d27 48
+          refactor/quic-native-stream-directions 45034bcddd52f8531eb8bd5340a285ddab00ca7a 0
+          refactor/quic-role-neutral-streams e32cd885d1f5486c323ea4e6d906f17e5bade740 0
+          refactor/rolling-reload-policy 888f459af0c6a47cadcd5b810125c8937590f73d 44
+          refactor/runtime-snapshots 23c92b49fae1eeb34d21bb0d1363d9102bb3c214 45
+          refactor/worker-restart-policy a12a0a3937b7245dd3883272275f1a668c7a5f27 43
+          test/runtime-ephemeral-ports f48293d17191da00fe9d241337eac8eab2ba35c5 51
+          MANIFEST
+          expected["$RELEASE_BRANCH"]="$RELEASE_HEAD"
+          proofs["$RELEASE_BRANCH"]=0
+
+          remote="$(git ls-remote --heads origin)"
+          while read -r sha ref; do
+            name="${ref#refs/heads/}"
+            [[ -n "$name" && "$sha" =~ ^[0-9a-f]{40}$ ]]
+            live["$name"]="$sha"
+            [[ "$name" == main ]] && continue
+            if [[ ! -v 'expected[$name]' || "${expected[$name]}" != "$sha" ]]; then
+              echo "Unknown or modified branch: $name" >&2
+              exit 1
+            fi
+          done <<< "$remote"
+          [[ "${live[main]}" == "$CI_SHA" ]]
+
+          leases=()
+          deletes=()
+          for name in "${!expected[@]}"; do
+            # Ветка могла быть уже удалена владельцем: это безопасно.
+            [[ -v 'live[$name]' ]] || continue
+            sha="${expected[$name]}"
+            pr="${proofs[$name]}"
+            if ! git merge-base --is-ancestor "$sha" "$CI_SHA"; then
+              # Squash merge не сохраняет ancestry исходных коммитов:
+              # требуем совпадение head SHA, факт merge и ancestry merge-коммита.
+              [[ "$pr" != 0 ]]
+              data="$(gh api "repos/$GH_REPO/pulls/$pr")"
+              merged="$(jq -er --arg name "$name" --arg sha "$sha" --arg repo "$GH_REPO" 'select(.merged == true and .head.sha == $sha and .head.ref == $name and (.head.repo.full_name | ascii_downcase) == ($repo | ascii_downcase) and .base.ref == "main") | .merge_commit_sha' <<< "$data")"
+              git merge-base --is-ancestor "$merged" "$CI_SHA"
+            fi
+            leases+=("--force-with-lease=refs/heads/$name:$sha")
+            deletes+=(":refs/heads/$name")
+          done
+
+          # Единственный атомарный push с lease: при изменении любой ветки
+          # сервер отвергает всю операцию, не удаляя остальные refs.
+          [[ "$(git ls-remote --heads origin refs/heads/main | cut -f1)" == "$CI_SHA" ]]
+          if (( ${#deletes[@]} > 0 )); then
+            git push --atomic "${leases[@]}" origin "${deletes[@]}"
+          fi
+          remaining="$(git ls-remote --heads origin)"
+          [[ "$remaining" == "$CI_SHA"$'\t'refs/heads/main ]]
+          echo "Only main remains."
+
+      - name: Publish the verified release
+        if: steps.gate.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(git ls-remote --heads origin)" == "$CI_SHA"$'\t'refs/heads/main ]]
+          [[ -z "$(git ls-remote --tags origin "refs/tags/$TAG")" ]]
+          notes="$RUNNER_TEMP/release-7.4.0.md"
+          awk '/^## 7\.4\.0$/ {active=1; next} /^## / {if (active) exit} active {print}' CHANGELOG.md > "$notes"
+          [[ -s "$notes" ]]
+          # Ссылки на файлы из changelog должны вести на конкретный commit,
+          # а не на относительный путь страницы GitHub Releases.
+          sed -i "s#](ext/#](https://github.com/$GH_REPO/blob/$CI_SHA/ext/#g" "$notes"
+          printf '\n## Verification / Проверки\n\n- [CI on the release commit](https://github.com/%s/actions/runs/%s) passed.\n- CodeQL C/C++ default autobuild was misconfigured for phpize; this release is not a claim of a completed C/C++ security scan.\n- Стандартный CodeQL autobuild C/C++ не распознал сборку phpize; это не подтверждение завершённого C/C++ security scan.\n' "$GH_REPO" "$CI_RUN_ID" >> "$notes"
+          gh release create "$TAG" --repo "$GH_REPO" --target "$CI_SHA" --title "Localzet Server 7.4.0" --notes-file "$notes" --latest
+          gh release view "$TAG" --repo "$GH_REPO" --json url,tagName,isDraft,isPrerelease

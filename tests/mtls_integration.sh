@@ -132,6 +132,7 @@ assert_server_available() {
         exit 1
     fi
 
+    # Ответ /health гарантирует, что сервер уже завершил onConnect до замера счётчика.
     if ! php tests/mtls_client.php health "$PORT" "$TEST_DIR/ca.pem" "$TEST_DIR/client.pem" "$TEST_DIR/client.key" >/dev/null; then
         cat "$TEST_DIR/server-output.log" >&2
         echo 'mTLS listener stopped completing trusted TLS handshakes during a client-certificate check.' >&2
@@ -179,7 +180,9 @@ assert_on_connect_not_called() {
     local current_count
     current_count="$(wc -l < "$LOCALZET_TEST_MTLS_CONNECTS_FILE")"
     if [[ "$current_count" -ne "$previous_count" ]]; then
-        echo 'onConnect ran for a client without a trusted certificate.' >&2
+        echo "Unexpected onConnect count for a rejected client: before=$previous_count after=$current_count." >&2
+        cat "$LOCALZET_TEST_MTLS_CONNECTS_FILE" >&2
+        cat "$LOCALZET_TEST_MTLS_ERRORS_FILE" >&2
         exit 1
     fi
 }
