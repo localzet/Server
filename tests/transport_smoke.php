@@ -204,6 +204,84 @@ try {
     fclose($ioPeer);
 }
 
+// Пакетный runtime работает с произвольным движком, без native HTTP/3.
+$runtimeSocket = stream_socket_server('udp://127.0.0.1:0', $errno, $error, STREAM_SERVER_BIND);
+$runtimePeer = stream_socket_server('udp://127.0.0.1:0', $errno, $error, STREAM_SERVER_BIND);
+if (!is_resource($runtimeSocket) || !is_resource($runtimePeer)) {
+    throw new RuntimeException('Unable to create packet runtime fixtures.');
+}
+stream_set_blocking($runtimeSocket, false);
+stream_set_blocking($runtimePeer, false);
+$runtimeLocal = stream_socket_get_name($runtimeSocket, false);
+$runtimeRemote = stream_socket_get_name($runtimePeer, false);
+$packetLoop = new Select();
+$engine = new class implements \localzet\Server\Transport\PacketEngineInterface {
+    public array $received = [];
+    public array $output = [];
+    public ?float $timeout = 0.001;
+    public int $expired = 0;
+
+    public function receive(string $datagram, string $remoteAddress, string $localAddress): void
+    {
+        $this->received[] = [$datagram, $remoteAddress, $localAddress];
+        $this->output[] = ['address' => $remoteAddress, 'datagram' => 'echo:' . $datagram];
+    }
+
+    public function drainOutput(): array
+    {
+        $batch = $this->output;
+        $this->output = [];
+        return $batch;
+    }
+
+    public function nextTimeout(): ?float
+    {
+        return $this->timeout;
+    }
+
+    public function handleTimeout(): void
+    {
+        ++$this->expired;
+        $this->timeout = null;
+    }
+};
+$runtimeEvents = 0;
+$runtimeRead = 0;
+$runtimeWritten = 0;
+$runtimeErrors = [];
+$packetRuntime = new \localzet\Server\Transport\DatagramTransportRuntime(
+    $engine,
+    $packetLoop,
+    $runtimeSocket,
+    $runtimeLocal,
+    static function () use (&$runtimeEvents): void { ++$runtimeEvents; },
+    static function (int $bytes) use (&$runtimeRead): void { $runtimeRead += $bytes; },
+    static function (int $bytes) use (&$runtimeWritten): void { $runtimeWritten += $bytes; },
+    static function (Throwable $e) use (&$runtimeErrors): void { $runtimeErrors[] = $e; },
+);
+try {
+    $packetRuntime->receive('ping', $runtimeRemote);
+    transportOk($engine->received === [['ping', $runtimeRemote, $runtimeLocal]], 'packet runtime preserves input addresses');
+    transportOk($io::receive($runtimePeer) === ['address' => $runtimeLocal, 'datagram' => 'echo:ping'], 'packet engine output reaches real UDP socket');
+    transportOk($runtimeRead === 4 && $runtimeWritten === 9 && $runtimeEvents === 1 && !$packetRuntime->hasPendingOutput(), 'packet runtime dispatch and byte accounting');
+    $packetRuntime->refreshTimeout();
+    transportOk($packetLoop->getTimerCount() === 1, 'packet runtime replaces previous deadline');
+    $packetLoop->delay(0.02, static fn () => $packetLoop->stop());
+    $packetLoop->run();
+    transportOk($engine->expired === 1 && $runtimeEvents === 2 && $runtimeErrors === [], 'packet runtime handles deadline exactly once');
+    $engine->timeout = 0.001;
+    $packetRuntime->refreshTimeout();
+    $packetRuntime->close();
+    $packetRuntime->close();
+    transportOk($packetLoop->getTimerCount() === 0 && is_resource($runtimeSocket), 'packet runtime cancels its own timer without closing socket');
+    $packetRuntime->receive('ignored', $runtimeRemote);
+    transportOk(count($engine->received) === 1, 'closed packet runtime ignores stale callbacks');
+} finally {
+    $packetRuntime->close();
+    fclose($runtimeSocket);
+    fclose($runtimePeer);
+}
+
 // Сокеты принадлежат Server, а операции привязки и watcher lifecycle вынесены.
 $listener = \localzet\Server\Runtime\ListenerSocket::bind('tcp://127.0.0.1:0', 'test listener', false, null, 16, false);
 $companion = \localzet\Server\Runtime\ListenerSocket::bindCompanionUdp($listener, 'test listener');
