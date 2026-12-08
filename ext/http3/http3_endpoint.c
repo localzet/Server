@@ -85,6 +85,7 @@ struct _h3_stream {
     zend_bool complete;
     zend_bool response_submitted;
     zend_bool content_length_seen;
+    zend_bool raw_fin_sent;
 };
 
 typedef struct _h3_output {
@@ -154,10 +155,13 @@ typedef struct _h3_endpoint {
     uint64_t next_connection_id;
     zend_bool initialized;
     zend_bool draining;
+    zend_bool raw_mode;
+    zend_string *raw_alpn;
     zend_object std;
 } h3_endpoint;
 
 static zend_class_entry *h3_endpoint_ce;
+static zend_class_entry *quic_endpoint_ce;
 static zend_object_handlers h3_endpoint_handlers;
 static void h3_connection_destroy(h3_connection *connection);
 static int h3_setup_http(h3_connection *connection);
@@ -356,6 +360,43 @@ static void h3_emit_packets(h3_connection *connection)
                 connection->closing = 1;
                 break;
             }
+        } else if (connection->endpoint->raw_mode && connection->connected) {
+            h3_stream *stream;
+            n = 0;
+            /* Буфер ответа неизменяем до stream_close: ngtcp2 может ссылаться
+             * на его байты при повторной передаче. FIN ставится на весь хвост. */
+            for (stream = connection->streams; stream != NULL; stream = stream->next) {
+                ngtcp2_vec vec;
+                ngtcp2_ssize accepted = -1;
+                size_t remaining;
+                if (!stream->response_submitted || stream->raw_fin_sent) continue;
+                remaining = stream->response_len - stream->response_offset;
+                vec.base = remaining != 0
+                    ? (uint8_t *)stream->response_body + stream->response_offset : NULL;
+                vec.len = remaining;
+                n = ngtcp2_conn_writev_stream(connection->quic, &path, &pi, packet, sizeof(packet),
+                    &accepted, NGTCP2_WRITE_STREAM_FLAG_FIN, stream->id,
+                    remaining != 0 ? &vec : NULL, remaining != 0 ? 1 : 0, h3_now_ns());
+                if (n == NGTCP2_ERR_STREAM_DATA_BLOCKED) {
+                    n = 0;
+                    continue;
+                }
+                if (n == NGTCP2_ERR_STREAM_SHUT_WR || n == NGTCP2_ERR_STREAM_NOT_FOUND) {
+                    stream->raw_fin_sent = 1;
+                    n = 0;
+                    continue;
+                }
+                if (n < 0) { connection->closing = 1; break; }
+                if (accepted >= 0) {
+                    stream->response_offset += (size_t)accepted;
+                    if ((size_t)accepted == remaining) stream->raw_fin_sent = 1;
+                }
+                if (n > 0) break;
+            }
+            if (connection->closing) break;
+            if (n == 0)
+                n = ngtcp2_conn_write_pkt(connection->quic, &path, &pi,
+                                          packet, sizeof(packet), h3_now_ns());
         } else {
             n = ngtcp2_conn_write_pkt(connection->quic, &path, &pi,
                                       packet, sizeof(packet), h3_now_ns());
@@ -380,7 +421,7 @@ static void h3_emit_close_packet(h3_connection *connection)
     path.remote.addr = (struct sockaddr *)&connection->remote;
     path.remote.addrlen = connection->remote_len;
     ngtcp2_ccerr_default(&error);
-    ngtcp2_ccerr_set_application_error(&error, NGHTTP3_H3_NO_ERROR, NULL, 0);
+    ngtcp2_ccerr_set_application_error(&error, connection->endpoint->raw_mode ? 0 : NGHTTP3_H3_NO_ERROR, NULL, 0);
     n = ngtcp2_conn_write_connection_close(connection->quic, &path, &pi,
                                            packet, sizeof(packet), &error, h3_now_ns());
     if (n > 0) h3_output_enqueue(connection, packet, (size_t)n);
@@ -765,12 +806,16 @@ static int h3_handshake_completed(ngtcp2_conn *conn, void *user_data)
     h3_connection *connection = (h3_connection *)user_data;
     gnutls_datum_t alpn;
     (void)conn;
+    const char *expected = connection->endpoint->raw_mode
+        ? ZSTR_VAL(connection->endpoint->raw_alpn) : "h3";
+    size_t expected_len = connection->endpoint->raw_mode
+        ? ZSTR_LEN(connection->endpoint->raw_alpn) : 2;
     if (gnutls_alpn_get_selected_protocol(connection->tls, &alpn) != 0
-        || alpn.size != 2 || memcmp(alpn.data, "h3", 2) != 0) {
+        || alpn.size != expected_len || memcmp(alpn.data, expected, expected_len) != 0) {
         connection->closing = 1;
         return NGTCP2_ERR_CALLBACK_FAILURE;
     }
-    if (h3_setup_http(connection) != 0) {
+    if (!connection->endpoint->raw_mode && h3_setup_http(connection) != 0) {
         connection->closing = 1;
         return NGTCP2_ERR_CALLBACK_FAILURE;
     }
@@ -913,6 +958,10 @@ static int h3_quic_stream_close(ngtcp2_conn *conn, uint32_t flags,
     int rv;
     (void)conn;
     (void)stream_user_data;
+    if (connection->endpoint->raw_mode) {
+        /* stream_close гарантирует, что ngtcp2 больше не использует send buffer. */
+        return h3_http_stream_close(NULL, stream_id, app_error_code, connection, NULL);
+    }
     if (connection->http == NULL) return 0;
     if (!(flags & NGTCP2_STREAM_CLOSE_FLAG_APP_ERROR_CODE_SET) || app_error_code == 0)
         app_error_code = NGHTTP3_H3_NO_ERROR;
@@ -942,6 +991,82 @@ static int h3_reset_stream(nghttp3_conn *http, int64_t stream_id,
         ? 0 : NGHTTP3_ERR_CALLBACK_FAILURE;
 }
 
+/* Первый raw API буферизует один входящий поток до FIN. Он не разбирает
+ * HTTP/3, не открывает локальные потоки и не обещает streaming flow control. */
+static int quic_recv_raw_stream(h3_connection *connection, uint32_t flags,
+                                int64_t stream_id, uint64_t offset,
+                                const uint8_t *data, size_t len)
+{
+    h3_endpoint *endpoint = connection->endpoint;
+    h3_stream *stream = h3_stream_find(connection, stream_id);
+    size_t cap = endpoint->max_body_bytes < endpoint->max_buffer_bytes
+        ? endpoint->max_body_bytes : endpoint->max_buffer_bytes;
+    size_t extra = (flags & NGTCP2_STREAM_DATA_FLAG_FIN) != 0 ? 256 : 0;
+    if (!connection->connected || stream_id < 0 || (stream_id & 1) != 0)
+        return NGTCP2_ERR_CALLBACK_FAILURE;
+    if (stream == NULL) {
+        if (connection->streams_seen >= endpoint->max_streams * 2 || offset != 0)
+            return NGTCP2_ERR_CALLBACK_FAILURE;
+        stream = ecalloc(1, sizeof(*stream));
+        stream->id = stream_id;
+        ZVAL_UNDEF(&stream->headers);
+        ZVAL_UNDEF(&stream->trailers);
+        stream->next = connection->streams;
+        connection->streams = stream;
+        connection->streams_seen++;
+    }
+    if (stream->complete || offset != stream->body_len || stream->body_len > cap
+        || len > cap - stream->body_len
+        || len > endpoint->max_buffer_bytes - connection->buffered_bytes
+        || extra > H3_MAX_TOTAL_BUFFER_BYTES - endpoint->total_buffered_bytes
+        || len > H3_MAX_TOTAL_BUFFER_BYTES - endpoint->total_buffered_bytes - extra)
+        return NGTCP2_ERR_CALLBACK_FAILURE;
+    if (len > 0) {
+        size_t required = stream->body_len + len;
+        if (required > stream->body_cap) {
+            size_t new_cap = stream->body_cap == 0 ? 4096 : stream->body_cap;
+            if (new_cap > cap) new_cap = cap;
+            while (new_cap < required) {
+                if (new_cap > cap / 2) { new_cap = cap; break; }
+                new_cap *= 2;
+            }
+            stream->body = stream->body == NULL ? emalloc(new_cap) : erealloc(stream->body, new_cap);
+            stream->body_cap = new_cap;
+        }
+        memcpy(stream->body + stream->body_len, data, len);
+        stream->body_len += len;
+        stream->buffered_bytes += len;
+        connection->buffered_bytes += len;
+        endpoint->total_buffered_bytes += len;
+    }
+    if ((flags & NGTCP2_STREAM_DATA_FLAG_FIN) != 0) {
+        h3_event *event = emalloc(sizeof(*event));
+        stream->complete = 1;
+        event->buffered_bytes = stream->buffered_bytes + extra;
+        array_init(&event->value);
+        add_assoc_string(&event->value, "type", "stream");
+        add_assoc_long(&event->value, "connection_id", (zend_long)connection->id);
+        add_assoc_long(&event->value, "stream_id", (zend_long)stream_id);
+        add_assoc_bool(&event->value, "bidirectional", (stream_id & 2) == 0);
+        add_assoc_stringl(&event->value, "data", stream->body != NULL ? stream->body : "", stream->body_len);
+        add_assoc_string(&event->value, "remote_address", connection->remote_text);
+        event->next = NULL;
+        if (endpoint->event_tail != NULL) endpoint->event_tail->next = event;
+        else endpoint->event_head = event;
+        endpoint->event_tail = event;
+        endpoint->total_buffered_bytes += extra;
+        connection->buffered_bytes -= stream->buffered_bytes;
+        stream->buffered_bytes = 0;
+        if (stream->body != NULL) efree(stream->body);
+        stream->body = NULL;
+        stream->body_cap = stream->body_len = 0;
+    }
+    /* Лимит тела — абсолютный для потока. Кредит возвращается только
+     * на уровне соединения, чтобы другие потоки могли завершиться. */
+    ngtcp2_conn_extend_max_offset(connection->quic, len);
+    return 0;
+}
+
 static int h3_recv_stream_data(ngtcp2_conn *conn, uint32_t flags, int64_t stream_id,
                                uint64_t offset, const uint8_t *data, size_t len,
                                void *user_data, void *stream_user_data)
@@ -949,9 +1074,11 @@ static int h3_recv_stream_data(ngtcp2_conn *conn, uint32_t flags, int64_t stream
     h3_connection *connection = (h3_connection *)user_data;
     nghttp3_ssize consumed;
     (void)conn;
-    (void)offset;
-    if ((flags & NGTCP2_STREAM_DATA_FLAG_0RTT) != 0 || connection->http == NULL)
+    if ((flags & NGTCP2_STREAM_DATA_FLAG_0RTT) != 0)
         return NGTCP2_ERR_CALLBACK_FAILURE;
+    if (connection->endpoint->raw_mode)
+        return quic_recv_raw_stream(connection, flags, stream_id, offset, data, len);
+    if (connection->http == NULL) return NGTCP2_ERR_CALLBACK_FAILURE;
     consumed = nghttp3_conn_read_stream(connection->http, stream_id, data, len,
         (flags & NGTCP2_STREAM_DATA_FLAG_FIN) != 0);
     if (consumed < 0) return NGTCP2_ERR_CALLBACK_FAILURE;
@@ -1191,9 +1318,9 @@ static int h3_create_connection(h3_endpoint *endpoint, const ngtcp2_pkt_hd *hd,
     params.initial_max_data = endpoint->max_buffer_bytes;
     params.initial_max_stream_data_bidi_local = endpoint->max_body_bytes;
     params.initial_max_stream_data_bidi_remote = endpoint->max_body_bytes;
-    params.initial_max_stream_data_uni = endpoint->max_header_bytes;
+    params.initial_max_stream_data_uni = endpoint->raw_mode ? endpoint->max_body_bytes : endpoint->max_header_bytes;
     params.initial_max_streams_bidi = endpoint->max_streams;
-    params.initial_max_streams_uni = 3;
+    params.initial_max_streams_uni = endpoint->raw_mode ? endpoint->max_streams : 3;
     params.max_idle_timeout = endpoint->idle_timeout_ms * NGTCP2_MILLISECONDS;
     params.active_connection_id_limit = 8;
     rv = ngtcp2_conn_server_new(&connection->quic, &dcid, &scid, &path, hd->version,
@@ -1206,8 +1333,8 @@ static int h3_create_connection(h3_endpoint *endpoint, const ngtcp2_pkt_hd *hd,
     if (ngtcp2_crypto_gnutls_configure_server_session(connection->tls) != 0
         || gnutls_priority_set_direct(connection->tls, "NORMAL:-VERS-ALL:+VERS-TLS1.3", &priority_error) != 0
         || gnutls_credentials_set(connection->tls, GNUTLS_CRD_CERTIFICATE, endpoint->credentials) != 0) goto failed;
-    alpn.data = alpn_data;
-    alpn.size = 2;
+    alpn.data = endpoint->raw_mode ? (unsigned char *)ZSTR_VAL(endpoint->raw_alpn) : alpn_data;
+    alpn.size = endpoint->raw_mode ? (unsigned int)ZSTR_LEN(endpoint->raw_alpn) : 2;
     if (gnutls_alpn_set_protocols(connection->tls, &alpn, 1, GNUTLS_ALPN_SERVER_PRECEDENCE) != 0) goto failed;
     ngtcp2_conn_set_tls_native_handle(connection->quic, connection->tls);
     connection->next = endpoint->connections;
@@ -1244,6 +1371,7 @@ static zend_object *h3_endpoint_create_object(zend_class_entry *ce)
 {
     h3_endpoint *endpoint = zend_object_alloc(sizeof(*endpoint), ce);
     endpoint->credentials = NULL;
+    endpoint->raw_mode = ce == quic_endpoint_ce;
     endpoint->max_connections = H3_DEFAULT_MAX_CONNECTIONS;
     endpoint->max_half_open_connections = H3_DEFAULT_MAX_HALF_OPEN;
     endpoint->max_streams = H3_DEFAULT_MAX_STREAMS;
@@ -1265,13 +1393,14 @@ static void h3_connection_destroy(h3_connection *connection)
     h3_stream *stream = connection->streams;
     if (connection->buffered_bytes <= connection->endpoint->total_buffered_bytes)
         connection->endpoint->total_buffered_bytes -= connection->buffered_bytes;
+    /* Сначала уничтожаем движки, которые могут удерживать указатели на буферы. */
+    if (connection->http != NULL) nghttp3_conn_del(connection->http);
+    if (connection->quic != NULL) ngtcp2_conn_del(connection->quic);
     while (stream != NULL) {
         h3_stream *next = stream->next;
         h3_stream_destroy(stream);
         stream = next;
     }
-    if (connection->http != NULL) nghttp3_conn_del(connection->http);
-    if (connection->quic != NULL) ngtcp2_conn_del(connection->quic);
     if (connection->tls != NULL) gnutls_deinit(connection->tls);
     efree(connection);
 }
@@ -1304,6 +1433,7 @@ static void h3_endpoint_free_object(zend_object *obj)
         gnutls_certificate_free_credentials(endpoint->credentials);
         endpoint->credentials = NULL;
     }
+    if (endpoint->raw_alpn != NULL) zend_string_release(endpoint->raw_alpn);
     memset(endpoint->reset_secret, 0, sizeof(endpoint->reset_secret));
     memset(endpoint->retry_secret, 0, sizeof(endpoint->retry_secret));
     zend_object_std_dtor(&endpoint->std);
@@ -1368,6 +1498,12 @@ ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_h3_close, 0, 0, 1)
     ZEND_ARG_TYPE_INFO(0, connectionId, IS_LONG, 0)
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_quic_submit, 0, 0, 3)
+    ZEND_ARG_TYPE_INFO(0, connectionId, IS_LONG, 0)
+    ZEND_ARG_TYPE_INFO(0, streamId, IS_LONG, 0)
+    ZEND_ARG_TYPE_INFO(0, data, IS_STRING, 0)
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_h3_response, 0, 0, 5)
@@ -1548,11 +1684,11 @@ PHP_METHOD(Http3Endpoint, beginDrain)
     endpoint->draining = 1;
     for (connection = endpoint->connections; connection != NULL; connection = next) {
         next = connection->next;
-        if (!connection->connected || connection->http == NULL) {
+        if (!connection->connected || (!endpoint->raw_mode && connection->http == NULL)) {
             h3_close_connection(endpoint, connection, "graceful_handshake_cancel");
             continue;
         }
-        if (nghttp3_conn_shutdown(connection->http) != 0) {
+        if (!endpoint->raw_mode && nghttp3_conn_shutdown(connection->http) != 0) {
             h3_close_connection(endpoint, connection, "goaway_error");
             continue;
         }
@@ -1828,6 +1964,56 @@ PHP_METHOD(Http3Endpoint, submitResponse)
     RETURN_NULL();
 }
 
+/* Отправка одного ограниченного ответа и FIN на клиентском bidi-потоке. */
+PHP_METHOD(QuicEndpoint, submitStream)
+{
+    zend_long connection_id, stream_id;
+    zend_string *data;
+    h3_endpoint *endpoint = Z_H3_ENDPOINT_P(ZEND_THIS);
+    h3_connection *connection;
+    h3_stream *stream;
+    size_t len;
+    ZEND_PARSE_PARAMETERS_START(3, 3)
+        Z_PARAM_LONG(connection_id)
+        Z_PARAM_LONG(stream_id)
+        Z_PARAM_STR(data)
+    ZEND_PARSE_PARAMETERS_END();
+    if (!endpoint->raw_mode || connection_id <= 0 || stream_id < 0 || (stream_id & 3) != 0) {
+        zend_value_error("A client-initiated bidirectional QUIC stream is required.");
+        RETURN_THROWS();
+    }
+    connection = endpoint->connections;
+    while (connection != NULL && connection->id != (uint64_t)connection_id) connection = connection->next;
+    stream = connection != NULL ? h3_stream_find(connection, (int64_t)stream_id) : NULL;
+    if (stream == NULL || !stream->complete || stream->response_submitted) {
+        zend_throw_exception(spl_ce_LogicException, "QUIC stream is unavailable for a buffered response.", 0);
+        RETURN_THROWS();
+    }
+    len = ZSTR_LEN(data);
+    if (len > endpoint->max_body_bytes
+        || len > endpoint->max_buffer_bytes - connection->buffered_bytes
+        || len > H3_MAX_TOTAL_BUFFER_BYTES - endpoint->total_buffered_bytes) {
+        zend_value_error("QUIC response exceeds the configured buffer limit.");
+        RETURN_THROWS();
+    }
+    if (len != 0) {
+        stream->response_body = emalloc(len);
+        memcpy(stream->response_body, ZSTR_VAL(data), len);
+    }
+    stream->response_len = len;
+    stream->response_submitted = 1;
+    stream->buffered_bytes += len;
+    connection->buffered_bytes += len;
+    endpoint->total_buffered_bytes += len;
+    h3_emit_packets(connection);
+    if (connection->closing) {
+        h3_close_connection(endpoint, connection, "output_limit");
+        zend_throw_exception(spl_ce_RuntimeException, "QUIC output error closed the connection.", 0);
+        RETURN_THROWS();
+    }
+    RETURN_NULL();
+}
+
 PHP_METHOD(Http3Endpoint, __construct)
 {
     HashTable *options;
@@ -1835,6 +2021,7 @@ PHP_METHOD(Http3Endpoint, __construct)
     zend_string *certificate = NULL;
     zend_string *private_key = NULL;
     zend_string *password = NULL;
+    zend_string *raw_alpn = NULL;
     size_t idle_timeout_ms;
     int rv;
 
@@ -1845,6 +2032,15 @@ PHP_METHOD(Http3Endpoint, __construct)
     if (endpoint->initialized) {
         zend_throw_exception(spl_ce_LogicException, "HTTP/3 endpoint is already initialized.", 0);
         RETURN_THROWS();
+    }
+
+    if (endpoint->raw_mode) {
+        if (!h3_read_string(options, "alpn", sizeof("alpn") - 1, &raw_alpn, 1)) goto failed;
+        if (ZSTR_LEN(raw_alpn) > 255 || zend_string_equals_literal(raw_alpn, "h3")
+            || (ZSTR_LEN(raw_alpn) >= 3 && memcmp(ZSTR_VAL(raw_alpn), "h3-", 3) == 0)) {
+            zend_value_error("QUIC ALPN must be 1..255 bytes and must not identify HTTP/3.");
+            goto failed;
+        }
     }
 
     if (!h3_read_string(options, "certificate", sizeof("certificate") - 1, &certificate, 1)
@@ -1913,6 +2109,7 @@ PHP_METHOD(Http3Endpoint, __construct)
         goto failed;
     }
 
+    endpoint->raw_alpn = raw_alpn;
     endpoint->initialized = 1;
     zend_string_release(certificate);
     zend_string_release(private_key);
@@ -1926,6 +2123,7 @@ failed:
         gnutls_certificate_free_credentials(endpoint->credentials);
         endpoint->credentials = NULL;
     }
+    if (raw_alpn != NULL) zend_string_release(raw_alpn);
     if (certificate != NULL) zend_string_release(certificate);
     if (private_key != NULL) zend_string_release(private_key);
     if (password != NULL) h3_string_wipe_release(password);
@@ -1946,6 +2144,22 @@ static const zend_function_entry h3_endpoint_methods[] = {
     PHP_FE_END
 };
 
+/* Общие transport методы используют тот же native ABI и ресурсную модель,
+ * но HTTP submitResponse не доступен у raw QUIC endpoint. */
+static const zend_function_entry quic_endpoint_methods[] = {
+    PHP_ME(Http3Endpoint, __construct, arginfo_h3_construct, ZEND_ACC_PUBLIC)
+    PHP_ME(Http3Endpoint, receive, arginfo_h3_receive, ZEND_ACC_PUBLIC)
+    PHP_ME(Http3Endpoint, pollEvents, arginfo_h3_none, ZEND_ACC_PUBLIC)
+    PHP_ME(Http3Endpoint, drainOutput, arginfo_h3_none, ZEND_ACC_PUBLIC)
+    PHP_ME(Http3Endpoint, beginDrain, arginfo_h3_none, ZEND_ACC_PUBLIC)
+    PHP_ME(Http3Endpoint, hasPendingDrain, arginfo_h3_none, ZEND_ACC_PUBLIC)
+    PHP_ME(Http3Endpoint, nextTimeout, arginfo_h3_none, ZEND_ACC_PUBLIC)
+    PHP_ME(Http3Endpoint, handleTimeout, arginfo_h3_none, ZEND_ACC_PUBLIC)
+    PHP_ME(Http3Endpoint, closeConnection, arginfo_h3_close, ZEND_ACC_PUBLIC)
+    PHP_ME(QuicEndpoint, submitStream, arginfo_quic_submit, ZEND_ACC_PUBLIC)
+    PHP_FE_END
+};
+
 static PHP_MINIT_FUNCTION(localzet_http3)
 {
     zend_class_entry ce;
@@ -1959,6 +2173,10 @@ static PHP_MINIT_FUNCTION(localzet_http3)
     h3_endpoint_handlers.offset = XtOffsetOf(h3_endpoint, std);
     h3_endpoint_handlers.free_obj = h3_endpoint_free_object;
     h3_endpoint_handlers.clone_obj = NULL;
+    INIT_NS_CLASS_ENTRY(ce, "Localzet\\Server\\Native", "QuicEndpoint", quic_endpoint_methods);
+    quic_endpoint_ce = zend_register_internal_class(&ce);
+    quic_endpoint_ce->ce_flags |= ZEND_ACC_FINAL;
+    quic_endpoint_ce->create_object = h3_endpoint_create_object;
     return SUCCESS;
 }
 
