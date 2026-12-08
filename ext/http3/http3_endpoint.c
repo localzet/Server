@@ -2253,6 +2253,11 @@ ZEND_BEGIN_ARG_INFO_EX(arginfo_quic_udp_socket, 0, 0, 1)
     ZEND_ARG_INFO(0, socket)
 ZEND_END_ARG_INFO()
 
+ZEND_BEGIN_ARG_INFO_EX(arginfo_quic_udp_pktinfo_receive, 0, 0, 1)
+    ZEND_ARG_INFO(0, socket)
+    ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, allowScoped, _IS_BOOL, 0, "false")
+ZEND_END_ARG_INFO()
+
 ZEND_BEGIN_ARG_INFO_EX(arginfo_quic_udp_error_queue, 0, 0, 2)
     ZEND_ARG_INFO(0, socket)
     ZEND_ARG_TYPE_INFO(0, enabled, _IS_BOOL, 0)
@@ -2324,8 +2329,8 @@ PHP_METHOD(QuicEndpoint, connect)
         || inet_pton(AF_INET6, ZSTR_VAL(server_name), ip) == 1
         || h3_parse_address(ZSTR_VAL(remote_text), ZSTR_LEN(remote_text), &remote, &remote_len) != 0
         || h3_parse_address(ZSTR_VAL(local_text), ZSTR_LEN(local_text), &local, &local_len) != 0
-        || remote.ss_family != local.ss_family) {
-        zend_value_error("QUIC client requires numeric socket addresses and a DNS server name.");
+        || remote.ss_family != local.ss_family || quic_scope_id(&remote) || quic_scope_id(&local)) {
+        zend_value_error("QUIC client requires unscoped numeric socket addresses and a DNS server name.");
         RETURN_THROWS();
     }
     for (i = 0; i < ZSTR_LEN(server_name); i++) {
@@ -3260,8 +3265,11 @@ PHP_METHOD(QuicEndpoint, configureUdpPacketInfo)
 PHP_METHOD(QuicEndpoint, receiveUdpPacketInfo)
 {
     zval *resource;
-    ZEND_PARSE_PARAMETERS_START(1, 1)
+    zend_bool allow_scoped = 0;
+    ZEND_PARSE_PARAMETERS_START(1, 2)
         Z_PARAM_RESOURCE(resource)
+        Z_PARAM_OPTIONAL
+        Z_PARAM_BOOL(allow_scoped)
     ZEND_PARSE_PARAMETERS_END();
 #if defined(__linux__) && defined(IP_PKTINFO) && defined(IPV6_RECVPKTINFO) && defined(IPV6_PKTINFO)
     {
@@ -3335,7 +3343,9 @@ PHP_METHOD(QuicEndpoint, receiveUdpPacketInfo)
                 found = 1;
             }
         }
-        if (!found || ifindex > INT_MAX || !quic_pktinfo_source_allowed(&bound, &local, dual)) RETURN_NULL();
+        if (!found || ifindex > INT_MAX || !quic_pktinfo_source_allowed(&bound, &local, dual)
+            || !quic_scopes_compatible(&local, &remote)
+            || (!allow_scoped && (quic_scope_id(&local) || quic_scope_id(&remote)))) RETURN_NULL();
         address_len = h3_format_address(&remote, address, sizeof(address));
         local_len = h3_format_address(&local, local_address, sizeof(local_address));
         if (!address_len || !local_len) RETURN_NULL();
@@ -3601,7 +3611,7 @@ PHP_METHOD(QuicEndpoint, migrateLocalAddress)
     if (connection == NULL || !connection->connected || connection->closing || connection->pending_local_len)
         RETURN_FALSE;
     if (h3_parse_address(ZSTR_VAL(local_text), ZSTR_LEN(local_text), &local, &local_len) != 0
-        || local.ss_family != connection->local.ss_family
+        || local.ss_family != connection->local.ss_family || quic_scope_id(&local)
         || (local.ss_family == AF_INET && ((struct sockaddr_in *)&local)->sin_addr.s_addr == INADDR_ANY)
         || (local.ss_family == AF_INET6 && IN6_IS_ADDR_UNSPECIFIED(&((struct sockaddr_in6 *)&local)->sin6_addr))) {
         zend_value_error("Migration requires a concrete local address in the same IP family.");
@@ -4395,7 +4405,7 @@ static const zend_function_entry quic_endpoint_methods[] = {
     PHP_ME(QuicEndpoint, receiveUdpPacket, arginfo_quic_udp_socket, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_ME(QuicEndpoint, supportsUdpDualStack, arginfo_h3_none, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_ME(QuicEndpoint, configureUdpPacketInfo, arginfo_quic_udp_error_queue, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
-    PHP_ME(QuicEndpoint, receiveUdpPacketInfo, arginfo_quic_udp_socket, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+    PHP_ME(QuicEndpoint, receiveUdpPacketInfo, arginfo_quic_udp_pktinfo_receive, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_ME(QuicEndpoint, sendUdpPacketFrom, arginfo_quic_udp_send_from, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_ME(QuicEndpoint, configureUdpErrorQueue, arginfo_quic_udp_error_queue, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_ME(QuicEndpoint, pollUdpErrors, arginfo_quic_udp_poll_errors, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
