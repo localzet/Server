@@ -128,6 +128,7 @@ struct _h3_connection {
     ngtcp2_conn *quic;
     nghttp3_conn *http;
     gnutls_session_t tls;
+    zend_string *server_name;
     ngtcp2_crypto_conn_ref conn_ref;
     ngtcp2_cid initial_dcid;
     ngtcp2_cid server_scid;
@@ -345,7 +346,7 @@ static void h3_emit_packets(h3_connection *connection)
     ngtcp2_pkt_info pi;
     ngtcp2_path path;
     unsigned int emitted;
-    if (!connection->initial_keys_installed) return;
+    if (connection->endpoint->local_is_server && !connection->initial_keys_installed) return;
     memset(&path, 0, sizeof(path));
     path.local.addr = (struct sockaddr *)&connection->local;
     path.local.addrlen = connection->local_len;
@@ -433,6 +434,7 @@ static void h3_emit_packets(h3_connection *connection)
             n = ngtcp2_conn_write_pkt(connection->quic, &path, &pi,
                                       packet, sizeof(packet), h3_now_ns());
         }
+        if (n < 0 && !connection->endpoint->local_is_server) connection->closing = 1;
         if (n <= 0 || atomic_load(&h3_random_failed)) break;
         h3_output_enqueue(connection, packet, (size_t)n);
         if (connection->closing) break;
@@ -847,6 +849,11 @@ static int h3_handshake_completed(ngtcp2_conn *conn, void *user_data)
         connection->closing = 1;
         return NGTCP2_ERR_CALLBACK_FAILURE;
     }
+    if (!connection->endpoint->local_is_server
+        && gnutls_session_get_verify_cert_status(connection->tls) != 0) {
+        connection->closing = 1;
+        return NGTCP2_ERR_CALLBACK_FAILURE;
+    }
     if (!connection->endpoint->raw_mode && h3_setup_http(connection) != 0) {
         connection->closing = 1;
         return NGTCP2_ERR_CALLBACK_FAILURE;
@@ -894,6 +901,13 @@ static int h3_remove_cid(ngtcp2_conn *conn, const ngtcp2_cid *cid, void *user_da
         }
     }
     return 0;
+}
+
+static int quic_client_initial(ngtcp2_conn *conn, void *user_data)
+{
+    int rv = ngtcp2_crypto_client_initial_cb(conn, user_data);
+    if (rv == 0) ((h3_connection *)user_data)->initial_keys_installed = 1;
+    return rv;
 }
 
 static int h3_recv_client_initial(ngtcp2_conn *conn, const ngtcp2_cid *dcid, void *user_data)
@@ -1371,7 +1385,7 @@ static h3_connection *h3_find_connection(h3_endpoint *endpoint,
         if (connection->remote_len == remote_len
             && memcmp(&connection->remote, remote, remote_len) == 0) {
             size_t i;
-            if (connection->initial_dcid.datalen == dcid_len
+            if (endpoint->local_is_server && connection->initial_dcid.datalen == dcid_len
                 && memcmp(connection->initial_dcid.data, dcid, dcid_len) == 0) return connection;
             for (i = 0; i < connection->cid_count; i++) {
                 if (connection->cids[i].datalen == dcid_len
@@ -1442,7 +1456,7 @@ static int h3_create_connection(h3_endpoint *endpoint, const ngtcp2_pkt_hd *hd,
                                 const struct sockaddr_storage *remote, socklen_t remote_len,
                                 const struct sockaddr_storage *local, socklen_t local_len,
                                 const ngtcp2_cid *original_dcid, zend_bool retried,
-                                h3_connection **result)
+                                zend_string *server_name, h3_connection **result)
 {
     h3_connection *connection;
     ngtcp2_callbacks callbacks;
@@ -1466,10 +1480,18 @@ static int h3_create_connection(h3_endpoint *endpoint, const ngtcp2_pkt_hd *hd,
     connection->local_len = local_len;
     connection->created_at_ns = h3_now_ns();
     if (h3_format_address(remote, connection->remote_text, sizeof(connection->remote_text)) == 0) goto failed;
-    dcid = hd->scid;
+    if (endpoint->local_is_server) {
+        dcid = hd->scid;
+        connection->initial_dcid = hd->dcid;
+    } else {
+        /* Начальный DCID клиента случаен, входящий трафик маршрутизируется
+         * только по собственным CID. Имя TLS живёт до уничтожения сессии. */
+        dcid.datalen = H3_QUIC_MAX_CID;
+        if (gnutls_rnd(GNUTLS_RND_RANDOM, dcid.data, dcid.datalen) != 0) goto failed;
+        connection->server_name = zend_string_copy(server_name);
+    }
     scid.datalen = H3_QUIC_MAX_CID;
     if (gnutls_rnd(GNUTLS_RND_RANDOM, scid.data, scid.datalen) != 0) goto failed;
-    connection->initial_dcid = hd->dcid;
     connection->server_scid = scid;
     connection->cids[0] = scid;
     connection->cid_count = 1;
@@ -1479,7 +1501,12 @@ static int h3_create_connection(h3_endpoint *endpoint, const ngtcp2_pkt_hd *hd,
     path.remote.addr = (struct sockaddr *)&connection->remote;
     path.remote.addrlen = connection->remote_len;
     memset(&callbacks, 0, sizeof(callbacks));
-    callbacks.recv_client_initial = h3_recv_client_initial;
+    if (endpoint->local_is_server) {
+        callbacks.recv_client_initial = h3_recv_client_initial;
+    } else {
+        callbacks.client_initial = quic_client_initial;
+        callbacks.recv_retry = ngtcp2_crypto_recv_retry_cb;
+    }
     callbacks.recv_crypto_data = h3_recv_crypto;
     callbacks.handshake_completed = h3_handshake_completed;
     callbacks.recv_stream_data = h3_recv_stream_data;
@@ -1506,8 +1533,10 @@ static int h3_create_connection(h3_endpoint *endpoint, const ngtcp2_pkt_hd *hd,
         settings.token_type = NGTCP2_TOKEN_TYPE_RETRY;
     }
     ngtcp2_transport_params_default(&params);
-    params.original_dcid = *original_dcid;
-    params.original_dcid_present = 1;
+    if (endpoint->local_is_server) {
+        params.original_dcid = *original_dcid;
+        params.original_dcid_present = 1;
+    }
     if (retried) {
         params.retry_scid = hd->dcid;
         params.retry_scid_present = 1;
@@ -1527,19 +1556,31 @@ static int h3_create_connection(h3_endpoint *endpoint, const ngtcp2_pkt_hd *hd,
     params.initial_max_streams_uni = endpoint->raw_mode ? endpoint->max_streams : 3;
     params.max_idle_timeout = endpoint->idle_timeout_ms * NGTCP2_MILLISECONDS;
     params.active_connection_id_limit = 8;
-    rv = ngtcp2_conn_server_new(&connection->quic, &dcid, &scid, &path, hd->version,
+    rv = endpoint->local_is_server
+        ? ngtcp2_conn_server_new(&connection->quic, &dcid, &scid, &path, hd->version,
+                                &callbacks, &settings, &params, NULL, connection)
+        : ngtcp2_conn_client_new(&connection->quic, &dcid, &scid, &path, NGTCP2_PROTO_VER_V1,
                                 &callbacks, &settings, &params, NULL, connection);
     if (rv != 0) goto failed;
-    if (gnutls_init(&connection->tls, GNUTLS_SERVER | GNUTLS_NO_TICKETS) != 0) goto failed;
+    if (gnutls_init(&connection->tls, (endpoint->local_is_server ? GNUTLS_SERVER : GNUTLS_CLIENT) | GNUTLS_NO_TICKETS) != 0) goto failed;
     connection->conn_ref.get_conn = h3_tls_get_conn;
     connection->conn_ref.user_data = connection;
     gnutls_session_set_ptr(connection->tls, &connection->conn_ref);
-    if (ngtcp2_crypto_gnutls_configure_server_session(connection->tls) != 0
+    if ((endpoint->local_is_server
+            ? ngtcp2_crypto_gnutls_configure_server_session(connection->tls)
+            : ngtcp2_crypto_gnutls_configure_client_session(connection->tls)) != 0
         || gnutls_priority_set_direct(connection->tls, "NORMAL:-VERS-ALL:+VERS-TLS1.3", &priority_error) != 0
         || gnutls_credentials_set(connection->tls, GNUTLS_CRD_CERTIFICATE, endpoint->credentials) != 0) goto failed;
     alpn.data = endpoint->raw_mode ? (unsigned char *)ZSTR_VAL(endpoint->raw_alpn) : alpn_data;
     alpn.size = endpoint->raw_mode ? (unsigned int)ZSTR_LEN(endpoint->raw_alpn) : 2;
-    if (gnutls_alpn_set_protocols(connection->tls, &alpn, 1, GNUTLS_ALPN_SERVER_PRECEDENCE) != 0) goto failed;
+    if (gnutls_alpn_set_protocols(connection->tls, &alpn, 1,
+            endpoint->local_is_server ? GNUTLS_ALPN_SERVER_PRECEDENCE : 0) != 0) goto failed;
+    if (!endpoint->local_is_server) {
+        if (gnutls_server_name_set(connection->tls, GNUTLS_NAME_DNS,
+                ZSTR_VAL(connection->server_name), ZSTR_LEN(connection->server_name)) != 0) goto failed;
+        /* Проверка цепочки и имени обязательна; режима verify=false нет. */
+        gnutls_session_set_verify_cert(connection->tls, ZSTR_VAL(connection->server_name), 0);
+    }
     ngtcp2_conn_set_tls_native_handle(connection->quic, connection->tls);
     connection->next = endpoint->connections;
     endpoint->connections = connection;
@@ -1550,6 +1591,7 @@ static int h3_create_connection(h3_endpoint *endpoint, const ngtcp2_pkt_hd *hd,
 failed:
     if (connection->tls != NULL) gnutls_deinit(connection->tls);
     if (connection->quic != NULL) ngtcp2_conn_del(connection->quic);
+    if (connection->server_name != NULL) zend_string_release(connection->server_name);
     efree(connection);
     return -1;
 }
@@ -1614,6 +1656,7 @@ static void h3_connection_destroy(h3_connection *connection)
         stream = next;
     }
     if (connection->tls != NULL) gnutls_deinit(connection->tls);
+    if (connection->server_name != NULL) zend_string_release(connection->server_name);
     efree(connection);
 }
 
@@ -1712,6 +1755,12 @@ ZEND_BEGIN_ARG_INFO_EX(arginfo_h3_close, 0, 0, 1)
     ZEND_ARG_TYPE_INFO(0, connectionId, IS_LONG, 0)
 ZEND_END_ARG_INFO()
 
+ZEND_BEGIN_ARG_INFO_EX(arginfo_quic_connect, 0, 0, 3)
+    ZEND_ARG_TYPE_INFO(0, remoteAddress, IS_STRING, 0)
+    ZEND_ARG_TYPE_INFO(0, localAddress, IS_STRING, 0)
+    ZEND_ARG_TYPE_INFO(0, serverName, IS_STRING, 0)
+ZEND_END_ARG_INFO()
+
 ZEND_BEGIN_ARG_INFO_EX(arginfo_quic_abort, 0, 0, 1)
     ZEND_ARG_TYPE_INFO(0, connectionId, IS_LONG, 0)
     ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, applicationErrorCode, IS_LONG, 0, "0")
@@ -1752,6 +1801,58 @@ ZEND_BEGIN_ARG_INFO_EX(arginfo_h3_response, 0, 0, 5)
     ZEND_ARG_TYPE_INFO(0, headers, IS_ARRAY, 0)
     ZEND_ARG_TYPE_INFO(0, body, IS_STRING, 0)
 ZEND_END_ARG_INFO()
+
+/* Инициирует QUIC v1 на уже выбранном UDP пути. Возвращаем ID попытки,
+ * а готовность к потокам подтверждает только событие connected. */
+PHP_METHOD(QuicEndpoint, connect)
+{
+    h3_endpoint *endpoint = Z_H3_ENDPOINT_P(ZEND_THIS);
+    zend_string *remote_text, *local_text, *server_name;
+    struct sockaddr_storage remote, local;
+    socklen_t remote_len, local_len;
+    h3_connection *connection;
+    size_t i;
+    uint8_t ip[16];
+    ZEND_PARSE_PARAMETERS_START(3, 3)
+        Z_PARAM_STR(remote_text)
+        Z_PARAM_STR(local_text)
+        Z_PARAM_STR(server_name)
+    ZEND_PARSE_PARAMETERS_END();
+    if (!endpoint->initialized || endpoint->local_is_server || endpoint->draining) {
+        zend_throw_exception(spl_ce_LogicException, "QUIC client endpoint is unavailable.", 0);
+        RETURN_THROWS();
+    }
+    if (ZSTR_LEN(server_name) == 0 || ZSTR_LEN(server_name) > 253
+        || inet_pton(AF_INET, ZSTR_VAL(server_name), ip) == 1
+        || inet_pton(AF_INET6, ZSTR_VAL(server_name), ip) == 1
+        || h3_parse_address(ZSTR_VAL(remote_text), ZSTR_LEN(remote_text), &remote, &remote_len) != 0
+        || h3_parse_address(ZSTR_VAL(local_text), ZSTR_LEN(local_text), &local, &local_len) != 0
+        || remote.ss_family != local.ss_family) {
+        zend_value_error("QUIC client requires numeric socket addresses and a DNS server name.");
+        RETURN_THROWS();
+    }
+    for (i = 0; i < ZSTR_LEN(server_name); i++) {
+        unsigned char ch = (unsigned char)ZSTR_VAL(server_name)[i];
+        if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+            || (ch >= '0' && ch <= '9') || ch == '-' || ch == '.')) {
+            zend_value_error("Invalid QUIC TLS DNS server name.");
+            RETURN_THROWS();
+        }
+    }
+    if (atomic_load(&h3_random_failed)
+        || h3_create_connection(endpoint, NULL, &remote, remote_len, &local, local_len,
+                                NULL, 0, server_name, &connection) != 0) {
+        zend_throw_exception(spl_ce_RuntimeException, "Unable to initialize QUIC client connection.", 0);
+        RETURN_THROWS();
+    }
+    h3_emit_packets(connection);
+    if (connection->closing || atomic_load(&h3_random_failed) || !connection->initial_keys_installed) {
+        h3_close_connection(endpoint, connection, "client_initial_error");
+        zend_throw_exception(spl_ce_RuntimeException, "Unable to emit QUIC client Initial.", 0);
+        RETURN_THROWS();
+    }
+    RETURN_LONG((zend_long)connection->id);
+}
 
 PHP_METHOD(Http3Endpoint, receive)
 {
@@ -1795,7 +1896,7 @@ PHP_METHOD(Http3Endpoint, receive)
                                      version_cid.dcid, version_cid.dcidlen);
     if (connection == NULL) {
         /* Во время остановки обрабатываем пакеты только известных соединений. */
-        if (endpoint->draining) RETURN_NULL();
+        if (endpoint->draining || !endpoint->local_is_server) RETURN_NULL();
         rv = ngtcp2_accept(&hd, (const uint8_t *)ZSTR_VAL(datagram), ZSTR_LEN(datagram));
         if (rv != 0 || hd.type != NGTCP2_PKT_INITIAL
             || ZSTR_LEN(datagram) < H3_MIN_INITIAL_DATAGRAM_BYTES) RETURN_NULL();
@@ -1808,7 +1909,7 @@ PHP_METHOD(Http3Endpoint, receive)
             retried = 1;
         }
         if (h3_create_connection(endpoint, &hd, &remote, remote_len, &local, local_len,
-                                 &original_dcid, retried, &connection) != 0)
+                                 &original_dcid, retried, NULL, &connection) != 0)
             RETURN_NULL();
         created = 1;
     } else if (connection->local_len != local_len
@@ -1824,7 +1925,7 @@ PHP_METHOD(Http3Endpoint, receive)
     memset(&pi, 0, sizeof(pi));
     rv = ngtcp2_conn_read_pkt(connection->quic, &path, &pi,
                               (const uint8_t *)ZSTR_VAL(datagram), ZSTR_LEN(datagram), h3_now_ns());
-    if (rv == NGTCP2_ERR_RETRY) {
+    if (rv == NGTCP2_ERR_RETRY && endpoint->local_is_server) {
         if (ngtcp2_accept(&hd, (const uint8_t *)ZSTR_VAL(datagram), ZSTR_LEN(datagram)) == 0
             && hd.type == NGTCP2_PKT_INITIAL && hd.tokenlen == 0) {
             h3_emit_retry(endpoint, &hd, &remote, remote_len, ZSTR_LEN(datagram));
@@ -1833,6 +1934,7 @@ PHP_METHOD(Http3Endpoint, receive)
         RETURN_NULL();
     }
     if (rv == NGTCP2_ERR_DROP_CONN || (rv == NGTCP2_ERR_DISCARD_PKT && created)) {
+        if (!endpoint->local_is_server) h3_event_enqueue(endpoint, "closed", connection, "peer_drop");
         h3_discard_connection(endpoint, connection);
         RETURN_NULL();
     }
@@ -1846,7 +1948,8 @@ PHP_METHOD(Http3Endpoint, receive)
         h3_discard_connection(endpoint, connection);
         RETURN_NULL();
     }
-    if (rv != 0 && rv != NGTCP2_ERR_DISCARD_PKT && ngtcp2_err_is_fatal(rv)) {
+    if (rv != 0 && rv != NGTCP2_ERR_DISCARD_PKT
+        && (!endpoint->local_is_server || ngtcp2_err_is_fatal(rv))) {
         connection->closing = 1;
     }
     h3_emit_packets(connection);
@@ -2363,7 +2466,7 @@ static h3_stream *quic_get_incremental_writer(h3_endpoint *endpoint, zend_long c
     h3_connection *connection = endpoint->connections;
     h3_stream *stream;
     if (connection_id <= 0 || !quic_stream_allows_send(endpoint, stream_id)) {
-        zend_value_error("QUIC stream does not permit server writes.");
+        zend_value_error("QUIC stream does not permit local writes.");
         return NULL;
     }
     while (connection != NULL && connection->id != (uint64_t)connection_id) connection = connection->next;
@@ -2570,7 +2673,7 @@ PHP_METHOD(QuicEndpoint, submitStream)
         Z_PARAM_STR(data)
     ZEND_PARSE_PARAMETERS_END();
     if (!endpoint->raw_mode || connection_id <= 0 || !quic_stream_allows_send(endpoint, stream_id)) {
-        zend_value_error("QUIC stream does not permit server writes.");
+        zend_value_error("QUIC stream does not permit local writes.");
         RETURN_THROWS();
     }
     connection = endpoint->connections;
@@ -2615,6 +2718,8 @@ PHP_METHOD(Http3Endpoint, __construct)
     zend_string *private_key = NULL;
     zend_string *password = NULL;
     zend_string *raw_alpn = NULL;
+    zend_string *ca_file = NULL;
+    size_t client_mode = 0;
     size_t idle_timeout_ms;
     int rv;
 
@@ -2628,6 +2733,7 @@ PHP_METHOD(Http3Endpoint, __construct)
     }
 
     if (endpoint->raw_mode) {
+        if (!h3_read_limit(options, "client", sizeof("client") - 1, &client_mode, 0, 0, 1)) goto failed;
         if (!h3_read_limit(options, "streaming_receive", sizeof("streaming_receive") - 1,
                            &endpoint->streaming_receive, 0, 0, 1)) goto failed;
         if (!h3_read_limit(options, "manual_receive_credit", sizeof("manual_receive_credit") - 1,
@@ -2644,7 +2750,16 @@ PHP_METHOD(Http3Endpoint, __construct)
         }
     }
 
-    if (!h3_read_string(options, "certificate", sizeof("certificate") - 1, &certificate, 1)
+    endpoint->local_is_server = !client_mode;
+    if (client_mode) {
+        if (zend_hash_str_exists(options, "certificate", sizeof("certificate") - 1)
+            || zend_hash_str_exists(options, "private_key", sizeof("private_key") - 1)
+            || zend_hash_str_exists(options, "private_key_password", sizeof("private_key_password") - 1)) {
+            zend_value_error("Client certificate authentication is not supported by raw QUIC.");
+            goto failed;
+        }
+        if (!h3_read_string(options, "ca_file", sizeof("ca_file") - 1, &ca_file, 0)) goto failed;
+    } else if (!h3_read_string(options, "certificate", sizeof("certificate") - 1, &certificate, 1)
         || !h3_read_string(options, "private_key", sizeof("private_key") - 1, &private_key, 0)
         || !h3_read_string(options, "private_key_password", sizeof("private_key_password") - 1, &password, 0)) {
         goto failed;
@@ -2686,7 +2801,7 @@ PHP_METHOD(Http3Endpoint, __construct)
         goto failed;
     }
 
-    if (private_key == NULL) {
+    if (!client_mode && private_key == NULL) {
         private_key = zend_string_copy(certificate);
     }
 
@@ -2696,6 +2811,15 @@ PHP_METHOD(Http3Endpoint, __construct)
                                 "Unable to allocate HTTP/3 TLS credentials: %s.", gnutls_strerror(rv));
         goto failed;
     }
+    if (client_mode) {
+        rv = ca_file != NULL
+            ? gnutls_certificate_set_x509_trust_file(endpoint->credentials, ZSTR_VAL(ca_file), GNUTLS_X509_FMT_PEM)
+            : gnutls_certificate_set_x509_system_trust(endpoint->credentials);
+        if (rv <= 0) {
+            zend_throw_exception(spl_ce_RuntimeException, "Unable to load QUIC client trust anchors.", 0);
+            goto failed;
+        }
+    } else {
     rv = gnutls_certificate_set_x509_key_file2(
         endpoint->credentials,
         ZSTR_VAL(certificate),
@@ -2710,10 +2834,12 @@ PHP_METHOD(Http3Endpoint, __construct)
         goto failed;
     }
 
+    }
     endpoint->raw_alpn = raw_alpn;
     endpoint->initialized = 1;
-    zend_string_release(certificate);
-    zend_string_release(private_key);
+    if (certificate != NULL) zend_string_release(certificate);
+    if (private_key != NULL) zend_string_release(private_key);
+    if (ca_file != NULL) zend_string_release(ca_file);
     if (password != NULL) {
         h3_string_wipe_release(password);
     }
@@ -2725,6 +2851,7 @@ failed:
         endpoint->credentials = NULL;
     }
     if (raw_alpn != NULL) zend_string_release(raw_alpn);
+    if (ca_file != NULL) zend_string_release(ca_file);
     if (certificate != NULL) zend_string_release(certificate);
     if (private_key != NULL) zend_string_release(private_key);
     if (password != NULL) h3_string_wipe_release(password);
@@ -2757,6 +2884,7 @@ static const zend_function_entry quic_endpoint_methods[] = {
     PHP_ME(Http3Endpoint, nextTimeout, arginfo_h3_none, ZEND_ACC_PUBLIC)
     PHP_ME(Http3Endpoint, handleTimeout, arginfo_h3_none, ZEND_ACC_PUBLIC)
     PHP_ME(Http3Endpoint, closeConnection, arginfo_h3_close, ZEND_ACC_PUBLIC)
+    PHP_ME(QuicEndpoint, connect, arginfo_quic_connect, ZEND_ACC_PUBLIC)
     PHP_ME(QuicEndpoint, openStream, arginfo_quic_open, ZEND_ACC_PUBLIC)
     PHP_ME(QuicEndpoint, submitStream, arginfo_quic_submit, ZEND_ACC_PUBLIC)
     PHP_ME(QuicEndpoint, writeStream, arginfo_quic_submit, ZEND_ACC_PUBLIC)
