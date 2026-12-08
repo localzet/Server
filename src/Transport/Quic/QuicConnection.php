@@ -1,0 +1,208 @@
+<?php
+
+declare(strict_types=1);
+
+/**
+ * @package     Localzet Server
+ * @link        https://github.com/localzet/Server
+ *
+ * @author      Ivan Zorin <creator@localzet.com>
+ * @copyright   Copyright © 2016-2026 Localzet Group. All rights reserved.
+ * @license     https://www.gnu.org/licenses/agpl-3.0 GNU Affero General Public License v3.0
+ *
+ *              This program is free software: you can redistribute it and/or modify
+ *              it under the terms of the GNU Affero General Public License as published
+ *              by the Free Software Foundation, either version 3 of the License, or
+ *              (at your option) any later version.
+ *
+ *              This program is distributed in the hope that it will be useful,
+ *              but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *              MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ *              GNU Affero General Public License for more details.
+ *
+ *              You should have received a copy of the GNU Affero General Public License
+ *              along with this program. If not, see <https://www.gnu.org/licenses/>.
+ *
+ *              For any questions, please contact <creator@localzet.com>
+ */
+
+namespace localzet\Server\Transport\Quic;
+
+use Closure;
+use localzet\Server\Transport\MultiplexedConnectionInterface;
+use LogicException;
+
+/** Одно установленное QUIC-соединение на серверной стороне. */
+final class QuicConnection implements MultiplexedConnectionInterface
+{
+    /** @var array<int,QuicStream> */
+    private array $streams = [];
+    private bool $closed = false;
+    /** @var (Closure(QuicStream):void)|null */
+    public ?Closure $onStream = null;
+
+    /** @internal Создаётся движком после handshake. */
+    public function __construct(
+        private readonly QuicServerEngine $engine,
+        private readonly int $id,
+        private readonly string $remoteAddress,
+        private readonly string $localAddress,
+    ) {
+    }
+
+    public function getId(): int
+    {
+        return $this->id;
+    }
+
+    public function isClosed(): bool
+    {
+        return $this->closed;
+    }
+
+    /** @internal */
+    public function engine(): QuicServerEngine
+    {
+        return $this->engine;
+    }
+
+    public function openStream(bool $bidirectional = true): ?QuicStream
+    {
+        if ($this->closed) {
+            throw new LogicException('QUIC connection is closed.');
+        }
+        $id = $this->engine->native()->openStream($this->id, $bidirectional);
+        if ($id === null) {
+            return null;
+        }
+        return $this->streams[$id] = new QuicStream($this, $id);
+    }
+
+    public function getStream(int $streamId): ?QuicStream
+    {
+        return $this->streams[$streamId] ?? null;
+    }
+
+    public function getStreams(): iterable
+    {
+        return $this->streams;
+    }
+
+    public function close(): void
+    {
+        $this->abort();
+    }
+
+    public function abort(int $applicationErrorCode = 0): void
+    {
+        if ($this->closed) {
+            return;
+        }
+        $this->engine->native()->abortConnection($this->id, $applicationErrorCode);
+        $this->nativeClosed();
+        $this->engine->changed();
+    }
+
+    /** @internal */
+    public function nativeClosed(): void
+    {
+        if ($this->closed) {
+            return;
+        }
+        $this->closed = true;
+        $streams = $this->streams;
+        $this->streams = [];
+        foreach ($streams as $stream) {
+            $stream->transportClosed(true);
+        }
+    }
+
+    /** @internal */
+    public function forget(QuicStream $stream): void
+    {
+        if (($this->streams[$stream->getId()] ?? null) === $stream) {
+            unset($this->streams[$stream->getId()]);
+        }
+    }
+
+    /** @internal @param array<string,mixed> $event */
+    public function dispatch(array $event): void
+    {
+        $id = $event['stream_id'] ?? null;
+        if (!is_int($id)) {
+            return;
+        }
+        $stream = $this->streams[$id] ?? null;
+        if ($stream === null && ($event['type'] === 'stream_data' || $event['type'] === 'stream_reset')
+            && !StreamId::isLocallyInitiated($id, true)) {
+            $stream = $this->streams[$id] = new QuicStream($this, $id);
+            if ($this->onStream !== null) {
+                ($this->onStream)($stream);
+            }
+        }
+        if ($stream === null || $this->closed) {
+            return;
+        }
+        switch ($event['type']) {
+            case 'stream_data':
+                $stream->receiveData($event['data'], $event['offset'], $event['fin']);
+                break;
+            case 'stream_writable':
+                $stream->writableAgain();
+                break;
+            case 'stream_reset':
+                $stream->peerReset($event['error_code']);
+                break;
+            case 'stream_closed':
+                $stream->transportClosed(false, $event['error_set'] ? $event['error_code'] : null);
+                break;
+        }
+    }
+
+    /** @internal */
+    public function notifyWritable(): void
+    {
+        foreach ($this->streams as $stream) {
+            $stream->notifyWritable();
+        }
+    }
+
+    public function getRemoteAddress(): string
+    {
+        return $this->remoteAddress;
+    }
+    public function getLocalAddress(): string
+    {
+        return $this->localAddress;
+    }
+    public function getRemoteIp(): string
+    {
+        return self::ip($this->remoteAddress);
+    }
+    public function getLocalIp(): string
+    {
+        return self::ip($this->localAddress);
+    }
+    public function getRemotePort(): int
+    {
+        return (int)substr(strrchr($this->remoteAddress, ':') ?: ':0', 1);
+    }
+    public function getLocalPort(): int
+    {
+        return (int)substr(strrchr($this->localAddress, ':') ?: ':0', 1);
+    }
+    public function isIpV4(): bool
+    {
+        return filter_var($this->getRemoteIp(), FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false;
+    }
+    public function isIpV6(): bool
+    {
+        return filter_var($this->getRemoteIp(), FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false;
+    }
+
+    private static function ip(string $address): string
+    {
+        $separator = strrpos($address, ':');
+        return $separator === false ? $address : trim(substr($address, 0, $separator), '[]');
+    }
+}

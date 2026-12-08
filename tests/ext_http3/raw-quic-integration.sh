@@ -23,7 +23,9 @@ cleanup() {
 trap cleanup EXIT
 php -r '$k=openssl_pkey_new(["private_key_type"=>OPENSSL_KEYTYPE_RSA,"private_key_bits"=>2048]);$r=openssl_csr_new(["commonName"=>"localhost"],$k);$c=openssl_csr_sign($r,null,$k,1);if(!openssl_x509_export_to_file($c,$argv[1])||!openssl_pkey_export_to_file($k,$argv[2]))exit(1);' "$DIR/cert.pem" "$DIR/key.pem"
 touch "$DIR/trace"
-php -d"extension=$EXTENSION" tests/ext_http3/raw-quic-server.php "$DIR/cert.pem" "$DIR/key.pem" "$DIR/ready" "$DIR/trace" >"$DIR/server.log" 2>&1 &
+FIXTURE=raw-quic
+if [[ "${LOCALZET_QUIC_PHP_API:-0}" == "1" ]]; then FIXTURE=php-quic; fi
+php -d"extension=$EXTENSION" "tests/ext_http3/$FIXTURE-server.php" "$DIR/cert.pem" "$DIR/key.pem" "$DIR/ready" "$DIR/trace" >"$DIR/server.log" 2>&1 &
 PID=$!
 for _ in $(seq 1 100); do
     [[ ! -s "$DIR/ready" ]] || break
@@ -31,5 +33,5 @@ for _ in $(seq 1 100); do
     sleep 0.05
 done
 [[ -s "$DIR/ready" ]]
-python3 tests/ext_http3/raw-quic-client.py "$(cat "$DIR/ready")" "$DIR/trace"
+python3 "tests/ext_http3/$FIXTURE-client.py" "$(cat "$DIR/ready")" "$DIR/trace"
 kill -0 "$PID"

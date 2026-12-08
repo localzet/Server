@@ -33,6 +33,7 @@ stream_set_blocking($socket, false);
 $local = stream_socket_get_name($socket, false);
 file_put_contents($ready, $local);
 $downloads = [];
+$lateFin = [];
 $downloadPayload = str_repeat(implode('', array_map('chr', range(0, 255))), 512);
 $pump = static function (int $connectionId, int $streamId) use ($endpoint, &$downloads, $downloadPayload): void {
     $id = $connectionId . ':' . $streamId;
@@ -89,6 +90,12 @@ while (hrtime(true) < $deadline) {
             continue;
         }
         if ($event['type'] === 'stream_writable') {
+            $key = $event['connection_id'] . ':' . $event['stream_id'];
+            if (isset($lateFin[$key])) {
+                unset($lateFin[$key]);
+                $endpoint->finishStream($event['connection_id'], $event['stream_id']);
+                continue;
+            }
             $pump($event['connection_id'], $event['stream_id']);
             continue;
         }
@@ -127,8 +134,15 @@ while (hrtime(true) < $deadline) {
                 continue;
             }
             if ($event['fin'] && $event['bidirectional']) {
-                if ($event['data'] === 'reset-write') {
+                if ($event['offset'] === 0 && $event['data'] === '') {
+                    $endpoint->finishStream($event['connection_id'], $event['stream_id']);
+                } elseif ($event['data'] === 'reset-write') {
                     $endpoint->resetStream($event['connection_id'], $event['stream_id'], 42);
+                } elseif ($event['data'] === 'late-fin') {
+                    $lateFin[$event['connection_id'] . ':' . $event['stream_id']] = true;
+                    if ($endpoint->writeStream($event['connection_id'], $event['stream_id'], 'delayed-fin') !== 11) {
+                        throw new RuntimeException('Late FIN fixture write failed.');
+                    }
                 } elseif ($event['data'] === 'download') {
                     $downloads[$event['connection_id'] . ':' . $event['stream_id']] = 0;
                     $pump($event['connection_id'], $event['stream_id']);

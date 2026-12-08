@@ -113,6 +113,14 @@ final class QuicEndpoint
     {
     }
 
+    public function getWritableBytes(int $connectionId, int $streamId): int
+    {
+    }
+
+    public function abortConnection(int $connectionId, int $applicationErrorCode = 0): void
+    {
+    }
+
     public function beginDrain(): void
     {
     }
