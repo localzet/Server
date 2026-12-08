@@ -12,7 +12,7 @@ cleanup() {
         wait "$PID" >/dev/null 2>&1 || true
     fi
     if [[ "$rc" -ne 0 ]]; then
-        cat "$DIR/server.log" "$DIR/migration.log" >&2 || true
+        cat "$DIR/server.log" "$DIR/http3.log" "$DIR/migration.log" >&2 || true
     fi
     rm -rf "$DIR"
     return "$rc"
@@ -37,6 +37,20 @@ php -d"extension=$EXTENSION" tests/ext_http3/native-path-mtu.php "$(cat "$DIR/re
 kill -0 "$PID"
 php -d"extension=$EXTENSION" tests/ext_http3/udp-pmtu-socket.php
 php -d"extension=$EXTENSION" tests/ext_http3/udp-error-queue.php
+# Независимый HTTP/3 peer проверяет не только TLS, но и control SETTINGS.
+kill "$PID"
+wait "$PID" || true
+PID=''
+python3 tests/ext_http3/http3-client-peer.py "$DIR/cert.pem" "$DIR/key.pem" "$DIR/http3-ready" "$DIR/http3-settings" >"$DIR/http3.log" 2>&1 &
+PID=$!
+for _ in $(seq 1 100); do
+    [[ ! -s "$DIR/http3-ready" ]] || break
+    kill -0 "$PID"
+    sleep 0.05
+done
+[[ -s "$DIR/http3-ready" ]]
+php -d"extension=$EXTENSION" tests/ext_http3/native-http3-handshake.php "$(cat "$DIR/http3-ready")" "$DIR/cert.pem" "$DIR/other-cert.pem" "$DIR/http3-settings"
+kill -0 "$PID"
 # aioquic 1.2 не отправляет PATH_RESPONSE на новый чисто probing путь.
 # Для active migration используем отдельный ngtcp2 peer; остальные тесты — aioquic.
 kill "$PID"
