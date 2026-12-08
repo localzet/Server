@@ -2492,10 +2492,9 @@ PHP_METHOD(QuicEndpoint, getMaxDatagramSize)
 
 /* Не храним прикладной payload после вызова и не повторяем DATAGRAM.
  * false означает, что ngtcp2 не принял сообщение (например, congestion). */
-static void quic_send_datagram(INTERNAL_FUNCTION_PARAMETERS, zend_bool tracked)
+static void quic_send_datagram(INTERNAL_FUNCTION_PARAMETERS, zend_long connection_id,
+                               zend_string *data, zend_long datagram_id, zend_bool tracked)
 {
-    zend_long connection_id, datagram_id = 0;
-    zend_string *data;
     h3_endpoint *endpoint = Z_H3_ENDPOINT_P(ZEND_THIS);
     h3_connection *connection = endpoint->connections;
     uint8_t packet[H3_QUIC_DATAGRAM_CHUNK];
@@ -2505,12 +2504,6 @@ static void quic_send_datagram(INTERNAL_FUNCTION_PARAMETERS, zend_bool tracked)
     ngtcp2_ssize n;
     size_t limit, path_size;
     int accepted = 0;
-    ZEND_PARSE_PARAMETERS_START(tracked ? 3 : 2, tracked ? 3 : 2)
-        Z_PARAM_LONG(connection_id)
-        Z_PARAM_STR(data)
-        Z_PARAM_OPTIONAL
-        Z_PARAM_LONG(datagram_id)
-    ZEND_PARSE_PARAMETERS_END();
     if (connection_id <= 0) {
         zend_value_error("QUIC connection ID must be positive.");
         RETURN_THROWS();
@@ -2562,12 +2555,25 @@ static void quic_send_datagram(INTERNAL_FUNCTION_PARAMETERS, zend_bool tracked)
 
 PHP_METHOD(QuicEndpoint, sendDatagram)
 {
-    quic_send_datagram(INTERNAL_FUNCTION_PARAM_PASSTHRU, 0);
+    zend_long connection_id;
+    zend_string *data;
+    ZEND_PARSE_PARAMETERS_START(2, 2)
+        Z_PARAM_LONG(connection_id)
+        Z_PARAM_STR(data)
+    ZEND_PARSE_PARAMETERS_END();
+    quic_send_datagram(INTERNAL_FUNCTION_PARAM_PASSTHRU, connection_id, data, 0, 0);
 }
 
 PHP_METHOD(QuicEndpoint, sendTrackedDatagram)
 {
-    quic_send_datagram(INTERNAL_FUNCTION_PARAM_PASSTHRU, 1);
+    zend_long connection_id, datagram_id;
+    zend_string *data;
+    ZEND_PARSE_PARAMETERS_START(3, 3)
+        Z_PARAM_LONG(connection_id)
+        Z_PARAM_STR(data)
+        Z_PARAM_LONG(datagram_id)
+    ZEND_PARSE_PARAMETERS_END();
+    quic_send_datagram(INTERNAL_FUNCTION_PARAM_PASSTHRU, connection_id, data, datagram_id, 1);
 }
 
 PHP_METHOD(QuicEndpoint, openStream)
