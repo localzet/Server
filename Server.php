@@ -2219,7 +2219,7 @@ class Server
 
             $transferBroker = $oldServers[$index]['quic_broker_transfer'] ?? null;
             if (is_array($transferBroker)) {
-                QuicListener::validate($server, $server->sslOptions());
+                QuicListener::options($server, $server->sslOptions());
                 $pool = $transferBroker['pool'];
                 $key = base64_decode((string)($pool['key'] ?? ''), true);
                 if ($key === false || strlen($key) !== 32) {
@@ -2404,17 +2404,17 @@ class Server
     private function createQuicSupervisorSlots(?string $routingKey = null): QuicSupervisorSlots
     {
         return new QuicSupervisorSlots(
-                $this->mainSocket,
-                new \localzet\Server\Events\Select(),
-                $this->count,
-                static fn (Throwable $e) => self::log($e),
-                pmtuSocket: ($this->quicOptions['pmtu_socket'] ?? 0) === 1,
-                onUdpError: ($this->quicOptions['udp_error_queue'] ?? 0) === 1
-                    ? function (array $record): void {
-                        if ($this->onQuicBrokerUdpError !== null) {
-                            ($this->onQuicBrokerUdpError)($record);
-                        }
+            $this->mainSocket,
+            new \localzet\Server\Events\Select(),
+            $this->count,
+            static fn (Throwable $e) => self::log($e),
+            pmtuSocket: ($this->quicOptions['pmtu_socket'] ?? 0) === 1,
+            onUdpError: ($this->quicOptions['udp_error_queue'] ?? 0) === 1
+                ? function (array $record): void {
+                    if ($this->onQuicBrokerUdpError !== null) {
+                        ($this->onQuicBrokerUdpError)($record);
                     }
+                }
                 : null,
             routingKey: $routingKey,
         );

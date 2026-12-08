@@ -79,7 +79,7 @@ final class QuicSupervisorSlots
         $this->broker = new QuicSocketBroker($socket, $loop, array_fill(0, $count, null), $this->routingKey, $onError, $pmtuSocket, $onUdpError);
     }
 
-    /** Только для приватного SCM_RIGHTS transfer, не для status/log. 
+    /** Только для приватного SCM_RIGHTS transfer, не для status/log.
      * @return array{key:string,count:int,slots:list<int>}
      */
     public function transferMetadata(): array
