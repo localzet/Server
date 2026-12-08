@@ -43,10 +43,11 @@ return RectorConfig::configure()
     ->withPaths([
         __DIR__ . '/src',
     ])
-    ->withPhpSets(php84: true)
+    // Правила преобразования не должны повышать минимальную версию PHP из composer.json.
+    ->withPhpSets(php81: true)
     ->withSets([
-        LevelSetList::UP_TO_PHP_84,
-        SetList::PHP_84,
+        LevelSetList::UP_TO_PHP_81,
+        SetList::PHP_81,
 
         SetList::CODE_QUALITY,
         SetList::CODING_STYLE,

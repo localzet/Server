@@ -4,7 +4,7 @@ Copyright © 2016-2026 Localzet Group. All rights reserved.
 
 This optional PHP extension adds HTTP/3 over QUIC to the same `https://` listener that serves HTTP/1.1 and HTTP/2. It does not expose a separate application listener scheme. ngtcp2 handles QUIC, nghttp3 handles HTTP/3 and QPACK, and GnuTLS provides TLS 1.3. The extension requires PHP 8.1 or later.
 
-When `localzet_http3` is loaded, `Server` binds TCP and UDP sockets to the same address and port. HTTPS clients negotiate HTTP/2 or HTTP/1.1 over TLS; HTTP/3 uses QUIC on the UDP socket. The server advertises `Alt-Svc` on HTTPS responses so capable clients can discover HTTP/3 and fall back to TCP-based HTTP when UDP is unavailable. The first request may use HTTP/2 or HTTP/1.1 while a client learns the alternative service.
+When `localzet_http3` is loaded and the listener's TLS policy is supported, `Server` binds TCP and UDP sockets to the same address and port. HTTPS clients negotiate HTTP/2 or HTTP/1.1 over TLS; HTTP/3 uses QUIC on the UDP socket. The server advertises `Alt-Svc` on HTTPS responses so capable clients can discover HTTP/3 and fall back to TCP-based HTTP when UDP is unavailable. The first request may use HTTP/2 or HTTP/1.1 while a client learns the alternative service.
 
 ```php
 $server = new localzet\Server('https://0.0.0.0:443', [
@@ -16,7 +16,7 @@ $server = new localzet\Server('https://0.0.0.0:443', [
 $server->count = 4;
 ```
 
-One worker owns QUIC connection state and reads HTTP/3 datagrams; the remaining workers continue to accept HTTPS/TCP connections. Specific and wildcard IP binds are supported. If `ssl.SNI_server_certs` is configured, automatic HTTP/3 is disabled because this extension currently loads one certificate for the endpoint.
+One worker owns QUIC connection state and reads HTTP/3 datagrams; the remaining workers continue to accept HTTPS/TCP connections. Specific and wildcard IP binds are supported. Automatic HTTP/3 requires a compatible TLS policy. The endpoint loads one server certificate/key and does not implement client-certificate authentication, custom trust stores, fingerprint checks, or arbitrary OpenSSL policy options. Incompatible options (including `ssl.verify_peer=true` and `ssl.SNI_server_certs`) disable the QUIC listener and automatic `Alt-Svc`; TCP HTTPS remains available.
 
 ## Build
 
@@ -81,7 +81,7 @@ The QUIC library enforces packet anti-amplification before address validation. I
 - TLS is restricted to TLS 1.3 with ALPN `h3`; session resumption and 0-RTT are not supported.
 - Request and response bodies are buffered. Streaming bodies are not implemented.
 - Client address or port migration is not supported. Datagrams from an unknown peer path are dropped; reconnect from the original path if the peer address changes.
-- HTTP/3 does not provide address migration, 0-RTT, gRPC, WebTransport, or WebSocket-over-HTTP/3. HTTPS responses advertise `Alt-Svc` automatically when this extension is active, unless the listener uses `ssl.SNI_server_certs`.
+- HTTP/3 does not provide address migration, 0-RTT, gRPC, WebTransport, or WebSocket-over-HTTP/3. HTTPS responses advertise `Alt-Svc` automatically when this extension is active, provided the listener has a compatible TLS policy.
 - Application callbacks receive `Http3Request`/`Http3Connection` for HTTP/3 and the existing HTTP/1.1 or HTTP/2 request types for TCP connections. The listener and port are shared, but response objects remain specific to the negotiated HTTP version.
 
 ## Verification

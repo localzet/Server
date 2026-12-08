@@ -83,6 +83,8 @@ script-based PHP smoke/integration tests; PHPUnit is not installed because the c
   worker owns QUIC connection state while the configured workers continue handling TCP-based HTTP. Bodies are
   buffered; address migration, 0-RTT, gRPC, WebTransport, and WebSocket over HTTP/3 are not supported. Build and test
   with `sh tests/ext_http3/build-and-test.sh`; see [HTTP/3 extension setup](ext/http3/README.md).
+  HTTP/3 is enabled automatically only when the native endpoint supports the listener's TLS policy. Listeners requiring
+  client certificates or unsupported TLS options continue to serve TCP HTTPS without a QUIC socket or automatic `Alt-Svc`.
 - The gateway is an HTTP/1.x and raw TCP proxy, not a general-purpose API gateway. Route only to trusted upstreams,
   review forwarded-header policy, and size connection/time limits for expected traffic.
 - Pin and test the exact package version used by applications. Do not assume code written for version 4.x works with

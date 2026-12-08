@@ -75,7 +75,6 @@ class TcpConnection extends ConnectionInterface implements JsonSerializable
     /** Все активные TCP connections текущего процесса. */
     public static array $connections = [];
 
-
     public int $id;
     public ?Server $server = null;
     public string $transport = 'tcp';
