@@ -206,12 +206,12 @@ fclose($destinationPeer);
 
 // Проверяем подключение внешних кодеков без копирования в namespace Server.
 $registry = \localzet\Server\Protocols\ProtocolRegistry::class;
-$registry->register('smoke+tcp', 'tcp', BatchSmokeProtocol::class, BatchSmokeProtocol::class);
-$registry->register('smoke+tcp', 'tcp', BatchSmokeProtocol::class, BatchSmokeProtocol::class);
-$registry->register('smoke+udp', 'udp', BatchSmokeProtocol::class, BatchSmokeProtocol::class);
-$registry->register('smoke-tls', 'ssl', BatchSmokeProtocol::class, BatchSmokeProtocol::class);
-$registry->register('smoke-listener', 'tcp', BatchSmokeProtocol::class);
-$registry->register('smoke-client', 'tcp', null, BatchSmokeProtocol::class);
+$registry::register('smoke+tcp', 'tcp', BatchSmokeProtocol::class, BatchSmokeProtocol::class);
+$registry::register('smoke+tcp', 'tcp', BatchSmokeProtocol::class, BatchSmokeProtocol::class);
+$registry::register('smoke+udp', 'udp', BatchSmokeProtocol::class, BatchSmokeProtocol::class);
+$registry::register('smoke-tls', 'ssl', BatchSmokeProtocol::class, BatchSmokeProtocol::class);
+$registry::register('smoke-listener', 'tcp', BatchSmokeProtocol::class);
+$registry::register('smoke-client', 'tcp', null, BatchSmokeProtocol::class);
 foreach (['smoke+tcp' => 'tcp', 'smoke+udp' => 'udp', 'smoke-tls' => 'ssl'] as $scheme => $transport) {
     $registeredServer = new Server($scheme . '://127.0.0.1:0');
     ok($registeredServer->transport === $transport && $registeredServer->protocol === BatchSmokeProtocol::class, "registered $transport listener resolves codec");
@@ -226,14 +226,14 @@ $registeredTcp->destroy();
 $registeredTls->destroy();
 $registeredUdp->close();
 foreach ([
-    static fn () => $registry->register('https', 'tcp', BatchSmokeProtocol::class),
-    static fn () => $registry->register('smoke+tcp', 'udp', BatchSmokeProtocol::class),
-    static fn () => $registry->register('invalid', 'quic', BatchSmokeProtocol::class),
-    static fn () => $registry->register('invalid', 'tcp', stdClass::class),
-    static fn () => $registry->resolveListener('smoke-client://127.0.0.1:0'),
-    static fn () => $registry->resolveClient('smoke-listener'),
-    static fn () => $registry->resolveClient('smoke+udp'),
-    static fn () => $registry->resolveClient('smoke+tcp', true),
+    static fn () => $registry::register('https', 'tcp', BatchSmokeProtocol::class),
+    static fn () => $registry::register('smoke+tcp', 'udp', BatchSmokeProtocol::class),
+    static fn () => $registry::register('invalid', 'quic', BatchSmokeProtocol::class),
+    static fn () => $registry::register('invalid', 'tcp', stdClass::class),
+    static fn () => $registry::resolveListener('smoke-client://127.0.0.1:0'),
+    static fn () => $registry::resolveClient('smoke-listener'),
+    static fn () => $registry::resolveClient('smoke+udp'),
+    static fn () => $registry::resolveClient('smoke+tcp', true),
 ] as $invalidRegistration) {
     $rejected = false;
     try {
@@ -258,13 +258,13 @@ foreach ([
     'redis' => ['tcp', Redis::class, 'tcp'],
 ] as $scheme => [$transport, $protocol, $socketScheme]) {
     $address = $scheme === 'unix' ? '/tmp/localzet-registry.sock' : '127.0.0.1:0';
-    $definition = $registry->resolveListener("$scheme://$address");
+    $definition = $registry::resolveListener("$scheme://$address");
     ok($definition === ['scheme' => $scheme, 'transport' => $transport, 'protocol' => $protocol, 'socket' => "$socketScheme://$address"], "legacy $scheme listener unchanged");
 }
-ok($registry->resolveClient('text')['protocol'] === '\\localzet\\Server\\Protocols\\Text', 'legacy client protocol namespace unchanged');
+ok($registry::resolveClient('text')['protocol'] === '\\localzet\\Server\\Protocols\\Text', 'legacy client protocol namespace unchanged');
 
 // Проверяем реальный UDP round trip с зарегистрированным сторонним кодеком.
-$registry->register('smoke-wire', 'udp', RegistryUdpSmokeProtocol::class, RegistryUdpSmokeProtocol::class);
+$registry::register('smoke-wire', 'udp', RegistryUdpSmokeProtocol::class, RegistryUdpSmokeProtocol::class);
 $previousLoop = Server::$globalEvent;
 $registryLoop = new Select();
 Server::$globalEvent = $registryLoop;
