@@ -91,6 +91,15 @@ final class QuicEndpoint
     {
     }
 
+    /** Принимает префикс данных; 0 означает временное отсутствие ёмкости. */
+    public function writeStream(int $connectionId, int $streamId, string $data): int
+    {
+    }
+
+    public function finishStream(int $connectionId, int $streamId): void
+    {
+    }
+
     public function beginDrain(): void
     {
     }

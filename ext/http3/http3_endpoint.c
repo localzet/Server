@@ -87,6 +87,10 @@ struct _h3_stream {
     zend_bool content_length_seen;
     zend_bool raw_fin_sent;
     uint64_t raw_recv_offset;
+    uint64_t raw_send_base;
+    size_t raw_acked_bytes;
+    zend_bool raw_incremental_write;
+    zend_bool raw_finish_requested;
 };
 
 typedef struct _h3_output {
@@ -370,19 +374,23 @@ static void h3_emit_packets(h3_connection *connection)
         } else if (connection->endpoint->raw_mode && connection->connected) {
             h3_stream *stream;
             n = 0;
-            /* Буфер ответа неизменяем до stream_close: ngtcp2 может ссылаться
-             * на его байты при повторной передаче. FIN ставится на весь хвост. */
+            /* Буфер неизменяем до ACK либо stream_close: ngtcp2 может
+             * ссылаться на него при повторной передаче. FIN только на хвосте. */
             for (stream = connection->streams; stream != NULL; stream = stream->next) {
                 ngtcp2_vec vec;
                 ngtcp2_ssize accepted = -1;
                 size_t remaining;
-                if (!stream->response_submitted || stream->raw_fin_sent) continue;
+                uint32_t flags;
+                if ((!stream->response_submitted && !stream->raw_incremental_write) || stream->raw_fin_sent) continue;
                 remaining = stream->response_len - stream->response_offset;
+                flags = (stream->response_submitted || stream->raw_finish_requested)
+                    ? NGTCP2_WRITE_STREAM_FLAG_FIN : NGTCP2_WRITE_STREAM_FLAG_NONE;
+                if (remaining == 0 && flags == NGTCP2_WRITE_STREAM_FLAG_NONE) continue;
                 vec.base = remaining != 0
                     ? (uint8_t *)stream->response_body + stream->response_offset : NULL;
                 vec.len = remaining;
                 n = ngtcp2_conn_writev_stream(connection->quic, &path, &pi, packet, sizeof(packet),
-                    &accepted, NGTCP2_WRITE_STREAM_FLAG_FIN, stream->id,
+                    &accepted, flags, stream->id,
                     remaining != 0 ? &vec : NULL, remaining != 0 ? 1 : 0, h3_now_ns());
                 if (n == NGTCP2_ERR_STREAM_DATA_BLOCKED) {
                     n = 0;
@@ -396,7 +404,8 @@ static void h3_emit_packets(h3_connection *connection)
                 if (n < 0) { connection->closing = 1; break; }
                 if (accepted >= 0) {
                     stream->response_offset += (size_t)accepted;
-                    if ((size_t)accepted == remaining) stream->raw_fin_sent = 1;
+                    if ((size_t)accepted == remaining && (flags & NGTCP2_WRITE_STREAM_FLAG_FIN))
+                        stream->raw_fin_sent = 1;
                 }
                 if (n > 0) break;
             }
@@ -950,8 +959,46 @@ static int h3_acked_stream_data(ngtcp2_conn *conn, int64_t stream_id,
 {
     h3_connection *connection = (h3_connection *)user_data;
     (void)conn;
-    (void)offset;
     (void)stream_user_data;
+    if (connection->endpoint->raw_mode) {
+        h3_stream *stream = h3_stream_find(connection, stream_id);
+        h3_endpoint *endpoint = connection->endpoint;
+        if (stream == NULL || !stream->raw_incremental_write || datalen == 0) return 0;
+        /* ACK ranges не перекрываются. Освобождаем весь неизменяемый блок
+         * только когда подтверждены все его байты, включая возможные gaps. */
+        if (offset < stream->raw_send_base
+            || offset - stream->raw_send_base > stream->response_offset
+            || datalen > stream->response_offset - (offset - stream->raw_send_base)
+            || datalen > stream->response_len - stream->raw_acked_bytes)
+            return NGTCP2_ERR_CALLBACK_FAILURE;
+        stream->raw_acked_bytes += (size_t)datalen;
+        if (stream->raw_acked_bytes == stream->response_len) {
+            size_t len = stream->response_len;
+            stream->raw_send_base += len;
+            efree(stream->response_body);
+            stream->response_body = NULL;
+            stream->response_len = stream->response_offset = stream->raw_acked_bytes = 0;
+            stream->buffered_bytes -= len;
+            connection->buffered_bytes -= len;
+            endpoint->total_buffered_bytes -= len;
+            if (!stream->raw_finish_requested && !stream->raw_fin_sent) {
+                h3_event *event;
+                if (256 > H3_MAX_TOTAL_BUFFER_BYTES - endpoint->total_buffered_bytes)
+                    return NGTCP2_ERR_CALLBACK_FAILURE;
+                event = ecalloc(1, sizeof(*event));
+                event->buffered_bytes = 256;
+                array_init(&event->value);
+                add_assoc_string(&event->value, "type", "stream_writable");
+                add_assoc_long(&event->value, "connection_id", (zend_long)connection->id);
+                add_assoc_long(&event->value, "stream_id", (zend_long)stream_id);
+                if (endpoint->event_tail != NULL) endpoint->event_tail->next = event;
+                else endpoint->event_head = event;
+                endpoint->event_tail = event;
+                endpoint->total_buffered_bytes += 256;
+            }
+        }
+        return 0;
+    }
     if (connection->http == NULL) return 0;
     return nghttp3_conn_add_ack_offset(connection->http, stream_id, datalen) == 0
         ? 0 : NGTCP2_ERR_CALLBACK_FAILURE;
@@ -1569,6 +1616,11 @@ ZEND_BEGIN_ARG_INFO_EX(arginfo_quic_open, 0, 0, 1)
     ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, bidirectional, _IS_BOOL, 0, "true")
 ZEND_END_ARG_INFO()
 
+ZEND_BEGIN_ARG_INFO_EX(arginfo_quic_finish, 0, 0, 2)
+    ZEND_ARG_TYPE_INFO(0, connectionId, IS_LONG, 0)
+    ZEND_ARG_TYPE_INFO(0, streamId, IS_LONG, 0)
+ZEND_END_ARG_INFO()
+
 ZEND_BEGIN_ARG_INFO_EX(arginfo_quic_submit, 0, 0, 3)
     ZEND_ARG_TYPE_INFO(0, connectionId, IS_LONG, 0)
     ZEND_ARG_TYPE_INFO(0, streamId, IS_LONG, 0)
@@ -2109,6 +2161,95 @@ PHP_METHOD(QuicEndpoint, openStream)
     RETURN_LONG((zend_long)stream_id);
 }
 
+/* Проверяем направление и режим до выделения памяти под новый блок. */
+static h3_stream *quic_get_incremental_writer(h3_endpoint *endpoint, zend_long connection_id,
+                                              zend_long stream_id, h3_connection **result)
+{
+    h3_connection *connection = endpoint->connections;
+    h3_stream *stream;
+    if (connection_id <= 0 || stream_id < 0 || (stream_id & 3) == 2) {
+        zend_value_error("QUIC stream does not permit server writes.");
+        return NULL;
+    }
+    while (connection != NULL && connection->id != (uint64_t)connection_id) connection = connection->next;
+    stream = connection != NULL ? h3_stream_find(connection, (int64_t)stream_id) : NULL;
+    if (stream == NULL || connection->closing || stream->response_submitted || stream->raw_fin_sent) {
+        zend_throw_exception(spl_ce_LogicException, "QUIC stream is unavailable for incremental write.", 0);
+        return NULL;
+    }
+    *result = connection;
+    return stream;
+}
+
+/* Один outstanding блок на поток. Непринятый хвост остаётся у приложения. */
+PHP_METHOD(QuicEndpoint, writeStream)
+{
+    zend_long connection_id, stream_id;
+    zend_string *data;
+    h3_endpoint *endpoint = Z_H3_ENDPOINT_P(ZEND_THIS);
+    h3_connection *connection;
+    h3_stream *stream;
+    size_t len, available;
+    ZEND_PARSE_PARAMETERS_START(3, 3)
+        Z_PARAM_LONG(connection_id)
+        Z_PARAM_LONG(stream_id)
+        Z_PARAM_STR(data)
+    ZEND_PARSE_PARAMETERS_END();
+    stream = quic_get_incremental_writer(endpoint, connection_id, stream_id, &connection);
+    if (stream == NULL) RETURN_THROWS();
+    if (stream->raw_finish_requested) {
+        zend_throw_exception(spl_ce_LogicException, "QUIC stream FIN was already requested.", 0);
+        RETURN_THROWS();
+    }
+    if (stream->response_body != NULL) RETURN_LONG(0);
+    available = endpoint->max_body_bytes;
+    if (available > endpoint->max_buffer_bytes - connection->buffered_bytes)
+        available = endpoint->max_buffer_bytes - connection->buffered_bytes;
+    if (available > H3_MAX_TOTAL_BUFFER_BYTES - endpoint->total_buffered_bytes)
+        available = H3_MAX_TOTAL_BUFFER_BYTES - endpoint->total_buffered_bytes;
+    if (available > UINT64_C(0x3fffffffffffffff) - stream->raw_send_base)
+        available = (size_t)(UINT64_C(0x3fffffffffffffff) - stream->raw_send_base);
+    len = ZSTR_LEN(data) < available ? ZSTR_LEN(data) : available;
+    if (len == 0) RETURN_LONG(0);
+    stream->raw_incremental_write = 1;
+    stream->response_body = emalloc(len);
+    memcpy(stream->response_body, ZSTR_VAL(data), len);
+    stream->response_len = len;
+    stream->buffered_bytes += len;
+    connection->buffered_bytes += len;
+    endpoint->total_buffered_bytes += len;
+    h3_emit_packets(connection);
+    if (connection->closing) {
+        h3_close_connection(endpoint, connection, "output_limit");
+        zend_throw_exception(spl_ce_RuntimeException, "QUIC output error closed the connection.", 0);
+        RETURN_THROWS();
+    }
+    RETURN_LONG((zend_long)len);
+}
+
+PHP_METHOD(QuicEndpoint, finishStream)
+{
+    zend_long connection_id, stream_id;
+    h3_endpoint *endpoint = Z_H3_ENDPOINT_P(ZEND_THIS);
+    h3_connection *connection;
+    h3_stream *stream;
+    ZEND_PARSE_PARAMETERS_START(2, 2)
+        Z_PARAM_LONG(connection_id)
+        Z_PARAM_LONG(stream_id)
+    ZEND_PARSE_PARAMETERS_END();
+    stream = quic_get_incremental_writer(endpoint, connection_id, stream_id, &connection);
+    if (stream == NULL) RETURN_THROWS();
+    stream->raw_incremental_write = 1;
+    stream->raw_finish_requested = 1;
+    h3_emit_packets(connection);
+    if (connection->closing) {
+        h3_close_connection(endpoint, connection, "output_limit");
+        zend_throw_exception(spl_ce_RuntimeException, "QUIC output error closed the connection.", 0);
+        RETURN_THROWS();
+    }
+    RETURN_NULL();
+}
+
 /* Однократная запись ограниченного блока и FIN на доступном направлении. */
 PHP_METHOD(QuicEndpoint, submitStream)
 {
@@ -2130,7 +2271,7 @@ PHP_METHOD(QuicEndpoint, submitStream)
     connection = endpoint->connections;
     while (connection != NULL && connection->id != (uint64_t)connection_id) connection = connection->next;
     stream = connection != NULL ? h3_stream_find(connection, (int64_t)stream_id) : NULL;
-    if (stream == NULL || connection->closing || stream->response_submitted
+    if (stream == NULL || connection->closing || stream->response_submitted || stream->raw_incremental_write
         || ((stream_id & 1) == 0 && !stream->complete && !endpoint->streaming_receive)) {
         zend_throw_exception(spl_ce_LogicException, "QUIC stream is unavailable for a buffered write.", 0);
         RETURN_THROWS();
@@ -2306,6 +2447,8 @@ static const zend_function_entry quic_endpoint_methods[] = {
     PHP_ME(Http3Endpoint, closeConnection, arginfo_h3_close, ZEND_ACC_PUBLIC)
     PHP_ME(QuicEndpoint, openStream, arginfo_quic_open, ZEND_ACC_PUBLIC)
     PHP_ME(QuicEndpoint, submitStream, arginfo_quic_submit, ZEND_ACC_PUBLIC)
+    PHP_ME(QuicEndpoint, writeStream, arginfo_quic_submit, ZEND_ACC_PUBLIC)
+    PHP_ME(QuicEndpoint, finishStream, arginfo_quic_finish, ZEND_ACC_PUBLIC)
     PHP_FE_END
 };
 
