@@ -41,6 +41,7 @@ final class DatagramTransportRuntime
      * @param Closure(Throwable):void $onError Ошибка асинхронного callback.
      * @param null|Closure(resource,string,string):(int|false|null) $sender
      * @param null|Closure(int):void $onDropped
+     * @param null|Closure(resource,array{address:string,datagram:string,local_address?:string}):(int|false|null) $packetSender
      */
     public function __construct(
         private readonly PacketEngineInterface $engine,
@@ -55,7 +56,12 @@ final class DatagramTransportRuntime
         private readonly ?Closure $sender = null,
         private readonly ?Closure $onDropped = null,
         private readonly bool $multiPath = false,
+        private readonly bool $sharedSocketPaths = false,
+        private readonly ?Closure $packetSender = null,
     ) {
+        if ($sharedSocketPaths && ($multiPath || $packetSender === null)) {
+            throw new LogicException('Shared UDP paths require a packet-aware sender and one socket.');
+        }
         $this->output = new DatagramOutputQueue($maxOutputBytes);
         $this->paths[$localAddress] = $socket;
     }
@@ -98,7 +104,7 @@ final class DatagramTransportRuntime
             return;
         }
         $localAddress ??= $this->localAddress;
-        if (!isset($this->paths[$localAddress])) {
+        if (!$this->sharedSocketPaths && !isset($this->paths[$localAddress])) {
             return;
         }
         $this->engine->receive($datagram, $remoteAddress, $localAddress);
@@ -124,13 +130,13 @@ final class DatagramTransportRuntime
             return;
         }
         // Не извлекаем новый native batch, пока предыдущий не передан сокету.
-        if (!DatagramSocketIo::flush($this->paths[array_key_first($this->paths)], $this->output, $this->onSent, $this->sender, $this->onDropped, $this->multiPath ? $this->resolveSocket(...) : null)) {
+        if (!DatagramSocketIo::flush($this->paths[array_key_first($this->paths)], $this->output, $this->onSent, $this->sender, $this->onDropped, $this->multiPath ? $this->resolveSocket(...) : null, $this->packetSender)) {
             $this->watchWritable();
             return;
         }
         $this->unwatchWritable();
         $this->output->appendBatch($this->engine->drainOutput());
-        if (!DatagramSocketIo::flush($this->paths[array_key_first($this->paths)], $this->output, $this->onSent, $this->sender, $this->onDropped, $this->multiPath ? $this->resolveSocket(...) : null)) {
+        if (!DatagramSocketIo::flush($this->paths[array_key_first($this->paths)], $this->output, $this->onSent, $this->sender, $this->onDropped, $this->multiPath ? $this->resolveSocket(...) : null, $this->packetSender)) {
             $this->watchWritable();
         }
     }

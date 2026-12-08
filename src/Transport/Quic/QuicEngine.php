@@ -45,6 +45,7 @@ abstract class QuicEngine implements PacketEngineInterface, QuicStreamEngine, Qu
     private readonly QuicEndpoint $endpoint;
     protected ?string $localAddress = null;
     private bool $dispatching = false;
+    private readonly bool $localAddressMetadata;
     /** @var (Closure(QuicConnection):void)|null */
     public ?Closure $onConnection = null;
     /** @var (Closure(QuicConnection):void)|null */
@@ -81,6 +82,11 @@ abstract class QuicEngine implements PacketEngineInterface, QuicStreamEngine, Qu
             && !method_exists(QuicEndpoint::class, 'routePacket')) {
             throw new LogicException('Native QUIC worker routing is unavailable.');
         }
+        $this->localAddressMetadata = ($options['local_address_metadata'] ?? 0) === 1;
+        if ($this->localAddressMetadata && (!$localIsServer
+            || !method_exists(QuicEndpoint::class, 'supportsLocalAddressMetadata'))) {
+            throw new LogicException('Native QUIC local address metadata is unavailable.');
+        }
         $this->endpoint = new QuicEndpoint(array_replace($options, [
             'client' => $localIsServer ? 0 : 1,
             'streaming_receive' => 1,
@@ -99,7 +105,7 @@ abstract class QuicEngine implements PacketEngineInterface, QuicStreamEngine, Qu
 
     protected function allowsLocalAddress(string $address): bool
     {
-        return $this->localAddress === null || $this->localAddress === $address;
+        return $this->localAddressMetadata || $this->localAddress === null || $this->localAddress === $address;
     }
 
     /** @param array<string,mixed> $event */
@@ -283,7 +289,7 @@ abstract class QuicEngine implements PacketEngineInterface, QuicStreamEngine, Qu
                     continue;
                 }
                 if ($event['type'] === 'connected' && $connection === null) {
-                    $connection = new QuicConnection($this, $id, $event['remote_address'], $this->localAddress ?? '', $this->localIsServer);
+                    $connection = new QuicConnection($this, $id, $event['remote_address'], $this->localAddressMetadata ? $event['local_address'] : ($this->localAddress ?? ''), $this->localIsServer);
                     $this->connections[$id] = $connection;
                     if ($this->onConnection !== null) {
                         ($this->onConnection)($connection);
