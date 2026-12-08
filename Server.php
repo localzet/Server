@@ -1994,6 +1994,12 @@ class Server
                 'socket_name' => $server->socketName,
                 'transport' => $server->transport,
                 'workers' => $workers,
+                // Секрет передаётся только приватному descriptor broker, не status.
+                'quic_broker_transfer' => $server->quicSlots === null ? null : [
+                    'pool' => $server->quicSlots->transferMetadata(),
+                    'pmtu_socket' => $server->quicOptions['pmtu_socket'] ?? 0,
+                    'udp_error_queue' => $server->quicOptions['udp_error_queue'] ?? 0,
+                ],
             ];
         }
 
@@ -2019,13 +2025,6 @@ class Server
     protected static function performHotUpgrade(): void
     {
         self::$hotUpgradeRequested = false;
-        foreach (self::$servers as $server) {
-            if ($server->quicSlots !== null) {
-                self::log('Hot upgrade aborted: QUIC broker descriptor transfer is not supported.');
-                return;
-            }
-        }
-
         if (!HotUpgradeBroker::isSupported()) {
             self::log('Hot upgrade requested, but this runtime does not support SCM_RIGHTS/pcntl_exec.');
             return;
@@ -2060,6 +2059,14 @@ class Server
         }
 
         try {
+            foreach (array_values(self::$servers) as $index => $server) {
+                if ($server->quicSlots !== null) {
+                    if (count(self::$pidMap[$server->serverObjectId] ?? []) !== $server->count) {
+                        throw new RuntimeException('QUIC hot upgrade requires all worker processes.');
+                    }
+                    $resources += $server->quicSlots->transferResources($index);
+                }
+            }
             $ticket = HotUpgradeBroker::fork(self::buildHotUpgradeMetadata(), $resources);
         } catch (Throwable $e) {
             self::log($e);
@@ -2148,10 +2155,35 @@ class Server
         $oldServers = is_array($metadata['servers'] ?? null) ? array_values($metadata['servers']) : [];
         $newServers = array_values(self::$servers);
         $topologyMatches = count($oldServers) === count($newServers);
-        foreach ($newServers as $server) {
-            if (($server->quicOptions['worker_broker'] ?? 0) === 1) {
-                // Старое поколение не передало broker topology: только restart.
+        foreach ($newServers as $index => $server) {
+            $transferBroker = $oldServers[$index]['quic_broker_transfer'] ?? null;
+            $wantsBroker = $server->socketScheme === 'quic' && ($server->quicOptions['worker_broker'] ?? 0) === 1;
+            if ($wantsBroker !== is_array($transferBroker)) {
                 $topologyMatches = false;
+                break;
+            }
+            if ($wantsBroker) {
+                $pool = $transferBroker['pool'] ?? [];
+                $ids = array_column($oldServers[$index]['workers'] ?? [], 'logical_id');
+                sort($ids);
+                $key = base64_decode((string)($pool['key'] ?? ''), true);
+                if ($server->count < 2 || $server->count > 64
+                    || $key === false || strlen($key) !== 32
+                    || !method_exists(\Localzet\Server\Native\QuicEndpoint::class, 'markBrokerSocketCloseOnExec')
+                    || ($pool['count'] ?? null) !== $server->count
+                    || ($pool['slots'] ?? null) !== range(0, $server->count - 1)
+                    || $ids !== $pool['slots']
+                    || ($transferBroker['pmtu_socket'] ?? null) !== ($server->quicOptions['pmtu_socket'] ?? 0)
+                    || ($transferBroker['udp_error_queue'] ?? null) !== ($server->quicOptions['udp_error_queue'] ?? 0)) {
+                    $topologyMatches = false;
+                    break;
+                }
+                foreach ($pool['slots'] as $slot) {
+                    if (!is_resource($resources["quic:{$index}:{$slot}"] ?? null)) {
+                        $topologyMatches = false;
+                        break 2;
+                    }
+                }
             }
         }
 
@@ -2193,6 +2225,24 @@ class Server
                     $server->http3Socket = $http3Listener;
                 }
                 $server->pauseAccept = true;
+            }
+
+            $transferBroker = $oldServers[$index]['quic_broker_transfer'] ?? null;
+            if (is_array($transferBroker)) {
+                QuicListener::options($server, $server->sslOptions());
+                $pool = $transferBroker['pool'];
+                $key = base64_decode((string)($pool['key'] ?? ''), true);
+                if ($key === false || strlen($key) !== 32) {
+                    throw new RuntimeException('Invalid inherited QUIC routing key.');
+                }
+                $server->quicSlots = $server->createQuicSupervisorSlots($key);
+                foreach ($pool['slots'] as $slot) {
+                    $ipc = $resources["quic:{$index}:{$slot}"] ?? null;
+                    if (!is_resource($ipc)) {
+                        throw new RuntimeException('Missing inherited QUIC IPC descriptor.');
+                    }
+                    $server->quicSlots->adoptChannel($slot, $ipc);
+                }
             }
 
             foreach ($oldServers[$index]['workers'] ?? [] as $worker) {
@@ -2361,23 +2411,29 @@ class Server
         }
     }
 
+    private function createQuicSupervisorSlots(?string $routingKey = null): QuicSupervisorSlots
+    {
+        return new QuicSupervisorSlots(
+            $this->mainSocket,
+            new \localzet\Server\Events\Select(),
+            $this->count,
+            static fn (Throwable $e) => self::log($e),
+            pmtuSocket: ($this->quicOptions['pmtu_socket'] ?? 0) === 1,
+            onUdpError: ($this->quicOptions['udp_error_queue'] ?? 0) === 1
+                ? function (array $record): void {
+                    if ($this->onQuicBrokerUdpError !== null) {
+                        ($this->onQuicBrokerUdpError)($record);
+                    }
+                }
+            : null,
+            routingKey: $routingKey,
+        );
+    }
+
     protected static function forkOne(self $server, int $id): void
     {
         if ($server->socketScheme === 'quic' && ($server->quicOptions['worker_broker'] ?? 0) === 1) {
-            $server->quicSlots ??= new QuicSupervisorSlots(
-                $server->mainSocket,
-                new \localzet\Server\Events\Select(),
-                $server->count,
-                static fn (Throwable $e) => self::log($e),
-                pmtuSocket: ($server->quicOptions['pmtu_socket'] ?? 0) === 1,
-                onUdpError: ($server->quicOptions['udp_error_queue'] ?? 0) === 1
-                    ? static function (array $record) use ($server): void {
-                        if ($server->onQuicBrokerUdpError !== null) {
-                            ($server->onQuicBrokerUdpError)($record);
-                        }
-                    }
-                : null,
-            );
+            $server->quicSlots ??= $server->createQuicSupervisorSlots();
             $server->quicSlots->prepare($id);
         }
         $pid = pcntl_fork();

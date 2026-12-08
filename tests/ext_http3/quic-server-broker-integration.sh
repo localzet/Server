@@ -20,7 +20,15 @@ cleanup() {
 trap cleanup EXIT
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
     -keyout "$DIR/key.pem" -out "$DIR/cert.pem" >"$DIR/cert.log" 2>&1
-php -d"extension=$EXTENSION" tests/ext_http3/quic-server-broker.php "$DIR/cert.pem" "$DIR/key.pem" "$DIR/ready" "$DIR/trace" >"$DIR/server.log" 2>&1 &
+# Расширение должно загружаться и после pcntl_exec, без CLI -d.
+mkdir "$DIR/ini"
+printf 'extension=%s\n' "$EXTENSION" >"$DIR/ini/99-quic.ini"
+export PHP_INI_SCAN_DIR="${PHP_INI_SCAN_DIR:-}:$DIR/ini"
+export LOCALZET_QUIC_TEST_CERT="$DIR/cert.pem"
+export LOCALZET_QUIC_TEST_KEY="$DIR/key.pem"
+export LOCALZET_QUIC_TEST_READY="$DIR/ready"
+export LOCALZET_QUIC_TEST_TRACE="$DIR/trace"
+php tests/ext_http3/quic-server-broker.php start >"$DIR/server.log" 2>&1 &
 PID=$!
 for _ in $(seq 1 200); do
     [[ ! -s "$DIR/ready.0" || ! -s "$DIR/ready.1" ]] || break
@@ -39,6 +47,15 @@ python3 tests/ext_http3/quic-broker-reload.py "$ADDRESS" "$DIR/trace" "$DIR/read
 read -r FIRST ADDRESS < <(cat "$DIR/ready.0"; echo)
 read -r SECOND ADDRESS2 < <(cat "$DIR/ready.1"; echo)
 [[ "$ADDRESS" == "$ADDRESS2" ]]
+if [[ "$(php tests/runtime_capabilities.php --print-hot-upgrade)" == 1 ]]; then
+    LOCALZET_QUIC_UPGRADE=1 python3 tests/ext_http3/quic-broker-reload.py "$ADDRESS" "$DIR/trace" "$DIR/ready" "$PID" "$FIRST" "$SECOND"
+    read -r FIRST ADDRESS < <(cat "$DIR/ready.0"; echo)
+    read -r SECOND ADDRESS2 < <(cat "$DIR/ready.1"; echo)
+    [[ "$ADDRESS" == "$ADDRESS2" ]]
+else
+    echo SERVER_QUIC_HOT_UPGRADE=unsupported
+    exit 1
+fi
 kill -KILL "$FIRST"
 REPLACEMENT="$FIRST"
 for _ in $(seq 1 200); do

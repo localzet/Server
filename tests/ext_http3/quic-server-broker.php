@@ -8,7 +8,11 @@ use localzet\Server\Transport\Quic\QuicStream;
 
 require dirname(__DIR__, 2) . '/vendor/autoload.php';
 
-[$script, $certificate, $key, $ready, $trace] = $argv;
+$script = $argv[0];
+$certificate = getenv('LOCALZET_QUIC_TEST_CERT') ?: $argv[1];
+$key = getenv('LOCALZET_QUIC_TEST_KEY') ?: $argv[2];
+$ready = getenv('LOCALZET_QUIC_TEST_READY') ?: $argv[3];
+$trace = getenv('LOCALZET_QUIC_TEST_TRACE') ?: $argv[4];
 $server = new Server('quic://127.0.0.1:0', [
     'ssl' => ['local_cert' => $certificate, 'local_pk' => $key],
     'quic' => [

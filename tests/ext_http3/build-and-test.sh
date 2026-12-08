@@ -34,6 +34,9 @@ docker run --rm \
     if ! php -m | grep -qix posix; then
       docker-php-ext-install -j2 posix
     fi
+    if ! php -m | grep -qix sockets; then
+      docker-php-ext-install -j2 sockets
+    fi
     if [ "$HTTP3_TEST_UBSAN" = "1" ]; then
       export CFLAGS="-O2 -g -fsanitize=undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
       export LDFLAGS="-fsanitize=undefined"
