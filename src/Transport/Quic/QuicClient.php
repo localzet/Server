@@ -53,6 +53,7 @@ final class QuicClient
     private bool $started = false;
     private bool $closed = false;
     private bool $closing = false;
+    private bool $errorReported = false;
     public int $bytesRead = 0;
     public int $bytesWritten = 0;
     /** @var (Closure(QuicConnection):void)|null */
@@ -77,7 +78,7 @@ final class QuicClient
             throw new InvalidArgumentException('QUIC client requires a numeric IP and port.');
         }
         $host = $parts[1] !== '' ? $parts[1] : $parts[2];
-        $packed = inet_pton($host);
+        $packed = filter_var($host, FILTER_VALIDATE_IP) !== false ? inet_pton($host) : false;
         $port = (int)$parts[3];
         if ($packed === false || $port < 1 || $port > 65535
             || $packed === str_repeat("\0", strlen($packed)) || $packed === inet_pton('::ffff:0.0.0.0')
@@ -94,6 +95,9 @@ final class QuicClient
             if (!in_array($key, $allowed, true)) {
                 throw new InvalidArgumentException("Unknown QUIC client option {$key}.");
             }
+        }
+        if (isset($options['max_body_bytes']) && (!is_int($options['max_body_bytes']) || $options['max_body_bytes'] <= 0)) {
+            throw new InvalidArgumentException('QUIC client requires a positive stream receive window.');
         }
         $this->engine = new QuicClientEngine($options);
     }
@@ -242,6 +246,12 @@ final class QuicClient
 
     private function fail(Throwable $error): void
     {
+        // Исключение из onError может подняться через несколько уровней runtime.
+        // Не уведомляем приложение повторно об одной и той же ошибке.
+        if ($this->errorReported) {
+            throw $error;
+        }
+        $this->errorReported = true;
         try {
             $this->shutdown('runtime_error', 1);
         } finally {
@@ -264,6 +274,9 @@ final class QuicClient
     private function release(): void
     {
         $this->closed = true;
+        if ($this->connection !== null) {
+            $this->connection->onStream = null;
+        }
         $this->connection = null;
         $this->cancelHandshakeTimer();
         $this->engine->onProgress = null;
