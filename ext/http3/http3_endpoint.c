@@ -143,6 +143,7 @@ struct _h3_connection {
     size_t streams_seen;
     size_t raw_pending_bytes;
     size_t raw_delivered_bytes;
+    uint64_t raw_close_error;
     quic_receive_credit *raw_receive_credits;
     zend_bool raw_credit_changed;
     h3_stream *streams;
@@ -451,7 +452,7 @@ static void h3_emit_close_packet(h3_connection *connection)
     path.remote.addr = (struct sockaddr *)&connection->remote;
     path.remote.addrlen = connection->remote_len;
     ngtcp2_ccerr_default(&error);
-    ngtcp2_ccerr_set_application_error(&error, connection->endpoint->raw_mode ? 0 : NGHTTP3_H3_NO_ERROR, NULL, 0);
+    ngtcp2_ccerr_set_application_error(&error, connection->endpoint->raw_mode ? connection->raw_close_error : NGHTTP3_H3_NO_ERROR, NULL, 0);
     n = ngtcp2_conn_write_connection_close(connection->quic, &path, &pi,
                                            packet, sizeof(packet), &error, h3_now_ns());
     if (n > 0) h3_output_enqueue(connection, packet, (size_t)n);
@@ -1692,6 +1693,11 @@ ZEND_BEGIN_ARG_INFO_EX(arginfo_h3_close, 0, 0, 1)
     ZEND_ARG_TYPE_INFO(0, connectionId, IS_LONG, 0)
 ZEND_END_ARG_INFO()
 
+ZEND_BEGIN_ARG_INFO_EX(arginfo_quic_abort, 0, 0, 1)
+    ZEND_ARG_TYPE_INFO(0, connectionId, IS_LONG, 0)
+    ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, applicationErrorCode, IS_LONG, 0, "0")
+ZEND_END_ARG_INFO()
+
 ZEND_BEGIN_ARG_INFO_EX(arginfo_quic_open, 0, 0, 1)
     ZEND_ARG_TYPE_INFO(0, connectionId, IS_LONG, 0)
     ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, bidirectional, _IS_BOOL, 0, "true")
@@ -2352,6 +2358,60 @@ static h3_stream *quic_get_incremental_writer(h3_endpoint *endpoint, zend_long c
     return stream;
 }
 
+/* Единый расчёт доступной ёмкости для запроса readiness и записи. */
+static size_t quic_writable_bytes(h3_connection *connection, h3_stream *stream)
+{
+    h3_endpoint *endpoint = connection->endpoint;
+    size_t available = endpoint->max_body_bytes;
+    if (connection->closing || (stream->id & 3) == 2 || stream->response_submitted
+        || stream->raw_fin_sent || stream->raw_finish_requested || stream->raw_write_cancelled
+        || stream->response_body != NULL) return 0;
+    if (available > endpoint->max_buffer_bytes - connection->buffered_bytes)
+        available = endpoint->max_buffer_bytes - connection->buffered_bytes;
+    if (available > H3_MAX_TOTAL_BUFFER_BYTES - endpoint->total_buffered_bytes)
+        available = H3_MAX_TOTAL_BUFFER_BYTES - endpoint->total_buffered_bytes;
+    if (available > UINT64_C(0x3fffffffffffffff) - stream->raw_send_base)
+        available = (size_t)(UINT64_C(0x3fffffffffffffff) - stream->raw_send_base);
+    return available;
+}
+
+PHP_METHOD(QuicEndpoint, getWritableBytes)
+{
+    zend_long connection_id, stream_id;
+    h3_endpoint *endpoint = Z_H3_ENDPOINT_P(ZEND_THIS);
+    h3_connection *connection = endpoint->connections;
+    h3_stream *stream;
+    ZEND_PARSE_PARAMETERS_START(2, 2)
+        Z_PARAM_LONG(connection_id)
+        Z_PARAM_LONG(stream_id)
+    ZEND_PARSE_PARAMETERS_END();
+    if (connection_id <= 0 || stream_id < 0) RETURN_LONG(0);
+    while (connection != NULL && connection->id != (uint64_t)connection_id) connection = connection->next;
+    stream = connection != NULL ? h3_stream_find(connection, stream_id) : NULL;
+    RETURN_LONG(stream != NULL ? (zend_long)quic_writable_bytes(connection, stream) : 0);
+}
+
+PHP_METHOD(QuicEndpoint, abortConnection)
+{
+    zend_long connection_id, error_code = 0;
+    h3_endpoint *endpoint = Z_H3_ENDPOINT_P(ZEND_THIS);
+    h3_connection *connection = endpoint->connections;
+    ZEND_PARSE_PARAMETERS_START(1, 2)
+        Z_PARAM_LONG(connection_id)
+        Z_PARAM_OPTIONAL
+        Z_PARAM_LONG(error_code)
+    ZEND_PARSE_PARAMETERS_END();
+    if (connection_id <= 0 || error_code < 0 || (uint64_t)error_code > UINT64_C(0x3fffffffffffffff)) {
+        zend_value_error("Invalid QUIC connection identifier or application error code.");
+        RETURN_THROWS();
+    }
+    while (connection != NULL && connection->id != (uint64_t)connection_id) connection = connection->next;
+    if (connection == NULL) RETURN_NULL();
+    connection->raw_close_error = (uint64_t)error_code;
+    h3_close_connection(endpoint, connection, "local_abort");
+    RETURN_NULL();
+}
+
 /* Один outstanding блок на поток. Непринятый хвост остаётся у приложения. */
 PHP_METHOD(QuicEndpoint, writeStream)
 {
@@ -2372,14 +2432,7 @@ PHP_METHOD(QuicEndpoint, writeStream)
         zend_throw_exception(spl_ce_LogicException, "QUIC stream FIN was already requested.", 0);
         RETURN_THROWS();
     }
-    if (stream->response_body != NULL) RETURN_LONG(0);
-    available = endpoint->max_body_bytes;
-    if (available > endpoint->max_buffer_bytes - connection->buffered_bytes)
-        available = endpoint->max_buffer_bytes - connection->buffered_bytes;
-    if (available > H3_MAX_TOTAL_BUFFER_BYTES - endpoint->total_buffered_bytes)
-        available = H3_MAX_TOTAL_BUFFER_BYTES - endpoint->total_buffered_bytes;
-    if (available > UINT64_C(0x3fffffffffffffff) - stream->raw_send_base)
-        available = (size_t)(UINT64_C(0x3fffffffffffffff) - stream->raw_send_base);
+    available = quic_writable_bytes(connection, stream);
     len = ZSTR_LEN(data) < available ? ZSTR_LEN(data) : available;
     if (len == 0) RETURN_LONG(0);
     stream->raw_incremental_write = 1;
@@ -2692,6 +2745,8 @@ static const zend_function_entry quic_endpoint_methods[] = {
     PHP_ME(QuicEndpoint, resetStream, arginfo_quic_cancel, ZEND_ACC_PUBLIC)
     PHP_ME(QuicEndpoint, stopReceiving, arginfo_quic_cancel, ZEND_ACC_PUBLIC)
     PHP_ME(QuicEndpoint, consumeStream, arginfo_quic_consume, ZEND_ACC_PUBLIC)
+    PHP_ME(QuicEndpoint, getWritableBytes, arginfo_quic_finish, ZEND_ACC_PUBLIC)
+    PHP_ME(QuicEndpoint, abortConnection, arginfo_quic_abort, ZEND_ACC_PUBLIC)
     PHP_FE_END
 };
 
