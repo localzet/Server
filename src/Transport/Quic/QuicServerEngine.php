@@ -38,7 +38,7 @@ use Throwable;
  * Серверный QUIC-движок с объектами соединений и потоков.
  * Сокет и event loop остаются во владении внешнего пакетного runtime.
  */
-final class QuicServerEngine implements PacketEngineInterface
+final class QuicServerEngine implements PacketEngineInterface, QuicStreamEngine
 {
     /** @var array<int,QuicConnection> */
     private array $connections = [];
@@ -95,6 +95,46 @@ final class QuicServerEngine implements PacketEngineInterface
     public function native(): QuicEndpoint
     {
         return $this->endpoint;
+    }
+
+    public function openStream(int $connectionId, bool $bidirectional): ?int
+    {
+        return $this->endpoint->openStream($connectionId, $bidirectional);
+    }
+
+    public function getWritableBytes(int $connectionId, int $streamId): int
+    {
+        return $this->endpoint->getWritableBytes($connectionId, $streamId);
+    }
+
+    public function writeStream(int $connectionId, int $streamId, string $data): int
+    {
+        return $this->endpoint->writeStream($connectionId, $streamId, $data);
+    }
+
+    public function finishStream(int $connectionId, int $streamId): void
+    {
+        $this->endpoint->finishStream($connectionId, $streamId);
+    }
+
+    public function resetStream(int $connectionId, int $streamId, int $applicationErrorCode): void
+    {
+        $this->endpoint->resetStream($connectionId, $streamId, $applicationErrorCode);
+    }
+
+    public function stopReceiving(int $connectionId, int $streamId, int $applicationErrorCode): void
+    {
+        $this->endpoint->stopReceiving($connectionId, $streamId, $applicationErrorCode);
+    }
+
+    public function consumeStream(int $connectionId, int $streamId, int $bytes): void
+    {
+        $this->endpoint->consumeStream($connectionId, $streamId, $bytes);
+    }
+
+    public function abortConnection(int $connectionId, int $applicationErrorCode): void
+    {
+        $this->endpoint->abortConnection($connectionId, $applicationErrorCode);
     }
 
     /** @internal */
