@@ -243,7 +243,7 @@ The 6.4 line adds a deliberately small programmable gateway layer without coupli
 
 - `Upstream` / `UpstreamPool` with weighted round-robin, least-connections and random selection;
 - passive quarantine and active TCP health checks;
-- raw TCP proxying with backpressure and safe connect-time failover;
+- raw TCP proxying with backpressure and safe connect-time failover; failed forwarding terminates both endpoints rather than continuing a truncated byte stream;
 - streaming HTTP/1.x reverse proxying with host/path-prefix routing, optional path rewrite, `Forwarded`/`X-Forwarded-*`,
   upstream keep-alive and WebSocket Upgrade tunneling;
 - retries only before an upstream connection is established, avoiding unsafe replay after bytes may have been consumed.

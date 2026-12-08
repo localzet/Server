@@ -134,8 +134,16 @@ final class TcpProxy
 
             // Не используем TcpConnection::pipe(): helper намеренно заменяет
             // onClose, а proxy должен сохранить cleanup и пользовательские hooks.
-            $client->onMessage = static fn(TcpConnection $source, mixed $data) => $backend->send($data, true);
-            $backend->onMessage = static fn(AsyncTcpConnection $source, mixed $data) => $client->send($data, true);
+            $forward = static function (TcpConnection $source, TcpConnection $destination, mixed $data): void {
+                // После установления upstream соединения потеря блока исключает
+                // продолжение проксирования и повторную отправку на другой upstream.
+                if ($destination->send($data, true) === false) {
+                    $destination->destroy();
+                    $source->destroy();
+                }
+            };
+            $client->onMessage = static fn(TcpConnection $source, mixed $data) => $forward($source, $backend, $data);
+            $backend->onMessage = static fn(AsyncTcpConnection $source, mixed $data) => $forward($source, $client, $data);
             $backend->onBufferFull = static fn() => $client->pauseRecv();
             $backend->onBufferDrain = static fn() => $client->resumeRecv();
             $client->onBufferFull = static fn() => $backend->pauseRecv();
