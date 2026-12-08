@@ -322,7 +322,7 @@ fclose($connection);
 
 // Проверяем обе роли QUIC без native расширения. Заглушка хранит только
 // вызовы движка: управление направлениями, буфером и EOF проверяет PHP API.
-$quicEngine = new class implements \localzet\Server\Transport\Quic\QuicStreamEngine {
+$quicEngine = new class () implements \localzet\Server\Transport\Quic\QuicStreamEngine {
     public array $calls = [];
     public ?int $nextStream = null;
 
@@ -378,7 +378,11 @@ foreach ([false, true] as $isServer) {
     $remoteBit = $localBit ^ 1;
     $quicEngine->calls = [];
     $quic = new \localzet\Server\Transport\Quic\QuicConnection(
-        $quicEngine, 42, '127.0.0.1:1234', '127.0.0.1:4433', $isServer,
+        $quicEngine,
+        42,
+        '127.0.0.1:1234',
+        '127.0.0.1:4433',
+        $isServer,
     );
     transportOk($quic->isServer() === $isServer, 'QUIC preserves local endpoint role');
     $incoming = [];
