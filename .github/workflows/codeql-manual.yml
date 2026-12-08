@@ -1,0 +1,92 @@
+name: CodeQL manual
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: '41 7 * * 2'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codeql-manual-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  analyze:
+    name: Manual analysis (${{ matrix.language }})
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - language: c-cpp
+            build-mode: manual
+          - language: actions
+            build-mode: none
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup PHP
+        if: matrix.language == 'c-cpp'
+        uses: shivammathur/setup-php@f3e473d116dcccaddc5834248c87452386958240 # 2.37.2
+        with:
+          php-version: '8.5'
+          coverage: none
+
+      - name: Install native build dependencies
+        if: matrix.language == 'c-cpp'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes build-essential autoconf pkg-config libnghttp2-dev libngtcp2-dev libngtcp2-crypto-gnutls-dev libnghttp3-dev libgnutls28-dev
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
+
+      - name: Build native PHP extensions for extraction
+        if: matrix.language == 'c-cpp'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Сборка должна происходить на runner, а не внутри Docker:
+          # CodeQL отслеживает реальные вызовы компилятора и флаги PHP ABI.
+          for protocol in http2 http3; do
+            (
+              cd "ext/$protocol"
+              phpize
+              ./configure "--enable-localzet-$protocol"
+              make -j2
+              php -d "extension=$PWD/modules/localzet_$protocol.so" --ri "localzet_$protocol"
+            )
+          done
+
+      - name: Analyze
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        with:
+          category: /language:${{ matrix.language }}
+          output: ${{ runner.temp }}/codeql-sarif
+          # Пока действует default setup, GitHub блокирует загрузку результатов
+          # advanced setup. SARIF доступен в артефакте для проверки анализа.
+          upload: ${{ vars.LOCALZET_CODEQL_UPLOAD == 'true' && 'always' || 'never' }}
+
+      - name: Retain analysis results
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: codeql-${{ matrix.language }}
+          path: ${{ runner.temp }}/codeql-sarif/*.sarif
+          if-no-files-found: error
+          retention-days: 7

@@ -31,3 +31,7 @@ network exposure, trusted proxy configuration, protocol and connection limits, s
 PHP extensions and process privileges. Do not expose administrative process-control commands to untrusted users.
 
 Fixes are verified against the current default branch. A maintenance schedule for older release lines has not been established. A successful local test or CI run does not guarantee the security of an application deployment: validate proxy trust, TLS, protocol limits, session storage and exposed listeners for your application.
+
+## Native code analysis
+
+The `CodeQL manual` workflow builds both PHP extensions on the runner using `phpize`, then analyzes C/C++ and GitHub Actions. SARIF results are retained as workflow artifacts, even before repository-level CodeQL integration is enabled. To use GitHub code scanning, switch from default to advanced setup in the repository's Advanced Security settings and set the repository Actions variable `LOCALZET_CODEQL_UPLOAD` to `true`. Run the workflow and verify successful analysis and upload for both languages. Until that is done, an artifact is not a published code scanning result. Do not disable existing default scanning without completing the replacement setup.
