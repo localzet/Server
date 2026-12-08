@@ -114,6 +114,24 @@ final class QuicEndpoint
     }
 
     /** @param resource $socket */
+    public static function configureUdpPacketInfo($socket, bool $enabled): void
+    {
+    }
+
+    /**
+     * @param resource $socket
+     * @return array{address:string,datagram:string,local_address:string,interface_index:int}|null
+     */
+    public static function receiveUdpPacketInfo($socket): ?array
+    {
+    }
+
+    /** @param resource $socket */
+    public static function sendUdpPacketFrom($socket, string $address, string $data, string $localAddress, int $interfaceIndex = 0, bool $toleratePathErrors = false): int|false|null
+    {
+    }
+
+    /** @param resource $socket */
     public static function configureUdpErrorQueue($socket, bool $enabled): void
     {
     }

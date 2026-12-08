@@ -32,6 +32,7 @@
 #include <stdint.h>
 #include <stdatomic.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -2191,6 +2192,15 @@ ZEND_BEGIN_ARG_INFO_EX(arginfo_quic_udp_poll_errors, 0, 0, 1)
     ZEND_ARG_TYPE_INFO(0, maxEvents, IS_LONG, 0)
 ZEND_END_ARG_INFO()
 
+ZEND_BEGIN_ARG_INFO_EX(arginfo_quic_udp_send_from, 0, 0, 4)
+    ZEND_ARG_INFO(0, socket)
+    ZEND_ARG_TYPE_INFO(0, address, IS_STRING, 0)
+    ZEND_ARG_TYPE_INFO(0, data, IS_STRING, 0)
+    ZEND_ARG_TYPE_INFO(0, localAddress, IS_STRING, 0)
+    ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, interfaceIndex, IS_LONG, 0, "0")
+    ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, toleratePathErrors, _IS_BOOL, 0, "false")
+ZEND_END_ARG_INFO()
+
 ZEND_BEGIN_ARG_INFO_EX(arginfo_quic_udp_send, 0, 0, 3)
     ZEND_ARG_INFO(0, socket)
     ZEND_ARG_TYPE_INFO(0, address, IS_STRING, 0)
@@ -2971,6 +2981,278 @@ PHP_METHOD(QuicEndpoint, sendUdpPacket)
         RETURN_THROWS();
     }
     RETURN_LONG((zend_long)sent);
+}
+
+/* PKTINFO даёт фактический адрес назначения UDP на wildcard listener.
+ * Пока поддерживаем только IPv4 и IPv6-only unicast без zone/scope ID.
+ * Dual-stack mapped IPv4 требует отдельной нормализации пути. */
+#if defined(__linux__) && defined(IP_PKTINFO) && defined(IPV6_RECVPKTINFO) && defined(IPV6_PKTINFO)
+static int quic_pktinfo_bound(zval *resource, int *fd, int *family,
+                              struct sockaddr_storage *bound)
+{
+    socklen_t len = sizeof(*bound);
+    if (quic_udp_fd(resource, fd, family) != 0) return -1;
+    memset(bound, 0, sizeof(*bound));
+    if (getsockname(*fd, (struct sockaddr *)bound, &len) != 0) {
+        zend_throw_exception(spl_ce_RuntimeException, "Unable to determine bound UDP address.", 0);
+        return -1;
+    }
+    if (*family == AF_INET6) {
+        int only = 0;
+        socklen_t size = sizeof(only);
+        if (getsockopt(*fd, IPPROTO_IPV6, IPV6_V6ONLY, &only, &size) != 0 || !only) {
+            zend_throw_exception(spl_ce_LogicException, "UDP PKTINFO requires an IPv6-only socket.", 0);
+            return -1;
+        }
+    }
+    if ((*family == AF_INET ? ((struct sockaddr_in *)bound)->sin_port :
+         ((struct sockaddr_in6 *)bound)->sin6_port) == 0) {
+        zend_throw_exception(spl_ce_LogicException, "UDP PKTINFO requires a bound socket.", 0);
+        return -1;
+    }
+    return 0;
+}
+
+static int quic_pktinfo_concrete(const struct sockaddr_storage *address)
+{
+    if (address->ss_family == AF_INET) {
+        uint32_t ip = ntohl(((const struct sockaddr_in *)address)->sin_addr.s_addr);
+        return ip != INADDR_ANY && ip != INADDR_BROADCAST && !IN_MULTICAST(ip);
+    }
+    if (address->ss_family == AF_INET6) {
+        const struct sockaddr_in6 *v6 = (const struct sockaddr_in6 *)address;
+        return v6->sin6_scope_id == 0 && !IN6_IS_ADDR_UNSPECIFIED(&v6->sin6_addr)
+            && !IN6_IS_ADDR_MULTICAST(&v6->sin6_addr) && !IN6_IS_ADDR_V4MAPPED(&v6->sin6_addr)
+            && !IN6_IS_ADDR_LINKLOCAL(&v6->sin6_addr);
+    }
+    return 0;
+}
+
+static int quic_pktinfo_source_allowed(const struct sockaddr_storage *bound,
+                                      const struct sockaddr_storage *source)
+{
+    if (bound->ss_family != source->ss_family || !quic_pktinfo_concrete(source)) return 0;
+    if (bound->ss_family == AF_INET) {
+        const struct sockaddr_in *b = (const struct sockaddr_in *)bound;
+        const struct sockaddr_in *s = (const struct sockaddr_in *)source;
+        return b->sin_port == s->sin_port
+            && (b->sin_addr.s_addr == INADDR_ANY || b->sin_addr.s_addr == s->sin_addr.s_addr);
+    }
+    {
+        const struct sockaddr_in6 *b = (const struct sockaddr_in6 *)bound;
+        const struct sockaddr_in6 *s = (const struct sockaddr_in6 *)source;
+        return b->sin6_port == s->sin6_port && b->sin6_scope_id == 0
+            && (IN6_IS_ADDR_UNSPECIFIED(&b->sin6_addr)
+                || memcmp(&b->sin6_addr, &s->sin6_addr, sizeof(s->sin6_addr)) == 0);
+    }
+}
+#endif
+
+PHP_METHOD(QuicEndpoint, configureUdpPacketInfo)
+{
+    zval *resource;
+    zend_bool enabled;
+    ZEND_PARSE_PARAMETERS_START(2, 2)
+        Z_PARAM_RESOURCE(resource)
+        Z_PARAM_BOOL(enabled)
+    ZEND_PARSE_PARAMETERS_END();
+#if defined(__linux__) && defined(IP_PKTINFO) && defined(IPV6_RECVPKTINFO) && defined(IPV6_PKTINFO)
+    {
+        struct sockaddr_storage bound;
+        int fd, family, level, option, value = enabled ? 1 : 0, actual = -1;
+        socklen_t len = sizeof(actual);
+        if (quic_pktinfo_bound(resource, &fd, &family, &bound) != 0) RETURN_THROWS();
+        level = family == AF_INET ? IPPROTO_IP : IPPROTO_IPV6;
+        option = family == AF_INET ? IP_PKTINFO : IPV6_RECVPKTINFO;
+        if (setsockopt(fd, level, option, &value, sizeof(value)) != 0
+            || getsockopt(fd, level, option, &actual, &len) != 0 || actual != value) {
+            zend_throw_exception(spl_ce_RuntimeException, "Unable to configure UDP packet info.", 0);
+            RETURN_THROWS();
+        }
+    }
+#else
+    zend_throw_exception(spl_ce_RuntimeException, "UDP packet info is unavailable on this platform.", 0);
+    RETURN_THROWS();
+#endif
+}
+
+PHP_METHOD(QuicEndpoint, receiveUdpPacketInfo)
+{
+    zval *resource;
+    ZEND_PARSE_PARAMETERS_START(1, 1)
+        Z_PARAM_RESOURCE(resource)
+    ZEND_PARSE_PARAMETERS_END();
+#if defined(__linux__) && defined(IP_PKTINFO) && defined(IPV6_RECVPKTINFO) && defined(IPV6_PKTINFO)
+    {
+        struct sockaddr_storage bound, remote, local;
+        struct msghdr msg;
+        struct iovec iov;
+        struct cmsghdr *cmsg;
+        union {
+            struct cmsghdr alignment;
+            unsigned char bytes[256];
+        } control;
+        uint8_t packet[H3_MAX_DATAGRAM_BYTES];
+        char address[INET6_ADDRSTRLEN + 10], local_address[INET6_ADDRSTRLEN + 10];
+        size_t address_len, local_len;
+        int fd, family, found = 0;
+        unsigned int ifindex = 0;
+        ssize_t n;
+        if (quic_pktinfo_bound(resource, &fd, &family, &bound) != 0) RETURN_THROWS();
+        memset(&remote, 0, sizeof(remote));
+        memset(&local, 0, sizeof(local));
+        memset(&msg, 0, sizeof(msg));
+        memset(&control, 0, sizeof(control));
+        iov.iov_base = packet;
+        iov.iov_len = sizeof(packet);
+        msg.msg_name = &remote;
+        msg.msg_namelen = sizeof(remote);
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control.bytes;
+        msg.msg_controllen = sizeof(control.bytes);
+        n = recvmsg(fd, &msg, MSG_DONTWAIT);
+        if (n < 0) {
+            int error = errno;
+            if (error == EAGAIN || error == EWOULDBLOCK || error == EINTR
+                || quic_udp_path_error(error)) RETURN_NULL();
+            zend_throw_exception_ex(spl_ce_RuntimeException, error, "UDP recvmsg failed (errno %d).", error);
+            RETURN_THROWS();
+        }
+        if ((msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) || (size_t)n > sizeof(packet)
+            || remote.ss_family != family || !quic_pktinfo_concrete(&remote)) RETURN_NULL();
+        for (cmsg = CMSG_FIRSTHDR(&msg); cmsg != NULL; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+            if (family == AF_INET && cmsg->cmsg_level == IPPROTO_IP && cmsg->cmsg_type == IP_PKTINFO
+                && cmsg->cmsg_len >= CMSG_LEN(sizeof(struct in_pktinfo))) {
+                struct in_pktinfo info;
+                struct sockaddr_in *v4 = (struct sockaddr_in *)&local;
+                memcpy(&info, CMSG_DATA(cmsg), sizeof(info));
+                if (found || info.ipi_ifindex <= 0) RETURN_NULL();
+                v4->sin_family = AF_INET;
+                v4->sin_port = ((struct sockaddr_in *)&bound)->sin_port;
+                /* ipi_addr — destination из IP header, не адрес интерфейса. */
+                v4->sin_addr = info.ipi_addr;
+                ifindex = (unsigned int)info.ipi_ifindex;
+                found = 1;
+            } else if (family == AF_INET6 && cmsg->cmsg_level == IPPROTO_IPV6
+                && cmsg->cmsg_type == IPV6_PKTINFO && cmsg->cmsg_len >= CMSG_LEN(sizeof(struct in6_pktinfo))) {
+                struct in6_pktinfo info;
+                struct sockaddr_in6 *v6 = (struct sockaddr_in6 *)&local;
+                memcpy(&info, CMSG_DATA(cmsg), sizeof(info));
+                if (found || info.ipi6_ifindex == 0) RETURN_NULL();
+                v6->sin6_family = AF_INET6;
+                v6->sin6_port = ((struct sockaddr_in6 *)&bound)->sin6_port;
+                v6->sin6_addr = info.ipi6_addr;
+                ifindex = info.ipi6_ifindex;
+                found = 1;
+            }
+        }
+        if (!found || ifindex > INT_MAX || !quic_pktinfo_source_allowed(&bound, &local)) RETURN_NULL();
+        address_len = h3_format_address(&remote, address, sizeof(address));
+        local_len = h3_format_address(&local, local_address, sizeof(local_address));
+        if (!address_len || !local_len) RETURN_NULL();
+        array_init(return_value);
+        add_assoc_stringl(return_value, "address", address, address_len);
+        add_assoc_stringl(return_value, "datagram", (const char *)packet, (size_t)n);
+        add_assoc_stringl(return_value, "local_address", local_address, local_len);
+        add_assoc_long(return_value, "interface_index", (zend_long)ifindex);
+    }
+#else
+    zend_throw_exception(spl_ce_RuntimeException, "UDP packet info is unavailable on this platform.", 0);
+    RETURN_THROWS();
+#endif
+}
+
+/* Явно выбираем source IP, а не маршрут по умолчанию. Port принадлежит
+ * bound socket. ifindex=0 оставляет выбор интерфейса ядру. */
+PHP_METHOD(QuicEndpoint, sendUdpPacketFrom)
+{
+    zval *resource;
+    zend_string *address, *data, *local_text;
+    zend_long ifindex = 0;
+    zend_bool tolerate_path_errors = 0;
+    ZEND_PARSE_PARAMETERS_START(4, 6)
+        Z_PARAM_RESOURCE(resource)
+        Z_PARAM_STR(address)
+        Z_PARAM_STR(data)
+        Z_PARAM_STR(local_text)
+        Z_PARAM_OPTIONAL
+        Z_PARAM_LONG(ifindex)
+        Z_PARAM_BOOL(tolerate_path_errors)
+    ZEND_PARSE_PARAMETERS_END();
+#if defined(__linux__) && defined(IP_PKTINFO) && defined(IPV6_RECVPKTINFO) && defined(IPV6_PKTINFO)
+    {
+        struct sockaddr_storage bound, remote, local;
+        socklen_t remote_len, local_len;
+        struct msghdr msg;
+        struct iovec iov;
+        struct cmsghdr *cmsg;
+        union {
+            struct cmsghdr alignment;
+            unsigned char bytes[256];
+        } control;
+        int fd, family;
+        ssize_t sent;
+        if (quic_pktinfo_bound(resource, &fd, &family, &bound) != 0) RETURN_THROWS();
+        if (ifindex < 0 || ifindex > INT_MAX || ZSTR_LEN(data) > H3_MAX_DATAGRAM_BYTES
+            || h3_parse_address(ZSTR_VAL(address), ZSTR_LEN(address), &remote, &remote_len) != 0
+            || h3_parse_address(ZSTR_VAL(local_text), ZSTR_LEN(local_text), &local, &local_len) != 0
+            || remote.ss_family != family || !quic_pktinfo_concrete(&remote)
+            || !quic_pktinfo_source_allowed(&bound, &local)) {
+            zend_value_error("Invalid UDP packet, source, destination or interface index.");
+            RETURN_THROWS();
+        }
+        memset(&msg, 0, sizeof(msg));
+        memset(&control, 0, sizeof(control));
+        iov.iov_base = ZSTR_VAL(data);
+        iov.iov_len = ZSTR_LEN(data);
+        msg.msg_name = &remote;
+        msg.msg_namelen = remote_len;
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control.bytes;
+        if (family == AF_INET) {
+            struct in_pktinfo info;
+            msg.msg_controllen = CMSG_SPACE(sizeof(info));
+            cmsg = CMSG_FIRSTHDR(&msg);
+            cmsg->cmsg_level = IPPROTO_IP;
+            cmsg->cmsg_type = IP_PKTINFO;
+            cmsg->cmsg_len = CMSG_LEN(sizeof(info));
+            memset(&info, 0, sizeof(info));
+            info.ipi_spec_dst = ((struct sockaddr_in *)&local)->sin_addr;
+            info.ipi_ifindex = (int)ifindex;
+            memcpy(CMSG_DATA(cmsg), &info, sizeof(info));
+        } else {
+            struct in6_pktinfo info;
+            msg.msg_controllen = CMSG_SPACE(sizeof(info));
+            cmsg = CMSG_FIRSTHDR(&msg);
+            cmsg->cmsg_level = IPPROTO_IPV6;
+            cmsg->cmsg_type = IPV6_PKTINFO;
+            cmsg->cmsg_len = CMSG_LEN(sizeof(info));
+            memset(&info, 0, sizeof(info));
+            info.ipi6_addr = ((struct sockaddr_in6 *)&local)->sin6_addr;
+            info.ipi6_ifindex = (unsigned int)ifindex;
+            memcpy(CMSG_DATA(cmsg), &info, sizeof(info));
+        }
+        sent = sendmsg(fd, &msg, MSG_DONTWAIT);
+        if (sent < 0) {
+            int error = errno;
+            if (error == EAGAIN || error == EWOULDBLOCK || error == EINTR) RETURN_NULL();
+            if (error == EMSGSIZE || (tolerate_path_errors && (quic_udp_path_error(error)
+                || error == EADDRNOTAVAIL || error == ENODEV))) RETURN_FALSE;
+            zend_throw_exception_ex(spl_ce_RuntimeException, error, "UDP sendmsg failed (errno %d).", error);
+            RETURN_THROWS();
+        }
+        if ((size_t)sent != ZSTR_LEN(data)) {
+            zend_throw_exception(spl_ce_RuntimeException, "Partial UDP packet write.", 0);
+            RETURN_THROWS();
+        }
+        RETURN_LONG((zend_long)sent);
+    }
+#else
+    zend_throw_exception(spl_ce_RuntimeException, "UDP packet info is unavailable on this platform.", 0);
+    RETURN_THROWS();
+#endif
 }
 
 /* Включение error queue меняет семантику recv/send UDP. Поэтому это
@@ -3900,6 +4182,9 @@ static const zend_function_entry quic_endpoint_methods[] = {
     PHP_ME(QuicEndpoint, markBrokerSocketCloseOnExec, arginfo_quic_udp_socket, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_ME(QuicEndpoint, sendUdpPacket, arginfo_quic_udp_send, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_ME(QuicEndpoint, receiveUdpPacket, arginfo_quic_udp_socket, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+    PHP_ME(QuicEndpoint, configureUdpPacketInfo, arginfo_quic_udp_error_queue, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+    PHP_ME(QuicEndpoint, receiveUdpPacketInfo, arginfo_quic_udp_socket, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+    PHP_ME(QuicEndpoint, sendUdpPacketFrom, arginfo_quic_udp_send_from, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_ME(QuicEndpoint, configureUdpErrorQueue, arginfo_quic_udp_error_queue, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_ME(QuicEndpoint, pollUdpErrors, arginfo_quic_udp_poll_errors, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_ME(QuicEndpoint, sendDatagram, arginfo_quic_datagram, ZEND_ACC_PUBLIC)
