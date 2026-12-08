@@ -40,6 +40,30 @@ if (($argv[5] ?? '') === '--validate-listener') {
             throw new RuntimeException("Invalid QUIC options for {$host}.");
         }
     }
+    // Dual-stack требует явного opt-in на IPv6 wildcard и согласованной socket policy.
+    foreach ([
+        ['127.0.0.1', ['udp_pktinfo' => 1, 'udp_dual_stack' => 1], []],
+        ['[::1]', ['udp_pktinfo' => 1, 'udp_dual_stack' => 1], []],
+        ['[::]', ['udp_dual_stack' => 1], []],
+        ['[::]', ['udp_pktinfo' => 1, 'udp_dual_stack' => 2], []],
+        ['[::]', ['udp_pktinfo' => 1, 'udp_dual_stack' => 1], ['ipv6_v6only' => true]],
+        ['[::]', ['udp_pktinfo' => 1], ['ipv6_v6only' => false]],
+    ] as [$host, $options, $socketOptions]) {
+        $invalid = new Server("quic://{$host}:0", [
+            'ssl' => $context['ssl'],
+            'quic' => $options + $context['quic'],
+            'socket' => $socketOptions,
+        ]);
+        try {
+            $invalid->listen();
+            throw new LogicException('Invalid dual-stack listener accepted.');
+        } catch (InvalidArgumentException|RuntimeException) {
+            if (is_resource($invalid->getMainSocket())) {
+                throw new LogicException('Invalid dual-stack listener acquired a descriptor.');
+            }
+        }
+    }
+    echo "QUIC_DUAL_STACK_LISTENER_VALIDATION=ok\n";
     echo "QUIC_LISTENER_ADDRESS_VALIDATION=ok\n";
     exit(0);
 }
