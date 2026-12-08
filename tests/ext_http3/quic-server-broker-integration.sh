@@ -35,6 +35,10 @@ python3 tests/ext_http3/quic-rebinding.py "$ADDRESS" "$DIR/trace" --ip
 read -r OLD NEW < "$DIR/trace.path"
 awk -v old="$OLD" -v new="$NEW" '$1 == "connect" && $4 == old {owner=$2 ":" $3} $1 == "migrate" && $4 == new {if (owner != $2 ":" $3) exit 1; seen++} END {if (seen != 1) exit 1}' "$DIR/trace"
 echo SERVER_QUIC_BROKER_MIGRATION=ok
+python3 tests/ext_http3/quic-broker-reload.py "$ADDRESS" "$DIR/trace" "$DIR/ready" "$PID" "$FIRST" "$SECOND"
+read -r FIRST ADDRESS < <(cat "$DIR/ready.0"; echo)
+read -r SECOND ADDRESS2 < <(cat "$DIR/ready.1"; echo)
+[[ "$ADDRESS" == "$ADDRESS2" ]]
 kill -KILL "$FIRST"
 REPLACEMENT="$FIRST"
 for _ in $(seq 1 200); do
@@ -52,7 +56,7 @@ python3 tests/ext_http3/quic-ipc-client.py "$ADDRESS" "$DIR/trace"
 awk -v a="$REPLACEMENT" -v b="$SURVIVOR" '$1 == "connect" {if ($3 != a && $3 != b) exit 1; seen++} END {if (seen != 24) exit 1}' "$DIR/trace"
 echo SERVER_QUIC_BROKER_CRASH_RESTART=ok
 kill -TERM "$PID"
-for _ in $(seq 1 100); do
+for _ in $(seq 1 200); do
     if ! kill -0 "$PID" 2>/dev/null; then break; fi
     sleep 0.05
 done
