@@ -409,7 +409,7 @@ foreach ([false, true] as $isServer) {
     };
     $quic->dispatch(['type' => 'datagram', 'data' => "binary\x00"]);
     $quic->dispatch(['type' => 'datagram', 'data' => '']);
-    transportOk($receivedDatagrams === ["binary\x00", ''] && iterator_count($quic->getStreams()) === 0, 'QUIC DATAGRAM preserves message boundaries without streams');
+    transportOk($receivedDatagrams === ["binary\x00", ''] && $quic->getStreams() === [], 'QUIC DATAGRAM preserves message boundaries without streams');
     $progress = $quicEngine->progressCount;
     $quicEngine->acceptDatagram = true;
     transportOk($quic->getMaxDatagramSize() === 1100 && $quic->sendDatagram(''), 'QUIC DATAGRAM accepts empty message');
