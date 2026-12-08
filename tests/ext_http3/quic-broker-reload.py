@@ -15,8 +15,9 @@ from aioquic.quic.configuration import QuicConfiguration
 async def run(address, trace, ready, master, first, second):
     host, port = address.rsplit(":", 1)
     host = host.strip("[]")
-    held_host = "127.0.0.2" if host == "0.0.0.0" else ("::1" if host == "::" else host)
-    fresh_host = "127.0.0.1" if host == "0.0.0.0" else held_host
+    dual = os.environ.get("LOCALZET_QUIC_BROKER_WILDCARD") == "dual"
+    held_host = "127.0.0.2" if host == "0.0.0.0" or dual else ("::1" if host == "::" else host)
+    fresh_host = "::1" if dual else ("127.0.0.1" if host == "0.0.0.0" else held_host)
     trace = Path(trace)
     ready = Path(ready)
     upgrade = os.environ.get('LOCALZET_QUIC_UPGRADE') == '1'
@@ -103,11 +104,15 @@ async def run(address, trace, ready, master, first, second):
         print("SERVER_QUIC_HOT_UPGRADE_ADMISSION=ok")
         if host in ("0.0.0.0", "::"):
             print("SERVER_QUIC_BROKER_WILDCARD_HOT_UPGRADE=ok")
+        if dual:
+            print("SERVER_QUIC_BROKER_DUAL_STACK_HOT_UPGRADE=ok")
     else:
         print("SERVER_QUIC_GRACEFUL_RELOAD_STREAM=ok")
         print("SERVER_QUIC_GRACEFUL_RELOAD_ADMISSION=ok")
         if host in ("0.0.0.0", "::"):
             print("SERVER_QUIC_BROKER_WILDCARD_RELOAD=ok")
+        if dual:
+            print("SERVER_QUIC_BROKER_DUAL_STACK_RELOAD=ok")
 
 
 asyncio.run(asyncio.wait_for(run(sys.argv[1], sys.argv[2], sys.argv[3], *map(int, sys.argv[4:])), 25))

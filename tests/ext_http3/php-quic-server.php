@@ -55,7 +55,7 @@ $onDatagram = static function (QuicConnection $connection, string $data) use (&$
     }
 };
 $onConnection = static function (QuicConnection $connection) use ($trace): void {
-    if ((!$connection->isIpV4() && getenv('LOCALZET_QUIC_WILDCARD') !== '6') || $connection->getRemotePort() <= 0 || $connection->getLocalPort() <= 0) {
+    if ((!$connection->isIpV4() && !in_array(getenv('LOCALZET_QUIC_WILDCARD'), ['6', 'dual'], true)) || $connection->getRemotePort() <= 0 || $connection->getLocalPort() <= 0) {
         throw new RuntimeException('Invalid QUIC connection address.');
     }
     $connection->onStream = static function (QuicStream $stream) use ($trace): void {
@@ -101,14 +101,15 @@ $onConnection = static function (QuicConnection $connection) use ($trace): void 
     };
 };
 if (getenv('LOCALZET_QUIC_SERVER_LISTENER')) {
-    $wildcard = in_array(getenv('LOCALZET_QUIC_WILDCARD'), ['1', '6'], true);
-    $host = getenv('LOCALZET_QUIC_WILDCARD') === '6' ? '[::]' : ($wildcard ? '0.0.0.0' : '127.0.0.1');
+    $wildcard = in_array(getenv('LOCALZET_QUIC_WILDCARD'), ['1', '6', 'dual'], true);
+    $host = in_array(getenv('LOCALZET_QUIC_WILDCARD'), ['6', 'dual'], true) ? '[::]' : ($wildcard ? '0.0.0.0' : '127.0.0.1');
     $server = new Server("quic://{$host}:0", [
         'ssl' => ['local_cert' => $certificate, 'local_pk' => $key],
         'quic' => ['alpn' => 'localzet-php-test/1', 'max_body_bytes' => 4096, 'max_streams' => 32, 'max_datagram_frame_size' => 1200, 'pmtu_socket' => 1, 'udp_error_queue' => 1, 'allow_rebinding' => 1, 'allow_ip_migration' => 1],
     ]);
     if ($wildcard) {
         $server->quicOptions['udp_pktinfo'] = 1;
+        $server->quicOptions['udp_dual_stack'] = getenv('LOCALZET_QUIC_WILDCARD') === 'dual' ? 1 : 0;
     }
     $server->name = 'integration-raw-quic';
     $server->count = 2;

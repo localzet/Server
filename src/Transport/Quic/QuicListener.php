@@ -70,7 +70,7 @@ final class QuicListener
         }
         $options = self::options($server, $ssl);
         $this->packetInfo = ($options['udp_pktinfo'] ?? 0) === 1;
-        unset($options['udp_pktinfo']);
+        unset($options['udp_pktinfo'], $options['udp_dual_stack']);
         if ($this->packetInfo) {
             if ($channel === null) {
                 QuicEndpoint::configureUdpPacketInfo($socket, true);
@@ -205,6 +205,18 @@ final class QuicListener
             || !method_exists(QuicEndpoint::class, 'sendUdpPacketFrom'))) {
             throw new RuntimeException('QUIC udp_pktinfo requires a compatible Linux native extension.');
         }
+        $dualStack = $server->quicOptions['udp_dual_stack'] ?? 0;
+        if (!is_int($dualStack) || ($dualStack !== 0 && $dualStack !== 1)) {
+            throw new InvalidArgumentException('Invalid QUIC udp_dual_stack option.');
+        }
+        if ($dualStack === 1) {
+            if ($packetInfo !== 1 || $packedHost !== inet_pton('::')) {
+                throw new InvalidArgumentException('QUIC udp_dual_stack requires an IPv6 wildcard bind and udp_pktinfo=1.');
+            }
+            if (!method_exists(QuicEndpoint::class, 'supportsUdpDualStack') || !QuicEndpoint::supportsUdpDualStack()) {
+                throw new RuntimeException('Native QUIC dual-stack UDP is unavailable.');
+            }
+        }
         if ($packedHost === false || ($packetInfo === 0 && $packedHost === str_repeat("\0", strlen($packedHost)))
             || $packedHost === inet_pton('::ffff:0.0.0.0')) {
             throw new InvalidArgumentException('quic:// requires a concrete numeric local IP address.');
@@ -215,7 +227,7 @@ final class QuicListener
                     || (ord($packedHost[0]) === 0xfe && (ord($packedHost[1]) & 0xc0) === 0x80)))
             || (strlen($packedHost) === 4 && ((ord($packedHost[0]) & 0xf0) === 0xe0
                 || $packedHost === "\xff\xff\xff\xff")))) {
-            throw new InvalidArgumentException('QUIC udp_pktinfo requires a unicast IPv4 or IPv6-only address.');
+            throw new InvalidArgumentException('QUIC udp_pktinfo requires a unicast IPv4 or IPv6 address.');
         }
         Http3::validateTlsOptions($ssl);
         $options = $server->quicOptions;
@@ -306,7 +318,7 @@ final class QuicListener
         }
         $options['max_half_open_connections'] = $halfOpen;
         foreach (array_keys($options) as $key) {
-            if ($key !== 'alpn' && $key !== 'max_half_open_connections' && !isset($limits[$key]) && !isset($pathLimits[$key]) && $key !== 'pmtu_socket' && $key !== 'udp_error_queue' && $key !== 'worker_broker' && $key !== 'udp_pktinfo') {
+            if ($key !== 'alpn' && $key !== 'max_half_open_connections' && !isset($limits[$key]) && !isset($pathLimits[$key]) && $key !== 'pmtu_socket' && $key !== 'udp_error_queue' && $key !== 'worker_broker' && $key !== 'udp_pktinfo' && $key !== 'udp_dual_stack') {
                 throw new InvalidArgumentException("Unknown QUIC option {$key}.");
             }
         }

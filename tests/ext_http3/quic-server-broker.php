@@ -14,13 +14,14 @@ $key = getenv('LOCALZET_QUIC_TEST_KEY') ?: $argv[2];
 $ready = getenv('LOCALZET_QUIC_TEST_READY') ?: $argv[3];
 $trace = getenv('LOCALZET_QUIC_TEST_TRACE') ?: $argv[4];
 $wildcard = getenv('LOCALZET_QUIC_BROKER_WILDCARD') ?: '0';
-$host = $wildcard === '6' ? '[::]' : ($wildcard === '1' ? '0.0.0.0' : '127.0.0.1');
+$host = in_array($wildcard, ['6', 'dual'], true) ? '[::]' : ($wildcard === '1' ? '0.0.0.0' : '127.0.0.1');
 $server = new Server("quic://{$host}:0", [
     'ssl' => ['local_cert' => $certificate, 'local_pk' => $key],
     'quic' => [
         'alpn' => 'localzet-php-test/1',
         'worker_broker' => 1,
         'udp_pktinfo' => $wildcard === '0' ? 0 : 1,
+        'udp_dual_stack' => $wildcard === 'dual' ? 1 : 0,
         'pmtu_socket' => 1,
         'udp_error_queue' => 1,
         'allow_rebinding' => 1,

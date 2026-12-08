@@ -721,10 +721,12 @@ class Server
             QuicListener::options($this, $this->sslOptions());
             if (($this->quicOptions['udp_pktinfo'] ?? 0) === 1
                 && str_starts_with((string)parse_url($this->getSocketName(), PHP_URL_HOST), '[')) {
-                if (array_key_exists('ipv6_v6only', $socketOptions) && !$socketOptions['ipv6_v6only']) {
-                    throw new RuntimeException('QUIC udp_pktinfo requires IPv6-only sockets.');
+                // Без явного opt-in сохраняем прежний IPv6-only listener.
+                $v6Only = ($this->quicOptions['udp_dual_stack'] ?? 0) !== 1;
+                if (array_key_exists('ipv6_v6only', $socketOptions) && (bool)$socketOptions['ipv6_v6only'] !== $v6Only) {
+                    throw new RuntimeException('QUIC ipv6_v6only conflicts with udp_dual_stack.');
                 }
-                stream_context_set_option($this->socketContext, 'socket', 'ipv6_v6only', true);
+                stream_context_set_option($this->socketContext, 'socket', 'ipv6_v6only', $v6Only);
             }
             return;
         }
@@ -2007,6 +2009,7 @@ class Server
                     'pmtu_socket' => $server->quicOptions['pmtu_socket'] ?? 0,
                     'udp_error_queue' => $server->quicOptions['udp_error_queue'] ?? 0,
                     'udp_pktinfo' => $server->quicOptions['udp_pktinfo'] ?? 0,
+                    'udp_dual_stack' => $server->quicOptions['udp_dual_stack'] ?? 0,
                 ],
             ];
         }
@@ -2183,7 +2186,8 @@ class Server
                     || $ids !== $pool['slots']
                     || ($transferBroker['pmtu_socket'] ?? null) !== ($server->quicOptions['pmtu_socket'] ?? 0)
                     || ($transferBroker['udp_error_queue'] ?? null) !== ($server->quicOptions['udp_error_queue'] ?? 0)
-                    || ($transferBroker['udp_pktinfo'] ?? 0) !== ($server->quicOptions['udp_pktinfo'] ?? 0)) {
+                    || ($transferBroker['udp_pktinfo'] ?? 0) !== ($server->quicOptions['udp_pktinfo'] ?? 0)
+                    || ($transferBroker['udp_dual_stack'] ?? 0) !== ($server->quicOptions['udp_dual_stack'] ?? 0)) {
                     $topologyMatches = false;
                     break;
                 }

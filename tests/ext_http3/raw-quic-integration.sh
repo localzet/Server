@@ -44,7 +44,7 @@ fi
 kill -0 "$PID"
 
 if [[ "${LOCALZET_QUIC_SERVER_LISTENER:-0}" == "1" ]]; then
-    if [[ "${LOCALZET_QUIC_WILDCARD:-0}" == "1" ]]; then
+    if [[ "${LOCALZET_QUIC_WILDCARD:-0}" == "1" || "${LOCALZET_QUIC_WILDCARD:-0}" == "dual" ]]; then
         BOUND="$(cat "$DIR/ready")"
         python3 tests/ext_http3/quic-rebinding.py "127.0.0.2:${BOUND##*:}" "$DIR/trace" --ip
     elif [[ "${LOCALZET_QUIC_WILDCARD:-0}" == "0" ]]; then

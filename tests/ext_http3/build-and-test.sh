@@ -68,6 +68,8 @@ docker run --rm \
     LOCALZET_QUIC_PHP_API=1 LOCALZET_QUIC_SERVER_LISTENER=1 LOCALZET_QUIC_WILDCARD=1 bash tests/ext_http3/raw-quic-integration.sh /workspace/ext/http3/modules/localzet_http3.so
     if php -r '\''$s=@stream_socket_server("udp://[::1]:0",$e,$m,STREAM_SERVER_BIND);exit(is_resource($s)?0:1);'\''; then
       LOCALZET_QUIC_BROKER_WILDCARD=6 bash tests/ext_http3/quic-server-broker-integration.sh /workspace/ext/http3/modules/localzet_http3.so
+      LOCALZET_QUIC_BROKER_WILDCARD=dual bash tests/ext_http3/quic-server-broker-integration.sh /workspace/ext/http3/modules/localzet_http3.so
+      LOCALZET_QUIC_PHP_API=1 LOCALZET_QUIC_SERVER_LISTENER=1 LOCALZET_QUIC_WILDCARD=dual bash tests/ext_http3/raw-quic-integration.sh /workspace/ext/http3/modules/localzet_http3.so
       LOCALZET_QUIC_PHP_API=1 LOCALZET_QUIC_SERVER_LISTENER=1 LOCALZET_QUIC_WILDCARD=6 bash tests/ext_http3/raw-quic-integration.sh /workspace/ext/http3/modules/localzet_http3.so
     fi
   '

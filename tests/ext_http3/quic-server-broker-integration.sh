@@ -41,7 +41,7 @@ read -r SECOND ADDRESS2 < <(cat "$DIR/ready.1"; echo)
 python3 tests/ext_http3/quic-ipc-client.py "$ADDRESS" "$DIR/trace"
 if [[ "${LOCALZET_QUIC_BROKER_WILDCARD:-0}" != "6" ]]; then
     MIGRATION_ADDRESS="$ADDRESS"
-    if [[ "${LOCALZET_QUIC_BROKER_WILDCARD:-0}" == "1" ]]; then
+    if [[ "${LOCALZET_QUIC_BROKER_WILDCARD:-0}" == "1" || "${LOCALZET_QUIC_BROKER_WILDCARD:-0}" == "dual" ]]; then
         MIGRATION_ADDRESS="127.0.0.2:${ADDRESS##*:}"
     fi
     python3 tests/ext_http3/quic-rebinding.py "$MIGRATION_ADDRESS" "$DIR/trace" --ip
