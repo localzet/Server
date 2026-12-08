@@ -2487,7 +2487,8 @@ PHP_METHOD(QuicEndpoint, sendDatagram)
     vec.base = (uint8_t *)ZSTR_VAL(data);
     vec.len = ZSTR_LEN(data);
     n = ngtcp2_conn_writev_datagram(connection->quic, &path, &pi, packet, sizeof(packet),
-        &accepted, NGTCP2_WRITE_DATAGRAM_FLAG_NONE, 0, &vec, 1, h3_now_ns());
+        &accepted, NGTCP2_WRITE_DATAGRAM_FLAG_NONE, 0,
+        vec.len ? &vec : NULL, vec.len ? 1 : 0, h3_now_ns());
     if (n == NGTCP2_ERR_INVALID_STATE || n == NGTCP2_ERR_INVALID_ARGUMENT) RETURN_FALSE;
     if (n < 0 || atomic_load(&h3_random_failed)) {
         h3_close_connection(endpoint, connection, "datagram_write_error");
