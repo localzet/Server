@@ -2166,13 +2166,23 @@ class Server
                 $pool = $transferBroker['pool'] ?? [];
                 $ids = array_column($oldServers[$index]['workers'] ?? [], 'logical_id');
                 sort($ids);
-                if (($pool['count'] ?? null) !== $server->count
+                $key = base64_decode((string)($pool['key'] ?? ''), true);
+                if ($server->count < 2 || $server->count > 64
+                    || $key === false || strlen($key) !== 32
+                    || !method_exists(\Localzet\Server\Native\QuicEndpoint::class, 'markBrokerSocketCloseOnExec')
+                    || ($pool['count'] ?? null) !== $server->count
                     || ($pool['slots'] ?? null) !== range(0, $server->count - 1)
                     || $ids !== $pool['slots']
                     || ($transferBroker['pmtu_socket'] ?? null) !== ($server->quicOptions['pmtu_socket'] ?? 0)
                     || ($transferBroker['udp_error_queue'] ?? null) !== ($server->quicOptions['udp_error_queue'] ?? 0)) {
                     $topologyMatches = false;
                     break;
+                }
+                foreach ($pool['slots'] as $slot) {
+                    if (!is_resource($resources["quic:{$index}:{$slot}"] ?? null)) {
+                        $topologyMatches = false;
+                        break 2;
+                    }
                 }
             }
         }
