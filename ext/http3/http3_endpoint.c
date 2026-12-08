@@ -2900,6 +2900,83 @@ static int quic_udp_fd(zval *resource, int *fd, int *family)
     return 0;
 }
 
+#ifdef __linux__
+/* IPV6_V6ONLY — свойство сокета, не адреса очередной датаграммы. */
+static int quic_udp_dual_stack(int fd, int family)
+{
+    int only;
+    socklen_t len = sizeof(only);
+    if (family != AF_INET6) return 0;
+    if (getsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &only, &len) != 0) {
+        zend_throw_exception(spl_ce_RuntimeException, "Unable to determine UDP dual-stack mode.", 0);
+        return -1;
+    }
+    return !only;
+}
+
+/* Для dual-stack меняем обе IP политики; при ошибке восстанавливаем
+ * прежние значения, чтобы не оставить наполовину настроенный сокет. */
+static int quic_udp_set_policy(int fd, int family, int v4_option, int v6_option,
+                               int v4_value, int v6_value)
+{
+    int dual = quic_udp_dual_stack(fd, family);
+    int level = family == AF_INET ? IPPROTO_IP : IPPROTO_IPV6;
+    int option = family == AF_INET ? v4_option : v6_option;
+    int value = family == AF_INET ? v4_value : v6_value;
+    int old = 0, old4 = 0, actual = -1;
+    socklen_t len = sizeof(old);
+    if (dual < 0) return -1;
+    if (getsockopt(fd, level, option, &old, &len) != 0) return -1;
+    len = sizeof(old4);
+    if (dual && getsockopt(fd, IPPROTO_IP, v4_option, &old4, &len) != 0) return -1;
+    if (setsockopt(fd, level, option, &value, sizeof(value)) != 0) return -1;
+    len = sizeof(actual);
+    if (getsockopt(fd, level, option, &actual, &len) != 0 || actual != value) goto rollback;
+    if (dual) {
+        if (setsockopt(fd, IPPROTO_IP, v4_option, &v4_value, sizeof(v4_value)) != 0) goto rollback;
+        len = sizeof(actual);
+        if (getsockopt(fd, IPPROTO_IP, v4_option, &actual, &len) != 0 || actual != v4_value) {
+            (void)setsockopt(fd, IPPROTO_IP, v4_option, &old4, sizeof(old4));
+            goto rollback;
+        }
+    }
+    return 0;
+rollback:
+    (void)setsockopt(fd, level, option, &old, sizeof(old));
+    return -1;
+}
+
+/* Внутри QUIC/IPC IPv4 всегда AF_INET; mapped IPv6 существует только
+ * на границе системного вызова dual-stack socket. */
+static void quic_udp_unmap(struct sockaddr_storage *address)
+{
+    struct sockaddr_in6 *v6 = (struct sockaddr_in6 *)address;
+    if (address->ss_family == AF_INET6 && IN6_IS_ADDR_V4MAPPED(&v6->sin6_addr)) {
+        struct sockaddr_in v4;
+        memset(&v4, 0, sizeof(v4));
+        v4.sin_family = AF_INET;
+        v4.sin_port = v6->sin6_port;
+        memcpy(&v4.sin_addr, &v6->sin6_addr.s6_addr[12], sizeof(v4.sin_addr));
+        memset(address, 0, sizeof(*address));
+        memcpy(address, &v4, sizeof(v4));
+    }
+}
+
+static void quic_udp_map(struct sockaddr_storage *address)
+{
+    struct sockaddr_in *v4 = (struct sockaddr_in *)address;
+    struct sockaddr_in6 v6;
+    memset(&v6, 0, sizeof(v6));
+    v6.sin6_family = AF_INET6;
+    v6.sin6_port = v4->sin_port;
+    v6.sin6_addr.s6_addr[10] = 0xff;
+    v6.sin6_addr.s6_addr[11] = 0xff;
+    memcpy(&v6.sin6_addr.s6_addr[12], &v4->sin_addr, sizeof(v4->sin_addr));
+    memset(address, 0, sizeof(*address));
+    memcpy(address, &v6, sizeof(v6));
+}
+#endif
+
 /* Linux PROBE: запрещаем локальную IP-фрагментацию, но оставляем
  * размер проб под управлением ngtcp2, а не кэша ICMP в ядре. */
 PHP_METHOD(QuicEndpoint, configurePmtuSocket)
@@ -2912,13 +2989,9 @@ PHP_METHOD(QuicEndpoint, configurePmtuSocket)
     if (quic_udp_fd(resource, &fd, &family) != 0) RETURN_THROWS();
 #if defined(__linux__) && defined(IP_MTU_DISCOVER) && defined(IP_PMTUDISC_PROBE) && defined(IPV6_MTU_DISCOVER) && defined(IPV6_PMTUDISC_PROBE)
     {
-        int level = family == AF_INET ? IPPROTO_IP : IPPROTO_IPV6;
-        int option = family == AF_INET ? IP_MTU_DISCOVER : IPV6_MTU_DISCOVER;
-        int value = family == AF_INET ? IP_PMTUDISC_PROBE : IPV6_PMTUDISC_PROBE;
-        int actual = -1;
-        socklen_t len = sizeof(actual);
-        if (setsockopt(fd, level, option, &value, sizeof(value)) != 0
-            || getsockopt(fd, level, option, &actual, &len) != 0 || actual != value) {
+        if (quic_udp_set_policy(fd, family, IP_MTU_DISCOVER, IPV6_MTU_DISCOVER,
+                                IP_PMTUDISC_PROBE, IPV6_PMTUDISC_PROBE) != 0) {
+            if (EG(exception)) RETURN_THROWS();
             zend_throw_exception(spl_ce_RuntimeException, "Unable to enable UDP PMTU probe socket policy.", 0);
             RETURN_THROWS();
         }
@@ -3011,11 +3084,11 @@ PHP_METHOD(QuicEndpoint, sendUdpPacket)
 }
 
 /* PKTINFO даёт фактический адрес назначения UDP на wildcard listener.
- * Пока поддерживаем только IPv4 и IPv6-only unicast без zone/scope ID.
- * Dual-stack mapped IPv4 требует отдельной нормализации пути. */
+ * IPv4 и IPv6 unicast без zone/scope ID; dual-stack [::] нормализует
+ * mapped IPv4 до AF_INET при чтении и обратно только для sendmsg. */
 #if defined(__linux__) && defined(IP_PKTINFO) && defined(IPV6_RECVPKTINFO) && defined(IPV6_PKTINFO)
 static int quic_pktinfo_bound(zval *resource, int *fd, int *family,
-                              struct sockaddr_storage *bound)
+                              struct sockaddr_storage *bound, int *dual)
 {
     socklen_t len = sizeof(*bound);
     if (quic_udp_fd(resource, fd, family) != 0) return -1;
@@ -3024,13 +3097,11 @@ static int quic_pktinfo_bound(zval *resource, int *fd, int *family,
         zend_throw_exception(spl_ce_RuntimeException, "Unable to determine bound UDP address.", 0);
         return -1;
     }
-    if (*family == AF_INET6) {
-        int only = 0;
-        socklen_t size = sizeof(only);
-        if (getsockopt(*fd, IPPROTO_IPV6, IPV6_V6ONLY, &only, &size) != 0 || !only) {
-            zend_throw_exception(spl_ce_LogicException, "UDP PKTINFO requires an IPv6-only socket.", 0);
-            return -1;
-        }
+    *dual = quic_udp_dual_stack(*fd, *family);
+    if (*dual < 0) return -1;
+    if (*family == AF_INET6 && IN6_IS_ADDR_V4MAPPED(&((struct sockaddr_in6 *)bound)->sin6_addr)) {
+        zend_throw_exception(spl_ce_LogicException, "UDP PKTINFO does not support mapped IPv4 binds.", 0);
+        return -1;
     }
     if ((*family == AF_INET ? ((struct sockaddr_in *)bound)->sin_port :
          ((struct sockaddr_in6 *)bound)->sin6_port) == 0) {
@@ -3056,9 +3127,15 @@ static int quic_pktinfo_concrete(const struct sockaddr_storage *address)
 }
 
 static int quic_pktinfo_source_allowed(const struct sockaddr_storage *bound,
-                                      const struct sockaddr_storage *source)
+                                      const struct sockaddr_storage *source, int dual)
 {
-    if (bound->ss_family != source->ss_family || !quic_pktinfo_concrete(source)) return 0;
+    if (!quic_pktinfo_concrete(source)) return 0;
+    if (dual && bound->ss_family == AF_INET6 && source->ss_family == AF_INET) {
+        const struct sockaddr_in6 *b = (const struct sockaddr_in6 *)bound;
+        return IN6_IS_ADDR_UNSPECIFIED(&b->sin6_addr) && b->sin6_scope_id == 0
+            && b->sin6_port == ((const struct sockaddr_in *)source)->sin_port;
+    }
+    if (bound->ss_family != source->ss_family) return 0;
     if (bound->ss_family == AF_INET) {
         const struct sockaddr_in *b = (const struct sockaddr_in *)bound;
         const struct sockaddr_in *s = (const struct sockaddr_in *)source;
@@ -3086,13 +3163,10 @@ PHP_METHOD(QuicEndpoint, configureUdpPacketInfo)
 #if defined(__linux__) && defined(IP_PKTINFO) && defined(IPV6_RECVPKTINFO) && defined(IPV6_PKTINFO)
     {
         struct sockaddr_storage bound;
-        int fd, family, level, option, value = enabled ? 1 : 0, actual = -1;
-        socklen_t len = sizeof(actual);
-        if (quic_pktinfo_bound(resource, &fd, &family, &bound) != 0) RETURN_THROWS();
-        level = family == AF_INET ? IPPROTO_IP : IPPROTO_IPV6;
-        option = family == AF_INET ? IP_PKTINFO : IPV6_RECVPKTINFO;
-        if (setsockopt(fd, level, option, &value, sizeof(value)) != 0
-            || getsockopt(fd, level, option, &actual, &len) != 0 || actual != value) {
+        int fd, family, dual, value = enabled ? 1 : 0;
+        if (quic_pktinfo_bound(resource, &fd, &family, &bound, &dual) != 0) RETURN_THROWS();
+        if (quic_udp_set_policy(fd, family, IP_PKTINFO, IPV6_RECVPKTINFO, value, value) != 0) {
+            if (EG(exception)) RETURN_THROWS();
             zend_throw_exception(spl_ce_RuntimeException, "Unable to configure UDP packet info.", 0);
             RETURN_THROWS();
         }
@@ -3122,10 +3196,10 @@ PHP_METHOD(QuicEndpoint, receiveUdpPacketInfo)
         uint8_t packet[H3_MAX_DATAGRAM_BYTES];
         char address[INET6_ADDRSTRLEN + 10], local_address[INET6_ADDRSTRLEN + 10];
         size_t address_len, local_len;
-        int fd, family, found = 0;
+        int fd, family, dual, packet_family, found = 0;
         unsigned int ifindex = 0;
         ssize_t n;
-        if (quic_pktinfo_bound(resource, &fd, &family, &bound) != 0) RETURN_THROWS();
+        if (quic_pktinfo_bound(resource, &fd, &family, &bound, &dual) != 0) RETURN_THROWS();
         memset(&remote, 0, sizeof(remote));
         memset(&local, 0, sizeof(local));
         memset(&msg, 0, sizeof(msg));
@@ -3147,9 +3221,12 @@ PHP_METHOD(QuicEndpoint, receiveUdpPacketInfo)
             RETURN_THROWS();
         }
         if ((msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) || (size_t)n > sizeof(packet)
-            || remote.ss_family != family || !quic_pktinfo_concrete(&remote)) RETURN_NULL();
+            || remote.ss_family != family) RETURN_NULL();
+        if (dual) quic_udp_unmap(&remote);
+        if (!quic_pktinfo_concrete(&remote)) RETURN_NULL();
+        packet_family = remote.ss_family;
         for (cmsg = CMSG_FIRSTHDR(&msg); cmsg != NULL; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
-            if (family == AF_INET && cmsg->cmsg_level == IPPROTO_IP && cmsg->cmsg_type == IP_PKTINFO
+            if (packet_family == AF_INET && cmsg->cmsg_level == IPPROTO_IP && cmsg->cmsg_type == IP_PKTINFO
                 && cmsg->cmsg_len >= CMSG_LEN(sizeof(struct in_pktinfo))) {
                 struct in_pktinfo info;
                 struct sockaddr_in *v4 = (struct sockaddr_in *)&local;
@@ -3157,12 +3234,13 @@ PHP_METHOD(QuicEndpoint, receiveUdpPacketInfo)
                 /* Broadcast destination отличается от локального unicast source. */
                 if (found || info.ipi_ifindex <= 0 || info.ipi_addr.s_addr != info.ipi_spec_dst.s_addr) RETURN_NULL();
                 v4->sin_family = AF_INET;
-                v4->sin_port = ((struct sockaddr_in *)&bound)->sin_port;
+                v4->sin_port = family == AF_INET ? ((struct sockaddr_in *)&bound)->sin_port
+                    : ((struct sockaddr_in6 *)&bound)->sin6_port;
                 /* ipi_addr — destination из IP header, не адрес интерфейса. */
                 v4->sin_addr = info.ipi_addr;
                 ifindex = (unsigned int)info.ipi_ifindex;
                 found = 1;
-            } else if (family == AF_INET6 && cmsg->cmsg_level == IPPROTO_IPV6
+            } else if (packet_family == AF_INET6 && cmsg->cmsg_level == IPPROTO_IPV6
                 && cmsg->cmsg_type == IPV6_PKTINFO && cmsg->cmsg_len >= CMSG_LEN(sizeof(struct in6_pktinfo))) {
                 struct in6_pktinfo info;
                 struct sockaddr_in6 *v6 = (struct sockaddr_in6 *)&local;
@@ -3175,7 +3253,7 @@ PHP_METHOD(QuicEndpoint, receiveUdpPacketInfo)
                 found = 1;
             }
         }
-        if (!found || ifindex > INT_MAX || !quic_pktinfo_source_allowed(&bound, &local)) RETURN_NULL();
+        if (!found || ifindex > INT_MAX || !quic_pktinfo_source_allowed(&bound, &local, dual)) RETURN_NULL();
         address_len = h3_format_address(&remote, address, sizeof(address));
         local_len = h3_format_address(&local, local_address, sizeof(local_address));
         if (!address_len || !local_len) RETURN_NULL();
@@ -3219,16 +3297,21 @@ PHP_METHOD(QuicEndpoint, sendUdpPacketFrom)
             struct cmsghdr alignment;
             unsigned char bytes[256];
         } control;
-        int fd, family;
+        int fd, family, dual, packet_family;
         ssize_t sent;
-        if (quic_pktinfo_bound(resource, &fd, &family, &bound) != 0) RETURN_THROWS();
+        if (quic_pktinfo_bound(resource, &fd, &family, &bound, &dual) != 0) RETURN_THROWS();
         if (ifindex < 0 || ifindex > INT_MAX || ZSTR_LEN(data) > H3_MAX_DATAGRAM_BYTES
             || h3_parse_address(ZSTR_VAL(address), ZSTR_LEN(address), &remote, &remote_len) != 0
             || h3_parse_address(ZSTR_VAL(local_text), ZSTR_LEN(local_text), &local, &local_len) != 0
-            || remote.ss_family != family || !quic_pktinfo_concrete(&remote)
-            || !quic_pktinfo_source_allowed(&bound, &local)) {
+            || remote.ss_family != local.ss_family || !quic_pktinfo_concrete(&remote)
+            || !quic_pktinfo_source_allowed(&bound, &local, dual)) {
             zend_value_error("Invalid UDP packet, source, destination or interface index.");
             RETURN_THROWS();
+        }
+        packet_family = remote.ss_family;
+        if (dual && packet_family == AF_INET) {
+            quic_udp_map(&remote);
+            remote_len = sizeof(struct sockaddr_in6);
         }
         memset(&msg, 0, sizeof(msg));
         memset(&control, 0, sizeof(control));
@@ -3239,7 +3322,7 @@ PHP_METHOD(QuicEndpoint, sendUdpPacketFrom)
         msg.msg_iov = &iov;
         msg.msg_iovlen = 1;
         msg.msg_control = control.bytes;
-        if (family == AF_INET) {
+        if (packet_family == AF_INET) {
             struct in_pktinfo info;
             msg.msg_controllen = CMSG_SPACE(sizeof(info));
             cmsg = CMSG_FIRSTHDR(&msg);
@@ -3297,12 +3380,9 @@ PHP_METHOD(QuicEndpoint, configureUdpErrorQueue)
     if (quic_udp_fd(resource, &fd, &family) != 0) RETURN_THROWS();
 #if defined(__linux__) && defined(IP_RECVERR) && defined(IPV6_RECVERR)
     {
-        int level = family == AF_INET ? IPPROTO_IP : IPPROTO_IPV6;
-        int option = family == AF_INET ? IP_RECVERR : IPV6_RECVERR;
-        int value = enabled ? 1 : 0, actual = -1;
-        socklen_t len = sizeof(actual);
-        if (setsockopt(fd, level, option, &value, sizeof(value)) != 0
-            || getsockopt(fd, level, option, &actual, &len) != 0 || actual != value) {
+        int value = enabled ? 1 : 0;
+        if (quic_udp_set_policy(fd, family, IP_RECVERR, IPV6_RECVERR, value, value) != 0) {
+            if (EG(exception)) RETURN_THROWS();
             zend_throw_exception(spl_ce_RuntimeException, "Unable to configure UDP error queue.", 0);
             RETURN_THROWS();
         }
@@ -3385,6 +3465,7 @@ PHP_METHOD(QuicEndpoint, pollUdpErrors)
                 || (error.ee_origin == SO_EE_ORIGIN_ICMP6 && error.ee_type == ICMP6_PACKET_TOO_BIG
                     && error.ee_code == 0);
         }
+        quic_udp_unmap(&remote);
         address_len = h3_format_address(&remote, address, sizeof(address));
         array_init(&item);
         if (address_len) add_assoc_stringl(&item, "address", address, address_len);
