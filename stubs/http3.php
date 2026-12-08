@@ -108,6 +108,11 @@ final class QuicEndpoint
     {
     }
 
+    /** Возвращает кредит за фактически прочитанные байты в manual режиме. */
+    public function consumeStream(int $connectionId, int $streamId, int $bytes): void
+    {
+    }
+
     public function beginDrain(): void
     {
     }

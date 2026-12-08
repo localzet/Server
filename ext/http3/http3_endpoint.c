@@ -113,6 +113,14 @@ typedef struct _h3_event {
     size_t credit_bytes;
 } h3_event;
 
+/* Учёт переданного приложению кредита живёт дольше native stream:
+ * приложение может дочитать uni-поток уже после stream_close. */
+typedef struct _quic_receive_credit {
+    struct _quic_receive_credit *next;
+    int64_t stream_id;
+    size_t bytes;
+} quic_receive_credit;
+
 struct _h3_connection {
     h3_connection *next;
     struct _h3_endpoint *endpoint;
@@ -134,6 +142,8 @@ struct _h3_connection {
     size_t buffered_bytes;
     size_t streams_seen;
     size_t raw_pending_bytes;
+    size_t raw_delivered_bytes;
+    quic_receive_credit *raw_receive_credits;
     zend_bool raw_credit_changed;
     h3_stream *streams;
     uint64_t created_at_ns;
@@ -169,6 +179,7 @@ typedef struct _h3_endpoint {
     zend_bool draining;
     zend_bool raw_mode;
     size_t streaming_receive;
+    size_t manual_receive_credit;
     zend_string *raw_alpn;
     zend_object std;
 } h3_endpoint;
@@ -1565,6 +1576,13 @@ static zend_object *h3_endpoint_create_object(zend_class_entry *ce)
 static void h3_connection_destroy(h3_connection *connection)
 {
     h3_stream *stream = connection->streams;
+    quic_receive_credit *credit = connection->raw_receive_credits;
+    while (credit != NULL) {
+        quic_receive_credit *next = credit->next;
+        efree(credit);
+        credit = next;
+    }
+    connection->endpoint->total_buffered_bytes -= connection->raw_delivered_bytes;
     if (connection->buffered_bytes <= connection->endpoint->total_buffered_bytes)
         connection->endpoint->total_buffered_bytes -= connection->buffered_bytes;
     /* Сначала уничтожаем движки, которые могут удерживать указатели на буферы. */
@@ -1677,6 +1695,12 @@ ZEND_END_ARG_INFO()
 ZEND_BEGIN_ARG_INFO_EX(arginfo_quic_open, 0, 0, 1)
     ZEND_ARG_TYPE_INFO(0, connectionId, IS_LONG, 0)
     ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, bidirectional, _IS_BOOL, 0, "true")
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_quic_consume, 0, 0, 3)
+    ZEND_ARG_TYPE_INFO(0, connectionId, IS_LONG, 0)
+    ZEND_ARG_TYPE_INFO(0, streamId, IS_LONG, 0)
+    ZEND_ARG_TYPE_INFO(0, bytes, IS_LONG, 0)
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_quic_cancel, 0, 0, 2)
@@ -1812,6 +1836,35 @@ PHP_METHOD(Http3Endpoint, receive)
     RETURN_NULL();
 }
 
+/* Возвращаем кредит только за байты, уже доставленные в приложение.
+ * Для закрытого/отменённого потока остаётся лишь кредит соединения. */
+static void quic_return_receive_credit(h3_connection *connection, int64_t stream_id, size_t bytes)
+{
+    h3_stream *stream = h3_stream_find(connection, stream_id);
+    connection->raw_pending_bytes -= bytes;
+    ngtcp2_conn_extend_max_offset(connection->quic, bytes);
+    if (stream != NULL && !stream->raw_read_cancelled
+        && ngtcp2_conn_extend_max_stream_offset(connection->quic, stream_id, bytes) != 0)
+        connection->closing = 1;
+    connection->raw_credit_changed = 1;
+}
+
+static void quic_record_delivered_credit(h3_connection *connection, int64_t stream_id, size_t bytes)
+{
+    quic_receive_credit *credit = connection->raw_receive_credits;
+    while (credit != NULL && credit->stream_id != stream_id) credit = credit->next;
+    if (credit == NULL) {
+        credit = ecalloc(1, sizeof(*credit));
+        credit->stream_id = stream_id;
+        credit->next = connection->raw_receive_credits;
+        connection->raw_receive_credits = credit;
+    }
+    credit->bytes += bytes;
+    connection->raw_delivered_bytes += bytes;
+    /* Payload по-прежнему учитывается в общем бюджете до consumeStream(). */
+    connection->endpoint->total_buffered_bytes += bytes;
+}
+
 PHP_METHOD(Http3Endpoint, pollEvents)
 {
     h3_endpoint *endpoint = Z_H3_ENDPOINT_P(ZEND_THIS);
@@ -1828,16 +1881,10 @@ PHP_METHOD(Http3Endpoint, pollEvents)
             while (connection != NULL && connection->id != event->credit_connection_id)
                 connection = connection->next;
             if (connection != NULL) {
-                /* Извлечение события передаёт владение байтами приложению.
-                 * Закрытый stream не нуждается в новом stream credit. */
-                connection->raw_pending_bytes -= event->credit_bytes;
-                ngtcp2_conn_extend_max_offset(connection->quic, event->credit_bytes);
-                h3_stream *stream = h3_stream_find(connection, event->credit_stream_id);
-                if (stream != NULL && !stream->raw_read_cancelled
-                    && ngtcp2_conn_extend_max_stream_offset(connection->quic,
-                        event->credit_stream_id, event->credit_bytes) != 0)
-                    connection->closing = 1;
-                connection->raw_credit_changed = 1;
+                if (endpoint->manual_receive_credit)
+                    quic_record_delivered_credit(connection, event->credit_stream_id, event->credit_bytes);
+                else
+                    quic_return_receive_credit(connection, event->credit_stream_id, event->credit_bytes);
             }
         }
         add_next_index_zval(return_value, &event->value);
@@ -2231,6 +2278,59 @@ PHP_METHOD(QuicEndpoint, openStream)
     RETURN_LONG((zend_long)stream_id);
 }
 
+/* Явное подтверждение чтения. Нельзя вернуть больше выданного кредита
+ * или использовать один и тот же кредит повторно. */
+PHP_METHOD(QuicEndpoint, consumeStream)
+{
+    zend_long connection_id, stream_id, bytes;
+    h3_endpoint *endpoint = Z_H3_ENDPOINT_P(ZEND_THIS);
+    h3_connection *connection;
+    quic_receive_credit **link, *credit;
+    ZEND_PARSE_PARAMETERS_START(3, 3)
+        Z_PARAM_LONG(connection_id)
+        Z_PARAM_LONG(stream_id)
+        Z_PARAM_LONG(bytes)
+    ZEND_PARSE_PARAMETERS_END();
+    if (!endpoint->manual_receive_credit) {
+        zend_throw_exception(spl_ce_LogicException, "Manual QUIC receive credit is disabled.", 0);
+        RETURN_THROWS();
+    }
+    if (connection_id <= 0 || stream_id < 0 || (stream_id & 3) == 3 || bytes < 0) {
+        zend_value_error("Invalid QUIC receive credit.");
+        RETURN_THROWS();
+    }
+    connection = endpoint->connections;
+    while (connection != NULL && connection->id != (uint64_t)connection_id) connection = connection->next;
+    if (connection == NULL || connection->closing) {
+        zend_throw_exception(spl_ce_LogicException, "QUIC connection is unavailable.", 0);
+        RETURN_THROWS();
+    }
+    if (bytes == 0) RETURN_NULL();
+    link = &connection->raw_receive_credits;
+    while (*link != NULL && (*link)->stream_id != stream_id) link = &(*link)->next;
+    credit = *link;
+    if (credit == NULL || (uint64_t)bytes > credit->bytes) {
+        zend_value_error("Cannot consume more QUIC bytes than delivered.");
+        RETURN_THROWS();
+    }
+    credit->bytes -= (size_t)bytes;
+    connection->raw_delivered_bytes -= (size_t)bytes;
+    endpoint->total_buffered_bytes -= (size_t)bytes;
+    if (credit->bytes == 0) {
+        *link = credit->next;
+        efree(credit);
+    }
+    quic_return_receive_credit(connection, stream_id, (size_t)bytes);
+    connection->raw_credit_changed = 0;
+    if (!connection->closing) h3_emit_packets(connection);
+    if (connection->closing) {
+        h3_close_connection(endpoint, connection, "stream_credit_error");
+        zend_throw_exception(spl_ce_RuntimeException, "QUIC receive credit error closed the connection.", 0);
+        RETURN_THROWS();
+    }
+    RETURN_NULL();
+}
+
 /* Проверяем направление и режим до выделения памяти под новый блок. */
 static h3_stream *quic_get_incremental_writer(h3_endpoint *endpoint, zend_long connection_id,
                                               zend_long stream_id, h3_connection **result)
@@ -2458,6 +2558,12 @@ PHP_METHOD(Http3Endpoint, __construct)
     if (endpoint->raw_mode) {
         if (!h3_read_limit(options, "streaming_receive", sizeof("streaming_receive") - 1,
                            &endpoint->streaming_receive, 0, 0, 1)) goto failed;
+        if (!h3_read_limit(options, "manual_receive_credit", sizeof("manual_receive_credit") - 1,
+                           &endpoint->manual_receive_credit, 0, 0, 1)) goto failed;
+        if (endpoint->manual_receive_credit && !endpoint->streaming_receive) {
+            zend_value_error("Manual QUIC receive credit requires streaming_receive.");
+            goto failed;
+        }
         if (!h3_read_string(options, "alpn", sizeof("alpn") - 1, &raw_alpn, 1)) goto failed;
         if (ZSTR_LEN(raw_alpn) > 255 || zend_string_equals_literal(raw_alpn, "h3")
             || (ZSTR_LEN(raw_alpn) >= 3 && memcmp(ZSTR_VAL(raw_alpn), "h3-", 3) == 0)) {
@@ -2585,6 +2691,7 @@ static const zend_function_entry quic_endpoint_methods[] = {
     PHP_ME(QuicEndpoint, finishStream, arginfo_quic_finish, ZEND_ACC_PUBLIC)
     PHP_ME(QuicEndpoint, resetStream, arginfo_quic_cancel, ZEND_ACC_PUBLIC)
     PHP_ME(QuicEndpoint, stopReceiving, arginfo_quic_cancel, ZEND_ACC_PUBLIC)
+    PHP_ME(QuicEndpoint, consumeStream, arginfo_quic_consume, ZEND_ACC_PUBLIC)
     PHP_FE_END
 };
 
