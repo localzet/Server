@@ -125,6 +125,9 @@ function verifyClient(string $remote, string $caFile, string $name, string $alpn
                     if ($success || $connected) {
                         throw new RuntimeException('Verified client closed before echo: ' . json_encode($event));
                     }
+                    if ($endpoint->getRoutingStats() !== ['connections' => 0, 'active_cids' => 0, 'initial_aliases' => 0]) {
+                        throw new RuntimeException('Rejected TLS handshake leaked routing entries.');
+                    }
                     return;
                 } elseif ($event['type'] === 'datagram_lost') {
                     if ($event['datagram_id'] === 1) {

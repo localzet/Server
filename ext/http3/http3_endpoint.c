@@ -199,6 +199,7 @@ typedef struct _h3_endpoint {
     h3_event *event_tail;
     uint8_t reset_secret[32];
     uint8_t retry_secret[32];
+    uint8_t routing_secret[32];
     uint64_t next_connection_id;
     zend_bool initialized;
     zend_bool draining;
@@ -1060,7 +1061,7 @@ static int h3_initial_route_key(h3_endpoint *endpoint, const struct sockaddr_sto
     memcpy(input, remote, sizeof(*remote));
     input[sizeof(*remote)] = (uint8_t)cid_len;
     memcpy(input + sizeof(*remote) + 1, cid, cid_len);
-    return gnutls_hmac_fast(GNUTLS_MAC_SHA256, endpoint->retry_secret, sizeof(endpoint->retry_secret),
+    return gnutls_hmac_fast(GNUTLS_MAC_SHA256, endpoint->routing_secret, sizeof(endpoint->routing_secret),
                             input, sizeof(*remote) + 1 + cid_len, key);
 }
 
@@ -1985,6 +1986,7 @@ static void h3_endpoint_free_object(zend_object *obj)
     if (endpoint->raw_alpn != NULL) zend_string_release(endpoint->raw_alpn);
     memset(endpoint->reset_secret, 0, sizeof(endpoint->reset_secret));
     memset(endpoint->retry_secret, 0, sizeof(endpoint->retry_secret));
+    memset(endpoint->routing_secret, 0, sizeof(endpoint->routing_secret));
     zend_object_std_dtor(&endpoint->std);
 }
 
@@ -2491,16 +2493,14 @@ PHP_METHOD(Http3Endpoint, closeConnection)
 {
     zend_long connection_id;
     h3_endpoint *endpoint = Z_H3_ENDPOINT_P(ZEND_THIS);
-    h3_connection **link;
+    h3_connection *connection;
     ZEND_PARSE_PARAMETERS_START(1, 1)
         Z_PARAM_LONG(connection_id)
     ZEND_PARSE_PARAMETERS_END();
-    for (link = &endpoint->connections; *link != NULL; link = &(*link)->next) {
-        h3_connection *connection = *link;
-        if (connection->id == (uint64_t)connection_id) {
-            h3_close_connection(endpoint, connection, "local_close");
-            RETURN_NULL();
-        }
+    connection = h3_find_id(endpoint, (uint64_t)connection_id);
+    if (connection != NULL) {
+        h3_close_connection(endpoint, connection, "local_close");
+        RETURN_NULL();
     }
     zend_value_error("Unknown HTTP/3 connection id.");
     RETURN_THROWS();
@@ -3623,6 +3623,11 @@ PHP_METHOD(Http3Endpoint, __construct)
     }
     if (gnutls_rnd(GNUTLS_RND_RANDOM, endpoint->retry_secret, sizeof(endpoint->retry_secret)) != 0) {
         zend_throw_exception(spl_ce_RuntimeException, "Unable to initialize HTTP/3 retry-token secret.", 0);
+        goto failed;
+    }
+
+    if (!client_mode && gnutls_rnd(GNUTLS_RND_RANDOM, endpoint->routing_secret, sizeof(endpoint->routing_secret)) != 0) {
+        zend_throw_exception(spl_ce_RuntimeException, "Unable to initialize QUIC routing secret.", 0);
         goto failed;
     }
 
