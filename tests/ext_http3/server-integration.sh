@@ -15,6 +15,7 @@ TEST_DIR="$(mktemp -d "${TMPDIR:-/tmp}/localzet-http3.XXXXXX")"
 SERVER_PID=''
 PROXY_PID=''
 SLOW_CURL_PID=''
+STALLED_CURL_PID=''
 cleanup() {
     local result=$?
     php_with_extensions tests/ext_http3/live_server.php stop >/dev/null 2>&1 || true
@@ -30,7 +31,14 @@ cleanup() {
         kill "$SLOW_CURL_PID" >/dev/null 2>&1 || true
         wait "$SLOW_CURL_PID" >/dev/null 2>&1 || true
     fi
+    if [[ -n "$STALLED_CURL_PID" ]] && kill -0 "$STALLED_CURL_PID" >/dev/null 2>&1; then
+        kill "$STALLED_CURL_PID" >/dev/null 2>&1 || true
+        wait "$STALLED_CURL_PID" >/dev/null 2>&1 || true
+    fi
     if [[ "$result" -ne 0 ]]; then
+        [[ ! -f "$TEST_DIR/drain-curl.log" ]] || cat "$TEST_DIR/drain-curl.log" >&2
+        [[ ! -f "$TEST_DIR/stalled-curl.log" ]] || cat "$TEST_DIR/stalled-curl.log" >&2
+        [[ ! -f "$TEST_DIR/drain-response.body" ]] || wc -c "$TEST_DIR/drain-response.body" >&2
         [[ ! -f "$TEST_DIR/drain-accepted.log" ]] || cat "$TEST_DIR/drain-accepted.log" >&2
         [[ ! -f "$TEST_DIR/worker-exits.log" ]] || cat "$TEST_DIR/worker-exits.log" >&2
         [[ ! -f "$TEST_DIR/server-output.log" ]] || cat "$TEST_DIR/server-output.log" >&2
@@ -66,6 +74,7 @@ export LOCALZET_TEST_HTTP3_NEGATIVE_FILE="$TEST_DIR/rejected-responses.log"
 export LOCALZET_TEST_HTTP3_HANDSHAKE_FILE="$TEST_DIR/handshakes.log"
 export LOCALZET_TEST_HTTP3_AUTHORITY_FILE="$TEST_DIR/invalid-authorities.log"
 export LOCALZET_TEST_HTTP3_DRAIN_FILE="$TEST_DIR/drain-accepted.log"
+export LOCALZET_TEST_HTTP3_STALLED_FILE="$TEST_DIR/drain-stalled.log"
 export LOCALZET_TEST_HTTP3_EXIT_FILE="$TEST_DIR/worker-exits.log"
 php -r '$k=openssl_pkey_new(["private_key_type"=>OPENSSL_KEYTYPE_RSA,"private_key_bits"=>2048]); $r=openssl_csr_new(["commonName"=>"localhost"],$k); $c=openssl_csr_sign($r,null,$k,1); if(!$k||!$r||!$c||!openssl_x509_export_to_file($c,$argv[1])||!openssl_pkey_export_to_file($k,$argv[2])){fwrite(STDERR,"Unable to create temporary TLS certificate.\n");exit(1);}' "$TEST_DIR/server.pem" "$TEST_DIR/server.key"
 export LOCALZET_TEST_HTTP3_CERT="$TEST_DIR/server.pem"
@@ -270,6 +279,18 @@ RESULT="$(curl --http3-only --insecure --connect-timeout 5 --max-time 12 --silen
 grep -Fqx 'CORRUPTED_FIRST_CLIENT_DATAGRAM' "$TEST_DIR/udp-proxy-corrupt.log" || { echo 'UDP corruption proxy did not corrupt the first datagram.' >&2; exit 1; }
 echo 'HTTP3_CORRUPTED_INITIAL_RECOVERED=ok'
 
+# Одновременно проверяем нормальное завершение медленного запроса и общий deadline.
+curl --http3-only --insecure --connect-timeout 2 --max-time 12 \
+    --fail --silent --show-error --output /dev/null \
+    "https://127.0.0.1:$PORT/drain-stalled" >"$TEST_DIR/stalled-curl.log" 2>&1 &
+STALLED_CURL_PID=$!
+for _ in $(seq 1 100); do
+    [[ -s "$LOCALZET_TEST_HTTP3_STALLED_FILE" ]] && break
+    kill -0 "$STALLED_CURL_PID" >/dev/null 2>&1 || { cat "$TEST_DIR/stalled-curl.log" >&2; exit 1; }
+    sleep 0.02
+done
+[[ -s "$LOCALZET_TEST_HTTP3_STALLED_FILE" ]] || { echo 'Stalled request was not accepted.' >&2; exit 1; }
+
 # SIGTERM приходит после принятия запроса, но до постановки ответа в QUIC.
 curl --http3-only --insecure --connect-timeout 2 --max-time 12 --limit-rate 512K \
     --fail --silent --show-error --output "$TEST_DIR/drain-response.body" \
@@ -281,6 +302,7 @@ for _ in $(seq 1 100); do
     sleep 0.02
 done
 [[ -s "$LOCALZET_TEST_HTTP3_DRAIN_FILE" ]] || { echo 'Drain request was not accepted.' >&2; exit 1; }
+DRAIN_STARTED=$SECONDS
 kill -TERM "$(cat "$LOCALZET_TEST_HTTP3_PID_FILE")"
 sleep 0.25
 if curl --http3-only --insecure --connect-timeout 1 --max-time 2 --fail --silent \
@@ -291,8 +313,17 @@ fi
 wait "$SLOW_CURL_PID" || { cat "$TEST_DIR/drain-curl.log" >&2; exit 1; }
 SLOW_CURL_PID=''
 php -r 'if(file_get_contents($argv[1]) !== str_repeat("d", 1024*1024))exit(1);' "$TEST_DIR/drain-response.body"
+# Незавершённый запрос удерживает worker до deadline, но не бесконечно.
+kill -0 "$SERVER_PID" || { echo 'Supervisor exited before the stalled request deadline.' >&2; exit 1; }
 wait "$SERVER_PID"
 SERVER_PID=''
+[[ "$((SECONDS - DRAIN_STARTED))" -le 10 ]] || { echo 'Graceful shutdown exceeded its configured deadline.' >&2; exit 1; }
+if wait "$STALLED_CURL_PID"; then
+    echo 'Stalled request unexpectedly completed successfully.' >&2
+    exit 1
+fi
+STALLED_CURL_PID=''
+echo 'HTTP3_GRACEFUL_DEADLINE_BOUNDED=ok'
 grep -Fqx 'response=1;stopping=1' "$LOCALZET_TEST_HTTP3_DRAIN_FILE"
 [[ "$(wc -l <"$LOCALZET_TEST_HTTP3_EXIT_FILE")" -eq 3 ]]
 [[ "$(sort -u "$LOCALZET_TEST_HTTP3_EXIT_FILE")" == 'clean' ]]

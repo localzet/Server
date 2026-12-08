@@ -54,6 +54,11 @@ $handleRequest = static function (HttpRequestInterface $request, \localzet\Serve
         || ($request->getProtocolVersion() === '3') !== ($connection instanceof Http3Connection)) {
         throw new RuntimeException('Request connection registry mismatch.');
     }
+    if ($request->getPath() === '/drain-stalled') {
+        // Намеренно оставляем один принятый запрос без ответа до общего deadline.
+        file_put_contents((string)getenv('LOCALZET_TEST_HTTP3_STALLED_FILE'), "accepted\n");
+        return;
+    }
     if ($request->getPath() === '/drain-response') {
         // Ответ сознательно откладывается до начала остановки worker-а.
         \localzet\Timer::delay(1.0, static function () use ($request, $connection): void {

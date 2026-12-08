@@ -1151,14 +1151,19 @@ class Server
     /** Schedule final shutdown after active connections drain or the deadline passes. */
     private static function scheduleGracefulStopTimeout(int $code): void
     {
-        // Let active send buffers drain, but never wait indefinitely.
-        $deadline = microtime(true) + self::$stopTimeout;
+        // Монотонный срок не зависит от коррекции системных часов. В дочернем
+        // процессе оставляем небольшой резерв для уборки до SIGKILL от master.
+        $timeout = max(0.0, (float)self::$stopTimeout);
+        if (self::$activeWorkerServerId !== null) {
+            $timeout -= min(0.25, $timeout / 10);
+        }
+        $deadline = hrtime(true) / 1e9 + $timeout;
         Timer::add(0.05, static function () use ($deadline, $code): void {
             if (!self::hasOpenConnections()) {
                 self::finalizeProcessStop($code);
                 return;
             }
-            if (microtime(true) >= $deadline) {
+            if (hrtime(true) / 1e9 >= $deadline) {
                 self::destroyOpenConnections();
                 self::finalizeProcessStop($code);
             }

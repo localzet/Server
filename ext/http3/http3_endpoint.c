@@ -1465,10 +1465,14 @@ PHP_METHOD(Http3Endpoint, receive)
         h3_discard_connection(endpoint, connection);
         RETURN_NULL();
     }
-    if (rv != 0 && rv != NGTCP2_ERR_DISCARD_PKT) {
-        if (rv == NGTCP2_ERR_DRAINING || ngtcp2_err_is_fatal(rv)) {
+    if (rv == NGTCP2_ERR_DRAINING) {
+        /* Peer уже закрыл QUIC. Не посылаем встречный CONNECTION_CLOSE. */
+        h3_event_enqueue(endpoint, "closed", connection, "peer_close");
+        h3_discard_connection(endpoint, connection);
+        RETURN_NULL();
+    }
+    if (rv != 0 && rv != NGTCP2_ERR_DISCARD_PKT && ngtcp2_err_is_fatal(rv)) {
         connection->closing = 1;
-        }
     }
     h3_emit_packets(connection);
     if (atomic_load(&h3_random_failed)) {
@@ -1478,9 +1482,6 @@ PHP_METHOD(Http3Endpoint, receive)
     }
     if (connection->closing) {
         h3_close_connection(endpoint, connection, "protocol_or_output_error");
-    } else if (endpoint->draining && connection->http != NULL
-               && nghttp3_conn_is_drained(connection->http)) {
-        h3_close_connection(endpoint, connection, "graceful_drain");
     }
     RETURN_NULL();
 }
@@ -1534,8 +1535,10 @@ PHP_METHOD(Http3Endpoint, drainOutput)
     }
 }
 
-/* Один окончательный GOAWAY фиксирует границу принятых запросов.
- * Существующие потоки остаются открыты до подтверждения их завершения. */
+/* GOAWAY фиксирует границу принятых запросов. Даже после ACK всех потоков
+ * клиент может ещё читать данные из своего буфера. Не отправляем
+ * CONNECTION_CLOSE по одному лишь признаку nghttp3_conn_is_drained:
+ * ждём закрытия со стороны клиента или общего срока остановки worker-а. */
 PHP_METHOD(Http3Endpoint, beginDrain)
 {
     h3_endpoint *endpoint = Z_H3_ENDPOINT_P(ZEND_THIS);
@@ -1554,8 +1557,8 @@ PHP_METHOD(Http3Endpoint, beginDrain)
             continue;
         }
         h3_emit_packets(connection);
-        if (connection->closing || nghttp3_conn_is_drained(connection->http))
-            h3_close_connection(endpoint, connection, "graceful_drain");
+        if (connection->closing)
+            h3_close_connection(endpoint, connection, "goaway_output_error");
     }
 }
 
@@ -1600,12 +1603,7 @@ PHP_METHOD(Http3Endpoint, handleTimeout)
             h3_connection_destroy(connection);
         } else {
             h3_emit_packets(connection);
-            if (endpoint->draining && connection->http != NULL
-                && nghttp3_conn_is_drained(connection->http)) {
-                h3_close_connection(endpoint, connection, "graceful_drain");
-            } else {
-                link = &connection->next;
-            }
+            link = &connection->next;
         }
     }
 }
