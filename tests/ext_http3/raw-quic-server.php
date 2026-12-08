@@ -161,6 +161,26 @@ while (hrtime(true) < $deadline) {
             'length' => strlen($event['data']),
             'sha256' => hash('sha256', $event['data']),
         ]) . "\n", FILE_APPEND);
+        // На удалённом uni-потоке запись и RESET_STREAM недопустимы.
+        if (!$event['bidirectional']) {
+            $cid = $event['connection_id'];
+            $sid = $event['stream_id'];
+            if ($endpoint->getWritableBytes($cid, $sid) !== 0) {
+                throw new RuntimeException('Receive-only stream reports writable capacity.');
+            }
+            foreach ([
+                static fn () => $endpoint->submitStream($cid, $sid, 'invalid'),
+                static fn () => $endpoint->writeStream($cid, $sid, 'invalid'),
+                static fn () => $endpoint->finishStream($cid, $sid),
+                static fn () => $endpoint->resetStream($cid, $sid, 1),
+            ] as $invalidWrite) {
+                try {
+                    $invalidWrite();
+                    throw new RuntimeException('Receive-only stream accepted a write operation.');
+                } catch (ValueError) {
+                }
+            }
+        }
         if ($event['bidirectional'] && ($event['stream_id'] & 1) === 0) {
             $endpoint->submitStream($event['connection_id'], $event['stream_id'], $event['data']);
         }
@@ -169,6 +189,12 @@ while (hrtime(true) < $deadline) {
             $uni = $endpoint->openStream($event['connection_id'], false);
             if ($bidi === null || $uni === null || ($bidi & 3) !== 1 || ($uni & 3) !== 3) {
                 throw new RuntimeException('Unexpected server stream IDs or flow control.');
+            }
+            // Локальный uni-поток запрещает STOP_SENDING на своём приёме.
+            try {
+                $endpoint->stopReceiving($event['connection_id'], $uni, 1);
+                throw new RuntimeException('Send-only stream accepted STOP_SENDING.');
+            } catch (ValueError) {
             }
             $endpoint->submitStream($event['connection_id'], $bidi, "server-bidi\x00");
             $endpoint->submitStream($event['connection_id'], $uni, "server-uni\x00");
