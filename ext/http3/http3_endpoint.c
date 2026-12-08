@@ -2898,12 +2898,8 @@ static void quic_send_datagram(INTERNAL_FUNCTION_PARAMETERS, zend_long connectio
     /* Не вызываем encoder, если готовый UDP пакет не поместится в очередь. */
     path_size = ngtcp2_conn_get_path_max_tx_udp_payload_size(connection->quic);
     if (path_size > endpoint->max_output_bytes - endpoint->output_bytes) RETURN_FALSE;
-    memset(&path, 0, sizeof(path));
+    ngtcp2_path_storage_zero(&path);
     memset(&pi, 0, sizeof(pi));
-    path.local.addr = (struct sockaddr *)&connection->local;
-    path.local.addrlen = connection->local_len;
-    path.remote.addr = (struct sockaddr *)&connection->remote;
-    path.remote.addrlen = connection->remote_len;
     vec.base = (uint8_t *)ZSTR_VAL(data);
     vec.len = ZSTR_LEN(data);
     n = ngtcp2_conn_writev_datagram(connection->quic, &path.path, &pi, packet, sizeof(packet),
