@@ -102,19 +102,16 @@ if (in_array($mode, ['alpn', 'alpn-h2', 'alpn-h2-wss'], true)) {
 }
 
 stream_set_timeout($socket, 2);
-if ($mode === 'health') {
-    fclose($socket);
-    echo "TRUSTED_TLS_HANDSHAKE=ok\n";
-    exit(0);
-}
-
+// Health-check должен дождаться ответа приложения: клиентский TLS handshake
+// может завершиться раньше, чем сервер вызовет и зафиксирует onConnect.
 if (in_array($mode, ['alpn-h2', 'alpn-h2-wss'], true)) {
     fclose($socket);
     echo "HTTP1_LISTENER_DID_NOT_NEGOTIATE_H2=" . ($mode === 'alpn-h2-wss' ? 'wss' : 'https') . "\n";
     exit(0);
 }
 
-$request = "GET /mtls HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+$path = $mode === 'health' ? '/health' : '/mtls';
+$request = "GET {$path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
 $ioWarnings = [];
 set_error_handler(static function (int $severity, string $message) use (&$ioWarnings): bool {
     $ioWarnings[] = $message;
@@ -148,9 +145,9 @@ if (!str_starts_with((string)$response, 'HTTP/1.1 200')) {
 
 [, $body] = explode("\r\n\r\n", $response, 2);
 $payload = json_decode($body, true, 512, JSON_THROW_ON_ERROR);
-if (($payload['path'] ?? null) !== '/mtls') {
+if (($payload['path'] ?? null) !== $path) {
     fwrite(STDERR, "Trusted mTLS response body did not match.\n");
     exit(1);
 }
 
-echo "TRUSTED_CLIENT_MTLS=ok\n";
+echo $mode === 'health' ? "TRUSTED_TLS_HANDSHAKE=ok\n" : "TRUSTED_CLIENT_MTLS=ok\n";
