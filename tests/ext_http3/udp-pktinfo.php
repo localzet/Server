@@ -233,16 +233,20 @@ try {
         }
         $record = $records[0] ?? null;
         $v6 = $host === '[::1]';
-        pktinfoCheck($record !== null && $record['address'] === $deadAddress
+        pktinfoCheck(
+            $record !== null && $record['address'] === $deadAddress
             && $record['origin'] === ($v6 ? 3 : 2) && $record['type'] === ($v6 ? 1 : 3)
             && $record['code'] === ($v6 ? 4 : 3) && !$record['packet_too_big'],
-            'Dual-stack error queue lost family/address: ' . json_encode($records));
+            'Dual-stack error queue lost family/address: ' . json_encode($records)
+        );
         $client = $clients[$host];
         pktinfoCheck(QuicEndpoint::sendUdpPacket($client, $source, 'live') === 4, 'UDP recovery input failed.');
         pktinfoReadable($dual);
         $packet = QuicEndpoint::receiveUdpPacketInfo($dual);
-        pktinfoCheck($packet !== null && $packet['local_address'] === $source && $packet['datagram'] === 'live',
-            'PKTINFO did not recover after ICMP.');
+        pktinfoCheck(
+            $packet !== null && $packet['local_address'] === $source && $packet['datagram'] === 'live',
+            'PKTINFO did not recover after ICMP.'
+        );
     }
     QuicEndpoint::configureUdpErrorQueue($dual, false);
     echo "QUIC_UDP_DUAL_STACK_ICMP=ok\n";
