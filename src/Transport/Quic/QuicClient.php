@@ -49,6 +49,7 @@ final class QuicClient
     private readonly bool $pmtuSocket;
     private readonly bool $udpErrorQueue;
     private readonly bool $migrationEnabled;
+    private readonly bool $scoped;
     /** @var array<string,resource> */
     private array $sockets = [];
     /** @var array<string,QuicUdpErrorMonitor> */
@@ -91,25 +92,26 @@ final class QuicClient
         private readonly EventInterface $loop,
         private readonly float $handshakeTimeout = 10.0,
     ) {
-        // Не запускаем блокирующее разрешение DNS внутри event loop.
-        if (!preg_match('/^(?:\[([0-9a-fA-F:.]+)\]|([0-9.]+)):([0-9]{1,5})$/D', $remoteAddress, $parts)) {
-            throw new InvalidArgumentException('QUIC client requires a numeric IP and port.');
+        // Числовой endpoint: DNS и имена интерфейсов внутри loop не разрешаем.
+        $remote = QuicAddress::parse($remoteAddress);
+        $scope = $options['client_ipv6_scope'] ?? 0;
+        if (!is_int($scope) || ($scope !== 0 && $scope !== 1)
+            || ($scope === 1) !== ($remote->scopeId !== 0)) {
+            throw new InvalidArgumentException('Scoped QUIC requires client_ipv6_scope=1 and a numeric link-local destination.');
         }
-        $host = $parts[1] !== '' ? $parts[1] : $parts[2];
-        $packed = filter_var($host, FILTER_VALIDATE_IP) !== false ? inet_pton($host) : false;
-        $port = (int)$parts[3];
-        if ($packed === false || $port < 1 || $port > 65535
-            || $packed === str_repeat("\0", strlen($packed)) || $packed === inet_pton('::ffff:0.0.0.0')
+        $this->scoped = $scope === 1;
+        if ($remote->packed === str_repeat("\0", strlen($remote->packed))
+            || $remote->packed === inet_pton('::ffff:0.0.0.0')
             || !is_finite($handshakeTimeout) || $handshakeTimeout <= 0) {
             throw new InvalidArgumentException('Invalid QUIC client address or handshake timeout.');
         }
-        $ip = inet_ntop($packed);
-        if ($ip === false) {
-            throw new InvalidArgumentException('Invalid QUIC client IP address.');
+        if ($this->scoped && (PHP_OS_FAMILY !== 'Linux'
+            || !method_exists(QuicEndpoint::class, 'connectScopedUdpSocket'))) {
+            throw new LogicException('Native scoped QUIC client is unavailable.');
         }
-        $this->remoteAddress = (strlen($packed) === 16 ? '[' . $ip . ']' : $ip) . ':' . $port;
+        $this->remoteAddress = (string)$remote;
         $allowed = ['alpn', 'ca_file', 'max_streams', 'max_body_bytes', 'max_buffer_bytes', 'idle_timeout_ms', 'max_output_bytes', 'max_datagram_frame_size',
-            'max_tx_udp_payload_size', 'max_datagram_payload_size', 'pmtud', 'pmtu_socket', 'udp_error_queue', 'client_migration'];
+            'max_tx_udp_payload_size', 'max_datagram_payload_size', 'pmtud', 'pmtu_socket', 'udp_error_queue', 'client_migration', 'client_ipv6_scope'];
         foreach (array_keys($options) as $key) {
             if (!in_array($key, $allowed, true)) {
                 throw new InvalidArgumentException("Unknown QUIC client option {$key}.");
@@ -140,6 +142,9 @@ final class QuicClient
             throw new InvalidArgumentException('Invalid QUIC client_migration option.');
         }
         $this->migrationEnabled = $migration === 1;
+        if ($this->scoped && $this->migrationEnabled) {
+            throw new InvalidArgumentException('Scoped QUIC client requires a fixed local path.');
+        }
         if ($this->migrationEnabled && !method_exists(QuicEndpoint::class, 'migrateLocalAddress')) {
             throw new LogicException('Native QUIC client migration is unavailable.');
         }
@@ -169,7 +174,7 @@ final class QuicClient
                     $this->bytesWritten += $bytes;
                 },
                 $this->fail(...),
-                sender: $this->udpErrorQueue
+                sender: ($this->udpErrorQueue || $this->scoped)
                     ? static fn ($socket, string $address, string $data) => QuicEndpoint::sendUdpPacket($socket, $address, $data, true)
                     : ($this->pmtuSocket ? QuicEndpoint::sendUdpPacket(...) : null),
                 onDropped: function (int $bytes): void {
@@ -250,8 +255,14 @@ final class QuicClient
     /** @return array{string,resource} */
     private function openPath(?string $bind = null): array
     {
-        $context = stream_context_create($bind === null ? [] : ['socket' => ['bindto' => $bind]]);
-        $socket = @stream_socket_client('udp://' . $this->remoteAddress, $errno, $error, 0, STREAM_CLIENT_CONNECT, $context);
+        if ($this->scoped) {
+            // PHP создаёт descriptor, native connect сохраняет scope при getsockname.
+            $context = stream_context_create(['socket' => ['ipv6_v6only' => true]]);
+            $socket = @stream_socket_server('udp://[::]:0', $errno, $error, STREAM_SERVER_BIND, $context);
+        } else {
+            $context = stream_context_create($bind === null ? [] : ['socket' => ['bindto' => $bind]]);
+            $socket = @stream_socket_client('udp://' . $this->remoteAddress, $errno, $error, 0, STREAM_CLIENT_CONNECT, $context);
+        }
         if (!is_resource($socket)) {
             throw new RuntimeException('Unable to open QUIC UDP socket: ' . $error, $errno);
         }
@@ -260,7 +271,8 @@ final class QuicClient
             if ($this->pmtuSocket) {
                 QuicEndpoint::configurePmtuSocket($socket);
             }
-            $local = stream_socket_get_name($socket, false);
+            $local = $this->scoped ? QuicEndpoint::connectScopedUdpSocket($socket, $this->remoteAddress)
+                : stream_socket_get_name($socket, false);
             if (!is_string($local) || $local === '' || isset($this->sockets[$local])) {
                 throw new RuntimeException('Unable to determine distinct local QUIC address.');
             }
@@ -359,7 +371,7 @@ final class QuicClient
                 if (!is_resource($socket)) {
                     break;
                 }
-                $packet = $this->udpErrorQueue ? QuicEndpoint::receiveUdpPacket($socket) : DatagramSocketIo::receive($socket);
+                $packet = ($this->udpErrorQueue || $this->scoped) ? QuicEndpoint::receiveUdpPacket($socket) : DatagramSocketIo::receive($socket);
                 if ($packet === null) {
                     break;
                 }

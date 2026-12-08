@@ -39,6 +39,7 @@ for WORKERS in 1 2; do
     done
     read -r FIRST ADDRESS < <(cat "$LOCALZET_QUIC_TEST_READY.0"; echo)
     python3 tests/ext_http3/quic-scoped-client.py "$ADDRESS" "$LOCALZET_QUIC_TEST_TRACE" "$LOCALZET_QUIC_TEST_READY" "$PID" "$WORKERS"
+    php tests/ext_http3/async-quic-scoped-client.php "$ADDRESS" "$DIR/cert.pem"
     kill -TERM "$PID"
     for _ in $(seq 1 200); do
         if ! kill -0 "$PID" 2>/dev/null; then break; fi

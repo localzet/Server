@@ -108,6 +108,11 @@ final class QuicEndpoint
     {
     }
 
+    /** @param resource $socket */
+    public static function connectScopedUdpSocket($socket, string $address): string
+    {
+    }
+
     /** @param resource $socket @return array{address:string,datagram:string}|null */
     public static function receiveUdpPacket($socket): ?array
     {

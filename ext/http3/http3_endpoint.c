@@ -212,6 +212,7 @@ typedef struct _h3_endpoint {
     size_t allow_rebinding;
     size_t allow_ip_migration;
     size_t client_migration;
+    size_t client_ipv6_scope;
     size_t local_address_metadata;
     zend_bool local_is_server;
     size_t streaming_receive;
@@ -2253,6 +2254,11 @@ ZEND_BEGIN_ARG_INFO_EX(arginfo_quic_udp_socket, 0, 0, 1)
     ZEND_ARG_INFO(0, socket)
 ZEND_END_ARG_INFO()
 
+ZEND_BEGIN_ARG_INFO_EX(arginfo_quic_udp_connect_scoped, 0, 0, 2)
+    ZEND_ARG_INFO(0, socket)
+    ZEND_ARG_TYPE_INFO(0, address, IS_STRING, 0)
+ZEND_END_ARG_INFO()
+
 ZEND_BEGIN_ARG_INFO_EX(arginfo_quic_udp_pktinfo_receive, 0, 0, 1)
     ZEND_ARG_INFO(0, socket)
     ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, allowScoped, _IS_BOOL, 0, "false")
@@ -2329,8 +2335,11 @@ PHP_METHOD(QuicEndpoint, connect)
         || inet_pton(AF_INET6, ZSTR_VAL(server_name), ip) == 1
         || h3_parse_address(ZSTR_VAL(remote_text), ZSTR_LEN(remote_text), &remote, &remote_len) != 0
         || h3_parse_address(ZSTR_VAL(local_text), ZSTR_LEN(local_text), &local, &local_len) != 0
-        || remote.ss_family != local.ss_family || quic_scope_id(&remote) || quic_scope_id(&local)) {
-        zend_value_error("QUIC client requires unscoped numeric socket addresses and a DNS server name.");
+        || remote.ss_family != local.ss_family
+        || (endpoint->client_ipv6_scope
+            ? (!quic_scope_id(&remote) || quic_scope_id(&remote) != quic_scope_id(&local))
+            : (quic_scope_id(&remote) || quic_scope_id(&local)))) {
+        zend_value_error("QUIC client requires numeric socket addresses, compatible scopes and a DNS server name.");
         RETURN_THROWS();
     }
     for (i = 0; i < ZSTR_LEN(server_name); i++) {
@@ -2395,11 +2404,13 @@ PHP_METHOD(Http3Endpoint, receive)
         zend_value_error("QUIC path scope IDs differ.");
         RETURN_THROWS();
     }
-    /* Scoped пути пока только в raw server с local metadata. Не разрешаем
-     * их legacy HTTP/3/client API, пока PHP transport не умеет scope. */
+    /* Scoped raw client работает только с фиксированным link-local путём.
+     * Legacy HTTP/3 и клиенты без явного opt-in остаются unscoped. */
     if ((quic_scope_id(&local) || quic_scope_id(&remote))
-        && (!endpoint->raw_mode || !endpoint->local_is_server || !endpoint->local_address_metadata)) {
-        zend_value_error("Scoped IPv6 paths require raw server local address metadata.");
+        && (!endpoint->raw_mode || (endpoint->local_is_server
+            ? !endpoint->local_address_metadata
+            : (!endpoint->client_ipv6_scope || !quic_scope_id(&local) || !quic_scope_id(&remote))))) {
+        zend_value_error("Scoped IPv6 paths require raw QUIC scoped mode.");
         RETURN_THROWS();
     }
     if (endpoint->local_address_metadata) {
@@ -2452,7 +2463,7 @@ PHP_METHOD(Http3Endpoint, receive)
             && connection->pending_local_len == local_len
             && memcmp(&connection->pending_local, &local, local_len) == 0
             && (((uint8_t)ZSTR_VAL(datagram)[0]) & 0x80) == 0)) {
-            if (!(endpoint->raw_mode && (endpoint->allow_rebinding || endpoint->client_migration || endpoint->local_address_metadata)))
+            if (!(endpoint->raw_mode && (endpoint->allow_rebinding || endpoint->client_migration || endpoint->local_address_metadata || endpoint->client_ipv6_scope)))
                 h3_close_connection(endpoint, connection, "local_path_changed");
             RETURN_NULL();
         }
@@ -3085,6 +3096,68 @@ static zend_bool quic_udp_path_error(int error)
 {
     return error == ECONNREFUSED || error == EHOSTUNREACH || error == ENETUNREACH
         || error == ENETDOWN || error == EMSGSIZE;
+}
+
+/* PHP stream_socket_get_name не гарантирует сохранение sin6_scope_id.
+ * Настраиваем уже созданный IPv6 UDP descriptor напрямую, без DNS.
+ * Владение ресурсом остаётся у PHP; при ошибке вызывающий закрывает сокет. */
+PHP_METHOD(QuicEndpoint, connectScopedUdpSocket)
+{
+    zval *resource;
+    zend_string *remote_text;
+    ZEND_PARSE_PARAMETERS_START(2, 2)
+        Z_PARAM_RESOURCE(resource)
+        Z_PARAM_STR(remote_text)
+    ZEND_PARSE_PARAMETERS_END();
+#ifdef __linux__
+    {
+        struct sockaddr_storage remote, local, existing;
+        socklen_t remote_len, local_len = sizeof(local), existing_len = sizeof(existing);
+        int fd, family, only = 0;
+        socklen_t only_len = sizeof(only);
+        char address[INET6_ADDRSTRLEN + 21];
+        size_t address_len;
+        if (quic_udp_fd(resource, &fd, &family) != 0) RETURN_THROWS();
+        memset(&local, 0, sizeof(local));
+        if (family != AF_INET6
+            || getsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &only, &only_len) != 0 || !only
+            || getsockname(fd, (struct sockaddr *)&local, &local_len) != 0
+            || !IN6_IS_ADDR_UNSPECIFIED(&((struct sockaddr_in6 *)&local)->sin6_addr)
+            || ((struct sockaddr_in6 *)&local)->sin6_port == 0
+            || getpeername(fd, (struct sockaddr *)&existing, &existing_len) == 0 || errno != ENOTCONN) {
+            zend_throw_exception(spl_ce_LogicException, "Expected an unconnected IPv6-only wildcard UDP socket.", 0);
+            RETURN_THROWS();
+        }
+        if (h3_parse_address(ZSTR_VAL(remote_text), ZSTR_LEN(remote_text), &remote, &remote_len) != 0
+            || remote.ss_family != AF_INET6 || !quic_scope_id(&remote)) {
+            zend_value_error("Expected a numeric IPv6 link-local destination with scope.");
+            RETURN_THROWS();
+        }
+        if (connect(fd, (struct sockaddr *)&remote, remote_len) != 0) {
+            int error = errno;
+            zend_throw_exception_ex(spl_ce_RuntimeException, error, "Scoped UDP connect failed (errno %d).", error);
+            RETURN_THROWS();
+        }
+        memset(&local, 0, sizeof(local));
+        local_len = sizeof(local);
+        if (getsockname(fd, (struct sockaddr *)&local, &local_len) != 0
+            || local.ss_family != AF_INET6
+            || !IN6_IS_ADDR_LINKLOCAL(&((struct sockaddr_in6 *)&local)->sin6_addr)
+            || quic_scope_id(&local) != quic_scope_id(&remote)) {
+            zend_throw_exception(spl_ce_RuntimeException, "Kernel did not select a compatible scoped local address.", 0);
+            RETURN_THROWS();
+        }
+        address_len = h3_format_address(&local, address, sizeof(address));
+        if (!address_len) {
+            zend_throw_exception(spl_ce_RuntimeException, "Unable to format scoped local address.", 0);
+            RETURN_THROWS();
+        }
+        RETURN_STRINGL(address, address_len);
+    }
+#else
+    zend_throw_exception(spl_ce_RuntimeException, "Scoped UDP client is unavailable on this platform.", 0);
+    RETURN_THROWS();
+#endif
 }
 
 PHP_METHOD(QuicEndpoint, receiveUdpPacket)
@@ -4193,6 +4266,12 @@ PHP_METHOD(Http3Endpoint, __construct)
         }
         if (!h3_read_limit(options, "client_migration", sizeof("client_migration") - 1,
                            &endpoint->client_migration, 0, 0, 1)) goto failed;
+        if (!h3_read_limit(options, "client_ipv6_scope", sizeof("client_ipv6_scope") - 1,
+                           &endpoint->client_ipv6_scope, 0, 0, 1)) goto failed;
+        if (endpoint->client_ipv6_scope && (!client_mode || endpoint->client_migration)) {
+            zend_value_error("client_ipv6_scope requires fixed-path raw QUIC client mode.");
+            goto failed;
+        }
         if (!h3_read_limit(options, "local_address_metadata", sizeof("local_address_metadata") - 1,
                            &endpoint->local_address_metadata, 0, 0, 1)) goto failed;
         if (client_mode && endpoint->local_address_metadata) {
@@ -4402,6 +4481,7 @@ static const zend_function_entry quic_endpoint_methods[] = {
     PHP_ME(QuicEndpoint, configurePmtuSocket, arginfo_quic_udp_socket, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_ME(QuicEndpoint, markBrokerSocketCloseOnExec, arginfo_quic_udp_socket, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_ME(QuicEndpoint, sendUdpPacket, arginfo_quic_udp_send, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+    PHP_ME(QuicEndpoint, connectScopedUdpSocket, arginfo_quic_udp_connect_scoped, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_ME(QuicEndpoint, receiveUdpPacket, arginfo_quic_udp_socket, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_ME(QuicEndpoint, supportsUdpDualStack, arginfo_h3_none, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_ME(QuicEndpoint, configureUdpPacketInfo, arginfo_quic_udp_error_queue, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
