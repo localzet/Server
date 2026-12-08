@@ -37,3 +37,4 @@ php -d"extension=$EXTENSION" tests/ext_http3/native-path-mtu.php "$(cat "$DIR/re
 kill -0 "$PID"
 php -d"extension=$EXTENSION" tests/ext_http3/udp-pmtu-socket.php
 php -d"extension=$EXTENSION" tests/ext_http3/udp-error-queue.php
+php -d"extension=$EXTENSION" tests/ext_http3/native-client-migration.php "$(cat "$DIR/ready")" "$DIR/cert.pem"
