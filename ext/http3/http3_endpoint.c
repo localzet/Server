@@ -114,7 +114,7 @@ typedef struct _h3_output {
     uint64_t connection_id;
     char *address;
     size_t address_len;
-    char local_address[INET6_ADDRSTRLEN + 10];
+    char local_address[INET6_ADDRSTRLEN + 21];
     size_t local_address_len;
     uint8_t *datagram;
     size_t datagram_len;
@@ -159,7 +159,7 @@ struct _h3_connection {
     socklen_t local_len;
     struct sockaddr_storage pending_local;
     socklen_t pending_local_len;
-    char remote_text[INET6_ADDRSTRLEN + 10];
+    char remote_text[INET6_ADDRSTRLEN + 21];
     size_t output_bytes;
     size_t buffered_bytes;
     size_t streams_seen;
@@ -252,12 +252,13 @@ static uint64_t h3_now_ns(void)
 static int h3_parse_address(const char *text, size_t len, struct sockaddr_storage *out,
                             socklen_t *out_len)
 {
-    char host[INET6_ADDRSTRLEN + 1];
+    char host[INET6_ADDRSTRLEN + 12];
     const char *port_text;
+    uint32_t scope_id = 0;
     size_t host_len;
     unsigned long port;
     char *end = NULL;
-    if (len == 0 || len > INET6_ADDRSTRLEN + 8 || memchr(text, '\0', len) != NULL) return -1;
+    if (len == 0 || len > INET6_ADDRSTRLEN + 19 || memchr(text, '\0', len) != NULL) return -1;
     if (text[0] == '[') {
         const char *close = memchr(text, ']', len);
         if (close == NULL || (size_t)(close - text + 1) >= len || close[1] != ':') return -1;
@@ -276,11 +277,27 @@ static int h3_parse_address(const char *text, size_t len, struct sockaddr_storag
         port_text = colon + 1;
     }
     host[host_len] = '\0';
+    {
+        char *zone = strchr(host, '%');
+        if (zone != NULL) {
+            /* Числовой ifindex, без имён интерфейсов, знака и leading zero. */
+            if (text[0] != '[' || zone[1] < '1' || zone[1] > '9') return -1;
+            *zone++ = '\0';
+            for (; *zone; ++zone) {
+                unsigned int digit;
+                if (*zone < '0' || *zone > '9') return -1;
+                digit = (unsigned int)(*zone - '0');
+                if (scope_id > ((uint32_t)INT_MAX - digit) / 10) return -1;
+                scope_id = scope_id * 10 + digit;
+            }
+        }
+    }
     if (*port_text == '\0') return -1;
     port = strtoul(port_text, &end, 10);
     if (end == port_text || *end != '\0' || port == 0 || port > 65535) return -1;
     memset(out, 0, sizeof(*out));
     if (inet_pton(AF_INET, host, &((struct sockaddr_in *)out)->sin_addr) == 1) {
+        if (scope_id != 0) return -1;
         struct sockaddr_in *v4 = (struct sockaddr_in *)out;
         v4->sin_family = AF_INET;
         v4->sin_port = htons((uint16_t)port);
@@ -289,8 +306,11 @@ static int h3_parse_address(const char *text, size_t len, struct sockaddr_storag
     }
     if (inet_pton(AF_INET6, host, &((struct sockaddr_in6 *)out)->sin6_addr) == 1) {
         struct sockaddr_in6 *v6 = (struct sockaddr_in6 *)out;
+        /* Link-local всегда требует scope, global/loopback не имеют зоны. */
+        if (!!IN6_IS_ADDR_LINKLOCAL(&v6->sin6_addr) != (scope_id != 0)) return -1;
         v6->sin6_family = AF_INET6;
         v6->sin6_port = htons((uint16_t)port);
+        v6->sin6_scope_id = scope_id;
         *out_len = sizeof(*v6);
         return 0;
     }
@@ -308,9 +328,25 @@ static size_t h3_format_address(const struct sockaddr_storage *address, char *ou
     } else if (address->ss_family == AF_INET6) {
         const struct sockaddr_in6 *v6 = (const struct sockaddr_in6 *)address;
         if (inet_ntop(AF_INET6, &v6->sin6_addr, host, sizeof(host)) == NULL) return 0;
-        n = snprintf(out, cap, "[%s]:%u", host, (unsigned)ntohs(v6->sin6_port));
+        if (v6->sin6_scope_id)
+            n = snprintf(out, cap, "[%s%%%u]:%u", host, (unsigned)v6->sin6_scope_id,
+                         (unsigned)ntohs(v6->sin6_port));
+        else n = snprintf(out, cap, "[%s]:%u", host, (unsigned)ntohs(v6->sin6_port));
     } else return 0;
     return n > 0 && (size_t)n < cap ? (size_t)n : 0;
+}
+
+static uint32_t quic_scope_id(const struct sockaddr_storage *addr)
+{
+    return addr->ss_family == AF_INET6 ? ((const struct sockaddr_in6 *)addr)->sin6_scope_id : 0;
+}
+
+/* Два link-local конца одного пути должны принадлежать одной зоне.
+ * Global peer/source допустим, интерфейс в этом случае задаёт scoped конец. */
+static zend_bool quic_scopes_compatible(const struct sockaddr_storage *a, const struct sockaddr_storage *b)
+{
+    uint32_t sa = quic_scope_id(a), sb = quic_scope_id(b);
+    return !sa || !sb || sa == sb;
 }
 
 static ngtcp2_conn *h3_tls_get_conn(ngtcp2_crypto_conn_ref *ref)
@@ -328,7 +364,7 @@ static void h3_event_enqueue(h3_endpoint *endpoint, const char *type,
     add_assoc_long(&event->value, "connection_id", (zend_long)connection->id);
     add_assoc_string(&event->value, "remote_address", connection->remote_text);
     if (connection->endpoint->local_address_metadata) {
-        char local[INET6_ADDRSTRLEN + 10];
+        char local[INET6_ADDRSTRLEN + 21];
         size_t len = h3_format_address(&connection->local, local, sizeof(local));
         if (len) add_assoc_stringl(&event->value, "local_address", local, len);
     }
@@ -354,8 +390,8 @@ static int h3_output_enqueue_datagram(h3_endpoint *endpoint, uint64_t connection
     memcpy(output->datagram, data, len);
     output->datagram_len = len;
     output->connection_id = connection_id;
-    output->address = emalloc(INET6_ADDRSTRLEN + 10);
-    addr_len = h3_format_address(remote, output->address, INET6_ADDRSTRLEN + 10);
+    output->address = emalloc(INET6_ADDRSTRLEN + 21);
+    addr_len = h3_format_address(remote, output->address, INET6_ADDRSTRLEN + 21);
     if (addr_len == 0) {
         efree(output->address);
         efree(output->datagram);
@@ -378,7 +414,7 @@ static void h3_output_enqueue(h3_connection *connection, const ngtcp2_path *path
 {
     h3_endpoint *endpoint = connection->endpoint;
     struct sockaddr_storage remote, local;
-    char local_address[INET6_ADDRSTRLEN + 10];
+    char local_address[INET6_ADDRSTRLEN + 21];
     size_t local_address_len = 0;
     if (path->remote.addr == NULL || path->remote.addrlen > sizeof(remote)
         || path->remote.addrlen == 0) {
@@ -911,7 +947,7 @@ static int quic_path_validated(ngtcp2_conn *conn, uint32_t flags,
 {
     h3_connection *connection = (h3_connection *)user_data;
     struct sockaddr_storage remote;
-    char address[INET6_ADDRSTRLEN + 10];
+    char address[INET6_ADDRSTRLEN + 21];
     (void)conn; (void)flags; (void)old_path;
     if (!connection->endpoint->local_is_server) {
         h3_event *event;
@@ -944,6 +980,7 @@ static int quic_path_validated(ngtcp2_conn *conn, uint32_t flags,
     memset(&remote, 0, sizeof(remote));
     memcpy(&remote, path->remote.addr, path->remote.addrlen);
     if (remote.ss_family != connection->remote.ss_family
+        || quic_scope_id(&remote) != quic_scope_id(&connection->remote)
         || (!connection->endpoint->allow_ip_migration && !quic_same_ip(&connection->remote, &remote))
         || memcmp(&connection->remote, &remote, connection->remote_len) == 0
         || !h3_format_address(&remote, address, sizeof(address))) return 0;
@@ -1732,6 +1769,7 @@ static h3_connection *h3_find_connection(h3_endpoint *endpoint,
         if (same_remote || (endpoint->raw_mode && endpoint->local_is_server
             && endpoint->allow_rebinding && connection->connected && short_header
             && connection->remote.ss_family == remote->ss_family
+            && quic_scope_id(&connection->remote) == quic_scope_id(remote)
             && (endpoint->allow_ip_migration || quic_same_ip(&connection->remote, remote))))
             return connection;
     }
@@ -1775,11 +1813,29 @@ static void h3_discard_connection(h3_endpoint *endpoint, h3_connection *connecti
     }
 }
 
+/* ngtcp2 Retry token may not include sin6_scope_id in its address encoding.
+ * Для scoped paths дополнительно привязываем секрет к local tuple и remote scope.
+ * Для обычных адресов формат/секрет остаются прежними. */
+static int quic_retry_key(h3_endpoint *endpoint, const struct sockaddr_storage *remote,
+                          const struct sockaddr_storage *local, uint8_t key[32])
+{
+    if (!quic_scope_id(remote) && !quic_scope_id(local)) {
+        memcpy(key, endpoint->retry_secret, 32);
+        return 0;
+    }
+    uint8_t input[sizeof(*local) + 4];
+    uint32_t scope = htonl(quic_scope_id(remote));
+    memcpy(input, local, sizeof(*local));
+    memcpy(input + sizeof(*local), &scope, sizeof(scope));
+    return gnutls_hmac_fast(GNUTLS_MAC_SHA256, endpoint->retry_secret,
+                            sizeof(endpoint->retry_secret), input, sizeof(input), key);
+}
+
 static int h3_emit_retry(h3_endpoint *endpoint, const ngtcp2_pkt_hd *hd,
                          const struct sockaddr_storage *remote, socklen_t remote_len,
                          const struct sockaddr_storage *local, size_t received_len)
 {
-    uint8_t token[NGTCP2_CRYPTO_MAX_RETRY_TOKENLEN];
+    uint8_t token[NGTCP2_CRYPTO_MAX_RETRY_TOKENLEN], retry_key[32];
     uint8_t packet[NGTCP2_MAX_UDP_PAYLOAD_SIZE];
     ngtcp2_cid retry_scid;
     ngtcp2_ssize token_len;
@@ -1790,8 +1846,9 @@ static int h3_emit_retry(h3_endpoint *endpoint, const ngtcp2_pkt_hd *hd,
         atomic_store(&h3_random_failed, 1);
         return -1;
     }
-    token_len = ngtcp2_crypto_generate_retry_token(token, endpoint->retry_secret,
-        sizeof(endpoint->retry_secret), hd->version,
+    if (quic_retry_key(endpoint, remote, local, retry_key) != 0) return -1;
+    token_len = ngtcp2_crypto_generate_retry_token(token, retry_key,
+        sizeof(retry_key), hd->version,
         (const ngtcp2_sockaddr *)remote, remote_len, &retry_scid, &hd->dcid, h3_now_ns());
     if (token_len < 0) return -1;
     packet_len = ngtcp2_crypto_write_retry(packet, sizeof(packet), hd->version,
@@ -2329,6 +2386,17 @@ PHP_METHOD(Http3Endpoint, receive)
         zend_value_error("HTTP/3 datagram or endpoint address is invalid.");
         RETURN_THROWS();
     }
+    if (!quic_scopes_compatible(&local, &remote)) {
+        zend_value_error("QUIC path scope IDs differ.");
+        RETURN_THROWS();
+    }
+    /* Scoped пути пока только в raw server с local metadata. Не разрешаем
+     * их legacy HTTP/3/client API, пока PHP transport не умеет scope. */
+    if ((quic_scope_id(&local) || quic_scope_id(&remote))
+        && (!endpoint->raw_mode || !endpoint->local_is_server || !endpoint->local_address_metadata)) {
+        zend_value_error("Scoped IPv6 paths require raw server local address metadata.");
+        RETURN_THROWS();
+    }
     if (endpoint->local_address_metadata) {
         /* На wildcard listener передаётся конкретный destination, не bind IP. */
         if ((local.ss_family == AF_INET && (((struct sockaddr_in *)&local)->sin_addr.s_addr == INADDR_ANY
@@ -2336,8 +2404,7 @@ PHP_METHOD(Http3Endpoint, receive)
                 || IN_MULTICAST(ntohl(((struct sockaddr_in *)&local)->sin_addr.s_addr))))
             || (local.ss_family == AF_INET6 && (IN6_IS_ADDR_UNSPECIFIED(&((struct sockaddr_in6 *)&local)->sin6_addr)
                 || IN6_IS_ADDR_V4MAPPED(&((struct sockaddr_in6 *)&local)->sin6_addr)
-                || IN6_IS_ADDR_MULTICAST(&((struct sockaddr_in6 *)&local)->sin6_addr)
-                || IN6_IS_ADDR_LINKLOCAL(&((struct sockaddr_in6 *)&local)->sin6_addr)))) {
+                || IN6_IS_ADDR_MULTICAST(&((struct sockaddr_in6 *)&local)->sin6_addr)))) {
             zend_value_error("QUIC local path must be a concrete unicast address.");
             RETURN_THROWS();
         }
@@ -2360,8 +2427,10 @@ PHP_METHOD(Http3Endpoint, receive)
             || ZSTR_LEN(datagram) < H3_MIN_INITIAL_DATAGRAM_BYTES) RETURN_NULL();
         original_dcid = hd.dcid;
         if (hd.tokenlen != 0) {
-            if (ngtcp2_crypto_verify_retry_token(&original_dcid, hd.token, hd.tokenlen,
-                    endpoint->retry_secret, sizeof(endpoint->retry_secret), hd.version,
+            uint8_t retry_key[32];
+            if (quic_retry_key(endpoint, &remote, &local, retry_key) != 0
+                || ngtcp2_crypto_verify_retry_token(&original_dcid, hd.token, hd.tokenlen,
+                    retry_key, sizeof(retry_key), hd.version,
                     (const ngtcp2_sockaddr *)&remote, remote_len, &hd.dcid,
                     H3_RETRY_TOKEN_TTL_NS, h3_now_ns()) != 0) RETURN_NULL();
             retried = 1;
@@ -3019,7 +3088,7 @@ PHP_METHOD(QuicEndpoint, receiveUdpPacket)
     struct sockaddr_storage remote;
     socklen_t remote_len = sizeof(remote);
     uint8_t packet[H3_MAX_DATAGRAM_BYTES];
-    char address[INET6_ADDRSTRLEN + 10];
+    char address[INET6_ADDRSTRLEN + 21];
     size_t address_len;
     int fd, family;
     ssize_t n;
@@ -3084,7 +3153,7 @@ PHP_METHOD(QuicEndpoint, sendUdpPacket)
 }
 
 /* PKTINFO даёт фактический адрес назначения UDP на wildcard listener.
- * IPv4 и IPv6 unicast без zone/scope ID; dual-stack [::] нормализует
+ * IPv4 и IPv6 unicast, числовой scope ID для link-local; dual-stack [::] нормализует
  * mapped IPv4 до AF_INET при чтении и обратно только для sendmsg. */
 #if defined(__linux__) && defined(IP_PKTINFO) && defined(IPV6_RECVPKTINFO) && defined(IPV6_PKTINFO)
 static int quic_pktinfo_bound(zval *resource, int *fd, int *family,
@@ -3119,9 +3188,9 @@ static int quic_pktinfo_concrete(const struct sockaddr_storage *address)
     }
     if (address->ss_family == AF_INET6) {
         const struct sockaddr_in6 *v6 = (const struct sockaddr_in6 *)address;
-        return v6->sin6_scope_id == 0 && !IN6_IS_ADDR_UNSPECIFIED(&v6->sin6_addr)
-            && !IN6_IS_ADDR_MULTICAST(&v6->sin6_addr) && !IN6_IS_ADDR_V4MAPPED(&v6->sin6_addr)
-            && !IN6_IS_ADDR_LINKLOCAL(&v6->sin6_addr);
+        return (!!IN6_IS_ADDR_LINKLOCAL(&v6->sin6_addr) == (v6->sin6_scope_id != 0))
+            && v6->sin6_scope_id <= INT_MAX && !IN6_IS_ADDR_UNSPECIFIED(&v6->sin6_addr)
+            && !IN6_IS_ADDR_MULTICAST(&v6->sin6_addr) && !IN6_IS_ADDR_V4MAPPED(&v6->sin6_addr);
     }
     return 0;
 }
@@ -3145,9 +3214,10 @@ static int quic_pktinfo_source_allowed(const struct sockaddr_storage *bound,
     {
         const struct sockaddr_in6 *b = (const struct sockaddr_in6 *)bound;
         const struct sockaddr_in6 *s = (const struct sockaddr_in6 *)source;
-        return b->sin6_port == s->sin6_port && b->sin6_scope_id == 0
-            && (IN6_IS_ADDR_UNSPECIFIED(&b->sin6_addr)
-                || memcmp(&b->sin6_addr, &s->sin6_addr, sizeof(s->sin6_addr)) == 0);
+        return b->sin6_port == s->sin6_port
+            && ((IN6_IS_ADDR_UNSPECIFIED(&b->sin6_addr) && b->sin6_scope_id == 0)
+                || (b->sin6_scope_id == s->sin6_scope_id
+                    && memcmp(&b->sin6_addr, &s->sin6_addr, sizeof(s->sin6_addr)) == 0));
     }
 }
 #endif
@@ -3204,7 +3274,7 @@ PHP_METHOD(QuicEndpoint, receiveUdpPacketInfo)
             unsigned char bytes[256];
         } control;
         uint8_t packet[H3_MAX_DATAGRAM_BYTES];
-        char address[INET6_ADDRSTRLEN + 10], local_address[INET6_ADDRSTRLEN + 10];
+        char address[INET6_ADDRSTRLEN + 21], local_address[INET6_ADDRSTRLEN + 21];
         size_t address_len, local_len;
         int fd, family, dual, packet_family, found = 0;
         unsigned int ifindex = 0;
@@ -3260,6 +3330,8 @@ PHP_METHOD(QuicEndpoint, receiveUdpPacketInfo)
                 v6->sin6_port = ((struct sockaddr_in6 *)&bound)->sin6_port;
                 v6->sin6_addr = info.ipi6_addr;
                 ifindex = info.ipi6_ifindex;
+                if (IN6_IS_ADDR_LINKLOCAL(&v6->sin6_addr)) v6->sin6_scope_id = ifindex;
+                if (quic_scope_id(&remote) && quic_scope_id(&remote) != ifindex) RETURN_NULL();
                 found = 1;
             }
         }
@@ -3318,6 +3390,13 @@ PHP_METHOD(QuicEndpoint, sendUdpPacketFrom)
             zend_value_error("Invalid UDP packet, source, destination or interface index.");
             RETURN_THROWS();
         }
+        if (!quic_scopes_compatible(&remote, &local)
+            || (ifindex && ((quic_scope_id(&remote) && quic_scope_id(&remote) != (uint32_t)ifindex)
+                || (quic_scope_id(&local) && quic_scope_id(&local) != (uint32_t)ifindex)))) {
+            zend_value_error("UDP scope and interface index differ.");
+            RETURN_THROWS();
+        }
+        if (!ifindex) ifindex = quic_scope_id(&local) ? quic_scope_id(&local) : quic_scope_id(&remote);
         packet_family = remote.ss_family;
         if (dual && packet_family == AF_INET) {
             quic_udp_map(&remote);
@@ -3431,7 +3510,7 @@ PHP_METHOD(QuicEndpoint, pollUdpErrors)
             unsigned char bytes[512];
         } control;
         unsigned char quoted[1];
-        char address[INET6_ADDRSTRLEN + 10];
+        char address[INET6_ADDRSTRLEN + 21];
         size_t address_len;
         ssize_t n;
         zend_bool found = 0, ptb = 0;
