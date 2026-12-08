@@ -252,6 +252,10 @@ final class QuicListener
             return false;
         }
         try {
+            $this->errorMonitor?->poll();
+            if ($this->closed) {
+                return false;
+            }
             $packet = $this->udpErrorQueue ? QuicEndpoint::receiveUdpPacket($this->socket) : DatagramSocketIo::receive($this->socket);
             if ($packet === null || $packet['datagram'] === '') {
                 return false;

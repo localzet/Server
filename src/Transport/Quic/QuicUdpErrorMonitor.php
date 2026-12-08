@@ -42,6 +42,7 @@ final class QuicUdpErrorMonitor
 {
     private ?int $timer = null;
     private bool $closed = false;
+    private bool $polling = false;
 
     /**
      * @param resource $socket
@@ -63,11 +64,12 @@ final class QuicUdpErrorMonitor
         }
     }
 
-    private function poll(): void
+    public function poll(): void
     {
-        if ($this->closed || !is_resource($this->socket)) {
+        if ($this->closed || $this->polling || !is_resource($this->socket)) {
             return;
         }
+        $this->polling = true;
         try {
             foreach (QuicEndpoint::pollUdpErrors($this->socket, 32) as $record) {
                 if ($this->closed) {
@@ -77,6 +79,8 @@ final class QuicUdpErrorMonitor
             }
         } catch (Throwable $error) {
             ($this->onError)($error);
+        } finally {
+            $this->polling = false;
         }
     }
 

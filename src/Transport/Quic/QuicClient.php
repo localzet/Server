@@ -240,6 +240,7 @@ final class QuicClient
     private function readDatagrams(): void
     {
         try {
+            $this->errorMonitor?->poll();
             for ($i = 0; $i < 32 && is_resource($this->socket) && !$this->closed; $i++) {
                 $packet = $this->udpErrorQueue ? QuicEndpoint::receiveUdpPacket($this->socket) : DatagramSocketIo::receive($this->socket);
                 if ($packet === null) {

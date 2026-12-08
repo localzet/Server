@@ -20,6 +20,7 @@ function scenario(string $remote, string $caFile, string $name, bool $success, ?
         'max_body_bytes' => 4096,
         'max_datagram_frame_size' => 1200,
         'pmtu_socket' => 1,
+        'udp_error_queue' => 1,
         'idle_timeout_ms' => 3000,
     ], $loop, 0.75 + ($expectedReason === 'handshake_timeout' ? 0 : 5));
     $connected = 0;
@@ -138,3 +139,57 @@ try {
     fclose($blackhole);
 }
 echo "ASYNC_QUIC_CLIENT_TIMEOUT_CLEANUP=ok\n";
+
+// Port Unreachable не должен закрыть pending handshake как runtime_error.
+$unused = stream_socket_server('udp://127.0.0.1:0', $errno, $error, STREAM_SERVER_BIND);
+if (!is_resource($unused)) {
+    throw new RuntimeException($error);
+}
+$unusedAddress = stream_socket_get_name($unused, false);
+fclose($unused);
+$loop = new Select();
+$client = new QuicClient($unusedAddress, 'localhost', [
+    'alpn' => 'localzet-native-client/1',
+    'ca_file' => $certificate,
+    'udp_error_queue' => 1,
+    'pmtu_socket' => 1,
+    'idle_timeout_ms' => 3000,
+], $loop, 0.75);
+$records = 0;
+$reason = null;
+$client->onUdpError = static function (array $record) use (&$records, $unusedAddress, $client): void {
+    if ($record['address'] !== $unusedAddress || $record['origin'] !== 2
+        || $record['type'] !== 3 || $record['code'] !== 3 || $record['packet_too_big']
+        || $client->isClosed()) {
+        throw new RuntimeException('Unexpected client UDP diagnostic.');
+    }
+    ++$records;
+};
+$client->onConnect = static function (): void {
+    throw new RuntimeException('Unreachable peer connected.');
+};
+$client->onError = static function (Throwable $error): void {
+    throw $error;
+};
+$client->onClose = static function (?QuicConnection $connection, string $why) use (&$reason, $loop): void {
+    if ($connection !== null) {
+        throw new RuntimeException('Unreachable peer established a connection.');
+    }
+    $reason = $why;
+    $loop->stop();
+};
+$guard = $loop->delay(5, static function (): void {
+    throw new RuntimeException('Unreachable client did not time out.');
+});
+try {
+    $client->connect();
+    $loop->run();
+} finally {
+    $loop->offDelay($guard);
+    $client->close();
+}
+if ($reason !== 'handshake_timeout' || $records < 1 || $client->udpErrorCount !== $records
+    || $loop->getTimerCount() !== 0 || !$client->isClosed()) {
+    throw new RuntimeException('ICMP diagnostic broke QUIC timeout or cleanup.');
+}
+echo "ASYNC_QUIC_ICMP_NONFATAL=ok\n";
