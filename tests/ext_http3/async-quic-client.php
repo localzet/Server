@@ -54,7 +54,8 @@ function scenario(string $remote, string $caFile, string $name, bool $success, ?
         if (!$success || $connection->isServer() || ++$connected !== 1) {
             throw new RuntimeException('Unexpected asynchronous handshake.');
         }
-        if ($connection->getMaxDatagramSize() !== 1100 || !$connection->sendTrackedDatagram("async\x00datagram", 42)) {
+        if ($connection->getPathMaxUdpPayloadSize() < 1200 || $connection->getPathMaxUdpPayloadSize() > 1452
+            || $connection->getMaxDatagramSize() !== 1100 || !$connection->sendTrackedDatagram("async\x00datagram", 42)) {
             throw new RuntimeException('Asynchronous DATAGRAM not accepted.');
         }
         foreach ([str_repeat('a', 8192), str_repeat("b\x00", 4096), ''] as $payload) {

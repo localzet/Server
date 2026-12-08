@@ -33,3 +33,5 @@ done
 php -d"extension=$EXTENSION" tests/ext_http3/native-quic-client.php "$(cat "$DIR/ready")" "$DIR/cert.pem" "$DIR/other-cert.pem"
 php -d"extension=$EXTENSION" tests/ext_http3/async-quic-client.php "$(cat "$DIR/ready")" "$DIR/cert.pem" "$DIR/other-cert.pem"
 kill -0 "$PID"
+php -d"extension=$EXTENSION" tests/ext_http3/native-path-mtu.php "$(cat "$DIR/ready")" "$DIR/cert.pem"
+kill -0 "$PID"
