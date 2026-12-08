@@ -3,6 +3,7 @@ parameters:
     scanFiles:
         - stubs/swow.php
         - stubs/http2.php
+        - stubs/http3.php
     paths:
         - src
         - Server.php

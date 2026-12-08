@@ -27,13 +27,16 @@ final class Http2 implements ProtocolInterface
 
     public static function input(string $buffer, ConnectionInterface $connection): int
     {
-        if (!$connection instanceof TcpConnection || $connection->transport !== 'ssl') {
-            throw new InvalidArgumentException('HTTP/2 requires a TLS TcpConnection.');
-        }
         if (!extension_loaded('localzet_http2') || !class_exists(Http2Session::class)) {
             throw new RuntimeException('HTTP/2 requires the localzet_http2 PHP extension.');
         }
-        if ($connection->getTlsNegotiatedProtocol() !== 'h2') {
+        if (!$connection instanceof TcpConnection) {
+            throw new InvalidArgumentException('HTTP/2 requires TcpConnection.');
+        }
+        $tls = $connection->transport === 'ssl' && $connection->getTlsNegotiatedProtocol() === 'h2';
+        $cleartext = $connection->transport === 'tcp'
+            && ($connection->context->localzetHttp2PriorKnowledge ?? false) === true;
+        if (!$tls && !$cleartext) {
             $connection->destroy();
             return 0;
         }
@@ -76,7 +79,12 @@ final class Http2 implements ProtocolInterface
             throw new InvalidArgumentException('HTTP/2 accepts Http2Response values only.');
         }
 
-        self::session($connection)->submitResponse($data->streamId, $data->status, $data->headers, $data->body);
+        $headers = $data->headers;
+        $altSvc = $connection->server?->getHttp3AltSvcHeader();
+        if ($altSvc !== null && !self::hasHeader($headers, 'alt-svc')) {
+            $headers['alt-svc'] = $altSvc;
+        }
+        self::session($connection)->submitResponse($data->streamId, $data->status, $headers, $data->body);
         return self::drainOne($connection);
     }
 
@@ -103,6 +111,16 @@ final class Http2 implements ProtocolInterface
             $connection->context->localzetHttp2Session = new Http2Session([]);
         }
         return $connection->context->localzetHttp2Session;
+    }
+
+    private static function hasHeader(array $headers, string $name): bool
+    {
+        foreach (array_keys($headers) as $header) {
+            if (strcasecmp((string)$header, $name) === 0) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static function drainOne(TcpConnection $connection): string

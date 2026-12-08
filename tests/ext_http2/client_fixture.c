@@ -136,6 +136,33 @@ static int emit_request(int reset_after)
     return 0;
 }
 
+static int emit_te_request(const char *value)
+{
+    nghttp2_session *session = NULL;
+    nghttp2_session_callbacks *callbacks = NULL;
+    response_state state = {0};
+    nghttp2_nv headers[] = {
+        {(uint8_t *)":method", (uint8_t *)"GET", 7, 3, NGHTTP2_NV_FLAG_NONE},
+        {(uint8_t *)":scheme", (uint8_t *)"https", 7, 5, NGHTTP2_NV_FLAG_NONE},
+        {(uint8_t *)":authority", (uint8_t *)"example.test", 10, 12, NGHTTP2_NV_FLAG_NONE},
+        {(uint8_t *)":path", (uint8_t *)"/te", 5, 3, NGHTTP2_NV_FLAG_NONE},
+        {(uint8_t *)"te", (uint8_t *)value, 2, 0, NGHTTP2_NV_FLAG_NONE},
+    };
+    const uint8_t *data;
+    ssize_t length;
+    headers[4].valuelen = strlen(value);
+    if (nghttp2_session_callbacks_new(&callbacks) != 0) return 2;
+    if (nghttp2_session_client_new(&session, callbacks, &state) != 0) return 3;
+    if (nghttp2_submit_settings(session, NGHTTP2_FLAG_NONE, NULL, 0) != 0) return 4;
+    if (nghttp2_submit_request(session, NULL, headers, sizeof(headers) / sizeof(headers[0]), NULL, NULL) < 0) return 5;
+    while ((length = nghttp2_session_mem_send(session, &data)) > 0) {
+        if (fwrite(data, 1, (size_t)length, stdout) != (size_t)length) return 6;
+    }
+    nghttp2_session_del(session);
+    nghttp2_session_callbacks_del(callbacks);
+    return length < 0 ? 7 : 0;
+}
+
 static int verify_response(const char *path)
 {
     FILE *file;
@@ -175,6 +202,9 @@ int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "request") == 0) return emit_request(0);
     if (argc == 2 && strcmp(argv[1], "reset") == 0) return emit_request(1);
+    if (argc == 2 && strcmp(argv[1], "te-invalid") == 0) return emit_te_request("gzip");
+    if (argc == 2 && strcmp(argv[1], "te-valid") == 0) return emit_te_request("trailers");
+    if (argc == 2 && strcmp(argv[1], "te-mixed-case") == 0) return emit_te_request("Trailers");
     if (argc == 3 && strcmp(argv[1], "verify") == 0) return verify_response(argv[2]);
     return 64;
 }

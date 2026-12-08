@@ -1,10 +1,11 @@
 version = 1
+exclude_patterns = ["stubs/http3.php"]
 
 [[analyzers]]
 name = "php"
 
 [analyzers.meta]
-bootstrap_files = ["stubs/swow.php", "stubs/mongodb.php"]
+bootstrap_files = ["stubs/swow.php", "stubs/mongodb.php", "stubs/http3.php"]
 
 [[transformers]]
 name = "php-cs-fixer"

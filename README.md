@@ -10,10 +10,12 @@ extension; existing `https://` and `wss://` listeners keep their HTTP/1.x behavi
 memory use, and multipart requests are limited to 1,024 parts. Packages from version 4.x have a different public API;
 see the [compatibility guide](https://server.localzet.com/current/compatibility) for the changes and migration notes.
 
-The runtime supports HTTP/1.x, optional HTTP/2, WebSocket, TCP and UDP; mutual TLS client-certificate verification is
-available on TLS listeners. HTTP/2 requires the native extension and a dedicated `h2://` listener; it is not enabled by
-adding `h2` to the ALPN list of an HTTP/1.x listener. HTTP/3, QUIC and gRPC are not implemented. See the
-[protocol guide](https://server.localzet.com/current/protocols) for setup and protocol boundaries.
+The current source branch can serve HTTP/1.1, HTTP/2, and HTTP/3 from one `https://` listener. With the optional
+`localzet_http2` and `localzet_http3` native extensions installed, TLS negotiates HTTP/2 or HTTP/1.1 and QUIC serves
+HTTP/3 on UDP at the same port; responses advertise HTTP/3 with `Alt-Svc`. `http://` remains available without TLS
+for private backends such as Traefik, serving HTTP/1.1 and optionally h2c prior knowledge when `localzet_http2` is
+loaded. HTTP/3 is available only through HTTPS/QUIC. These source-branch changes are not part of the stable 7.3.0
+package yet. See the [protocol guide](https://server.localzet.com/current/protocols) for setup and boundaries.
 
 ## Requirements
 
@@ -63,17 +65,24 @@ script-based PHP smoke/integration tests; PHPUnit is not installed because the c
   close-on-exec socket flags and descriptor passing support. PHP 8.1–8.3 can run the server without hot upgrade;
   check `php server.php capabilities --json` on the target host before relying on it.
 - Keep HTTP header/frame/connection limits and timeouts appropriate to the deployment. Configure trusted proxies
-  explicitly before consuming forwarded client-IP headers. Terminate TLS at a trusted edge or configure the TLS
-  listener; use graceful `SIGTERM` shutdown in orchestrators.
+  explicitly before consuming forwarded client-IP headers. For a private Traefik backend, use `http://` without TLS;
+  for direct client traffic, configure the HTTPS listener and allow both TCP and UDP on its port for HTTP/3. Use
+  graceful `SIGTERM` shutdown in orchestrators.
 - For mutual TLS, set `LOCALZET_SSL_VERIFY_PEER=true` and point `LOCALZET_SSL_CAFILE` at the CA that issued client
   certificates. The listener also needs its server certificate and private key; keep the key readable only by the
   service account. Client-certificate validation gates the TLS connection and does not replace application-level
   identity mapping or authorization. The built-in HTTP and WebSocket codecs close a TLS connection when ALPN selects a
   protocol other than `http/1.1`; they never parse another protocol as HTTP/1.x.
-- Optional HTTP/2 is available through the native nghttp2 extension and a dedicated `h2://` TLS listener. HTTP/2 is
-  not enabled on `https://` or `wss://` listeners, even if `h2` appears in `LOCALZET_SSL_ALPN_PROTOCOLS`. Install and
-  test the extension with `sh tests/ext_http2/build-and-test.sh`; see [HTTP/2 extension setup](ext/http2/README.md)
-  for build requirements and the `Http2Request` response API.
+- Optional HTTP/2 is negotiated on the unified `https://` listener when the native nghttp2 extension is installed.
+  Plain `http://` can also accept h2c prior knowledge. The source branch adds `Server::$onHttpRequest`, a shared
+  complete-request callback for HTTP/1.1, HTTP/2 and HTTP/3; it receives an `HttpRequestInterface` and its connection,
+  and exposes common request metadata and `respond()`. Existing `onMessage` callbacks remain available when the new callback is unset. Request bodies are
+  still buffered, so this API does not provide streaming.
+  Build and test with `sh tests/ext_http2/build-and-test.sh`; see [HTTP/2 extension setup](ext/http2/README.md).
+- Optional HTTP/3 uses QUIC on the same port as the HTTPS TCP listener and is discovered through `Alt-Svc`. One
+  worker owns QUIC connection state while the configured workers continue handling TCP-based HTTP. Bodies are
+  buffered; address migration, 0-RTT, gRPC, WebTransport, and WebSocket over HTTP/3 are not supported. Build and test
+  with `sh tests/ext_http3/build-and-test.sh`; see [HTTP/3 extension setup](ext/http3/README.md).
 - The gateway is an HTTP/1.x and raw TCP proxy, not a general-purpose API gateway. Route only to trusted upstreams,
   review forwarded-header policy, and size connection/time limits for expected traffic.
 - Pin and test the exact package version used by applications. Do not assume code written for version 4.x works with

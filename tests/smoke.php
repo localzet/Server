@@ -226,6 +226,38 @@ ok(
     && $incrementalRequest->trailer('x-trace') === 'done',
     'HTTP chunked incremental body and trailers decode'
 );
+ok(
+    $incrementalRequest instanceof \localzet\Server\Protocols\HttpRequestInterface
+    && $incrementalRequest->getMethod() === 'POST'
+    && $incrementalRequest->getScheme() === 'http'
+    && $incrementalRequest->getAuthority() === 'example.test'
+    && $incrementalRequest->getPath() === '/incremental'
+    && $incrementalRequest->getProtocolVersion() === '1.1'
+    && $incrementalRequest->getBody() === 'xy' . str_repeat('x', 64)
+    && $incrementalRequest->getTrailers() === ['x-trace' => 'done'],
+    'HTTP request exposes protocol-neutral metadata contract'
+);
+$unifiedHttpRequest = null;
+$unifiedHttpConnection = null;
+$legacyHttpMessageDispatched = false;
+$unifiedHttpResponseAccepted = false;
+$httpHandlerServer = new Server();
+$httpHandlerServer->onHttpRequest = static function (\localzet\Server\Protocols\HttpRequestInterface $request, \localzet\Server\Connection\ConnectionInterface $connection) use (&$unifiedHttpRequest, &$unifiedHttpConnection, &$unifiedHttpResponseAccepted): void {
+    $unifiedHttpRequest = $request;
+    $unifiedHttpConnection = $connection;
+    $unifiedHttpResponseAccepted = $request->respond(204);
+};
+$httpHandlerServer->onMessage = static function () use (&$legacyHttpMessageDispatched): void {
+    $legacyHttpMessageDispatched = true;
+};
+$httpHandlerServer->dispatchMessage($chunkedConnection, $incrementalRequest);
+ok(
+    $unifiedHttpRequest === $incrementalRequest
+    && $unifiedHttpConnection === $chunkedConnection
+    && $unifiedHttpResponseAccepted
+    && !$legacyHttpMessageDispatched,
+    'shared HTTP callback responds without changing legacy callback behavior'
+);
 $incrementalRequest->destroy();
 $chunkedConnection->destroy();
 fclose($chunkedPeer);
@@ -505,6 +537,11 @@ $udpPayload = stream_socket_recvfrom($udpServer, 65535);
 ok($udpPayload === "udp-ping\n", 'Async UDP application protocol scheme');
 $udpClient->close();
 fclose($udpServer);
+
+$httpsServer = new Server('https://127.0.0.1:0');
+ok($httpsServer->protocol === Http::class && $httpsServer->transport === 'ssl', 'HTTPS negotiates HTTP versions on one listener');
+$httpServer = new Server('http://127.0.0.1:0');
+ok($httpServer->protocol === Http::class && $httpServer->transport === 'tcp', 'Plain HTTP remains available for reverse-proxy upstreams');
 
 // WebSocket server handshake.
 $conn->protocol = Websocket::class;
