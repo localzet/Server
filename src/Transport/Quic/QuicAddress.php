@@ -47,6 +47,9 @@ final class QuicAddress
             throw new InvalidArgumentException('Invalid numeric QUIC address.');
         }
         $host = $parts[1] !== '' ? $parts[1] : $parts[3];
+        if (strlen($parts[2]) === 10 && strcmp($parts[2], '2147483647') > 0) {
+            throw new InvalidArgumentException('QUIC scope ID exceeds INT_MAX.');
+        }
         $scope = $parts[2] === '' ? 0 : (int)$parts[2];
         $port = (int)$parts[4];
         $packed = inet_pton($host);

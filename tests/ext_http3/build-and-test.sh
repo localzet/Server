@@ -71,6 +71,7 @@ docker run --rm --cap-add=NET_ADMIN \
       ip -6 addr add fe80::a1/64 dev lo nodad
       ip -6 addr add fe80::a2/64 dev lo nodad
       php -dextension=/workspace/ext/http3/modules/localzet_http3.so tests/ext_http3/udp-ipv6-scope.php
+      bash tests/ext_http3/quic-scoped-integration.sh /workspace/ext/http3/modules/localzet_http3.so
       ip -6 addr del fe80::a1/64 dev lo
       ip -6 addr del fe80::a2/64 dev lo
       LOCALZET_QUIC_BROKER_WILDCARD=6 bash tests/ext_http3/quic-server-broker-integration.sh /workspace/ext/http3/modules/localzet_http3.so
