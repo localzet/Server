@@ -59,3 +59,4 @@ php -d"extension=$EXTENSION" tests/ext_http3/native-worker-routing.php "$DIR/cer
 php -d"extension=$EXTENSION" tests/ext_http3/quic-supervisor-slots.php
 php -d"extension=$EXTENSION" tests/ext_http3/quic-broker-udp-errors.php
 php -d"extension=$EXTENSION" tests/ext_http3/udp-pktinfo.php
+php -d"extension=$EXTENSION" tests/ext_http3/quic-broker-pktinfo.php
