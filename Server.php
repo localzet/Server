@@ -254,6 +254,9 @@ class Server
     /** Диагностическая ошибка UDP-сокета, не привязанная к QUIC connection. @var ?callable */
     public $onQuicUdpError = null;
 
+    /** Диагностика публичного UDP сокета broker-а; выполняется только в master. @var ?callable */
+    public $onQuicBrokerUdpError = null;
+
     /** Успешная валидация нового пути QUIC. @var ?callable */
     public $onQuicPathValidated = null;
 
@@ -843,6 +846,12 @@ class Server
             return null;
         }
         return $this->quicBoundAddress ?? (is_resource($this->mainSocket) ? (stream_socket_get_name($this->mainSocket, false) ?: null) : null);
+    }
+
+    /** @return array{forwarded:int,sent:int,dropped:int,malformed:int,udp_errors:int,packet_too_big:int}|null */
+    public function getQuicBrokerStats(): ?array
+    {
+        return $this->quicSlots?->broker()->statistics();
     }
 
     public function pauseAccept(): void
@@ -2359,7 +2368,15 @@ class Server
                 $server->mainSocket,
                 new \localzet\Server\Events\Select(),
                 $server->count,
-                static fn (Throwable $e) => self::log($e)
+                static fn (Throwable $e) => self::log($e),
+                pmtuSocket: ($server->quicOptions['pmtu_socket'] ?? 0) === 1,
+                onUdpError: ($server->quicOptions['udp_error_queue'] ?? 0) === 1
+                    ? static function (array $record) use ($server): void {
+                        if ($server->onQuicBrokerUdpError !== null) {
+                            ($server->onQuicBrokerUdpError)($record);
+                        }
+                    }
+                : null,
             );
             $server->quicSlots->prepare($id);
         }
@@ -2427,7 +2444,7 @@ class Server
         exit(0);
     }
 
-    /** Master multiplexes broker UDP/IPC descriptors alongside waitpid. */
+    /** Master опрашивает UDP/IPC broker-ов вместе с waitpid. */
     private static function pollQuicBrokers(): void
     {
         $read = [];
@@ -2435,6 +2452,7 @@ class Server
         foreach (self::$servers as $server) {
             $broker = $server->quicSlots?->broker();
             if ($broker !== null) {
+                $broker->pollUdpErrors();
                 foreach ($broker->readableSockets() as $socket) {
                     $read[] = $socket;
                     $owners[(int)$socket] = $broker;
@@ -3004,6 +3022,7 @@ class Server
                 'transport' => $server->transport,
                 'protocol' => $server->protocol,
                 'configured_workers' => max(1, $server->count),
+                'quic_broker' => $server->getQuicBrokerStats(),
                 'limits' => [
                     'max_connections' => $server->maxConnections,
                     'max_requests' => $server->maxRequests,

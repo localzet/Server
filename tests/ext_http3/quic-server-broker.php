@@ -14,6 +14,8 @@ $server = new Server('quic://127.0.0.1:0', [
     'quic' => [
         'alpn' => 'localzet-php-test/1',
         'worker_broker' => 1,
+        'pmtu_socket' => 1,
+        'udp_error_queue' => 1,
         'allow_rebinding' => 1,
         'allow_ip_migration' => 1,
         'max_body_bytes' => 65536,
@@ -58,6 +60,12 @@ $server->onQuicConnection = static function (QuicConnection $connection) use ($s
 $server->onQuicPathValidated = static function (QuicConnection $connection, string $previous) use ($server, $trace): void {
     file_put_contents($trace . '.path', $previous . ' ' . $connection->getRemoteAddress() . "\n", FILE_APPEND | LOCK_EX);
     file_put_contents($trace, "migrate {$server->id} " . getmypid() . ' ' . $connection->getRemoteAddress() . "\n", FILE_APPEND | LOCK_EX);
+};
+$server->onQuicBrokerUdpError = static function (array $record) use ($trace): void {
+    file_put_contents($trace . '.icmp', getmypid() . ' ' . json_encode($record) . "\n", FILE_APPEND | LOCK_EX);
+};
+$server->onQuicUdpError = static function (): void {
+    throw new RuntimeException('UDP error queue must not run inside a broker worker.');
 };
 $server->onQuicError = static function (Throwable $error): void {
     fwrite(STDERR, (string)$error . "\n");

@@ -54,14 +54,21 @@ final class QuicSupervisorSlots
     /**
      * @param resource $socket
      * @param Closure(Throwable):void $onError
+     * @param null|Closure(array<string,mixed>):void $onUdpError
      */
-    public function __construct($socket, EventInterface $loop, private readonly int $count, Closure $onError)
-    {
+    public function __construct(
+        $socket,
+        EventInterface $loop,
+        private readonly int $count,
+        Closure $onError,
+        bool $pmtuSocket = false,
+        ?Closure $onUdpError = null,
+    ) {
         if ($count < 2 || $count > 65536) {
             throw new InvalidArgumentException('Invalid QUIC supervisor worker count.');
         }
         $this->routingKey = random_bytes(32);
-        $this->broker = new QuicSocketBroker($socket, $loop, array_fill(0, $count, null), $this->routingKey, $onError);
+        $this->broker = new QuicSocketBroker($socket, $loop, array_fill(0, $count, null), $this->routingKey, $onError, $pmtuSocket, $onUdpError);
     }
 
     public function broker(): QuicSocketBroker

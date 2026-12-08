@@ -57,3 +57,4 @@ kill -0 "$PID"
 php -d"extension=$EXTENSION" tests/ext_http3/native-routing-index.php "$DIR/cert.pem" "$DIR/key.pem"
 php -d"extension=$EXTENSION" tests/ext_http3/native-worker-routing.php "$DIR/cert.pem" "$DIR/key.pem"
 php -d"extension=$EXTENSION" tests/ext_http3/quic-supervisor-slots.php
+php -d"extension=$EXTENSION" tests/ext_http3/quic-broker-udp-errors.php
