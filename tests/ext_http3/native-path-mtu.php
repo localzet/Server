@@ -25,6 +25,7 @@ function verifyPath(string $remote, string $certificate, bool $discover): void
     }
     try {
         stream_set_blocking($socket, false);
+        QuicEndpoint::configurePmtuSocket($socket);
         $local = stream_socket_get_name($socket, false);
         $id = $endpoint->connect($remote, $local, 'localhost');
         if ($endpoint->getPathMaxUdpPayloadSize($id) !== 0) {
@@ -51,7 +52,7 @@ function verifyPath(string $remote, string $certificate, bool $discover): void
                 if (strlen($packet['datagram']) > $cap) {
                     throw new RuntimeException('Outgoing UDP packet exceeds configured ceiling.');
                 }
-                if (fwrite($socket, $packet['datagram']) !== strlen($packet['datagram'])) {
+                if (QuicEndpoint::sendUdpPacket($socket, $packet['address'], $packet['datagram']) !== strlen($packet['datagram'])) {
                     throw new RuntimeException('UDP write failed.');
                 }
             }
@@ -83,7 +84,7 @@ function verifyPath(string $remote, string $certificate, bool $discover): void
                         throw new RuntimeException('Closed connection exposed path size.');
                     }
                     foreach ($endpoint->drainOutput() as $output) {
-                        fwrite($socket, $output['datagram']);
+                        QuicEndpoint::sendUdpPacket($socket, $output['address'], $output['datagram']);
                     }
                     echo ($discover ? 'QUIC_PMTUD_GROWTH' : 'QUIC_FIXED_UDP_PAYLOAD') . '=ok payload=' . strlen($payload) . "\n";
                     return;

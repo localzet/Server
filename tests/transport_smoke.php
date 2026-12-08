@@ -195,6 +195,31 @@ try {
         $writes[] = $bytes;
     }), 'datagram I/O flushes bounded queue');
     transportOk($writes === [3, 0, 3] && $ioQueue->isEmpty(), 'datagram I/O accounts for each successful packet');
+    $dropQueue = new \localzet\Server\Transport\DatagramOutputQueue(16, 3);
+    $dropQueue->appendBatch([
+        ['address' => $ioPeerAddress, 'datagram' => 'too-big'],
+        ['address' => $ioPeerAddress, 'datagram' => 'ok'],
+    ]);
+    $dropped = [];
+    $sent = [];
+    $blocked = true;
+    $sender = static function ($socket, string $address, string $data) use (&$blocked): int|false|null {
+        if ($data === 'too-big') {
+            return false;
+        }
+        return $blocked ? null : strlen($data);
+    };
+    $onSent = static function (int $bytes) use (&$sent): void {
+        $sent[] = $bytes;
+    };
+    $onDropped = static function (int $bytes) use (&$dropped): void {
+        $dropped[] = $bytes;
+    };
+    transportOk(!$io::flush($ioSocket, $dropQueue, $onSent, $sender, $onDropped)
+        && $dropQueue->getByteCount() === 2 && $sent === [] && $dropped === [7], 'UDP oversize drop does not block following datagram or count as sent');
+    $blocked = false;
+    transportOk($io::flush($ioSocket, $dropQueue, $onSent, $sender, $onDropped)
+        && $dropQueue->isEmpty() && $sent === [2] && $dropped === [7], 'UDP queue resumes after explicit drop and would-block');
     foreach (['abc', '', 'def'] as $expected) {
         transportOk($io::receive($ioPeer) === ['address' => $ioAddress, 'datagram' => $expected], 'datagram I/O preserves packet boundaries and source address');
     }
