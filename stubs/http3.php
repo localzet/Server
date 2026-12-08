@@ -113,6 +113,10 @@ final class QuicEndpoint
     {
     }
 
+    public static function supportsUdpDualStack(): bool
+    {
+    }
+
     /** @param resource $socket */
     public static function configureUdpPacketInfo($socket, bool $enabled): void
     {

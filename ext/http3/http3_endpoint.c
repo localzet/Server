@@ -3152,6 +3152,16 @@ static int quic_pktinfo_source_allowed(const struct sockaddr_storage *bound,
 }
 #endif
 
+PHP_METHOD(QuicEndpoint, supportsUdpDualStack)
+{
+    ZEND_PARSE_PARAMETERS_NONE();
+#if defined(__linux__) && defined(IP_PKTINFO) && defined(IPV6_RECVPKTINFO) && defined(IPV6_PKTINFO)
+    RETURN_TRUE;
+#else
+    RETURN_FALSE;
+#endif
+}
+
 PHP_METHOD(QuicEndpoint, configureUdpPacketInfo)
 {
     zval *resource;
@@ -4304,6 +4314,7 @@ static const zend_function_entry quic_endpoint_methods[] = {
     PHP_ME(QuicEndpoint, markBrokerSocketCloseOnExec, arginfo_quic_udp_socket, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_ME(QuicEndpoint, sendUdpPacket, arginfo_quic_udp_send, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_ME(QuicEndpoint, receiveUdpPacket, arginfo_quic_udp_socket, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+    PHP_ME(QuicEndpoint, supportsUdpDualStack, arginfo_h3_none, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_ME(QuicEndpoint, configureUdpPacketInfo, arginfo_quic_udp_error_queue, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_ME(QuicEndpoint, receiveUdpPacketInfo, arginfo_quic_udp_socket, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_ME(QuicEndpoint, sendUdpPacketFrom, arginfo_quic_udp_send_from, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)

@@ -137,6 +137,7 @@ try {
 }
 echo "QUIC_UDP_PKTINFO_VALIDATION=ok\n";
 
+// Один AF_INET6 descriptor одновременно обслуживает IPv4 и IPv6.
 $dual = @stream_socket_server(
     'udp://[::]:0',
     $errno,
@@ -144,15 +145,111 @@ $dual = @stream_socket_server(
     STREAM_SERVER_BIND,
     stream_context_create(['socket' => ['ipv6_v6only' => false]])
 );
-if (is_resource($dual)) {
-    try {
-        try {
-            QuicEndpoint::configureUdpPacketInfo($dual, true);
-            throw new RuntimeException('Unsupported dual-stack socket accepted.');
-        } catch (LogicException) {
+if (!is_resource($dual)) {
+    echo "QUIC_UDP_PKTINFO_DUAL_STACK=skipped\n";
+    exit(0);
+}
+$clients = [];
+try {
+    $bound = stream_socket_get_name($dual, false);
+    $port = (int)substr($bound, strrpos($bound, ':') + 1);
+    stream_set_blocking($dual, false);
+    QuicEndpoint::configureUdpPacketInfo($dual, true);
+    QuicEndpoint::configurePmtuSocket($dual);
+    QuicEndpoint::configureUdpErrorQueue($dual, true);
+    foreach (['127.0.0.1', '[::1]'] as $host) {
+        $client = stream_socket_server("udp://{$host}:0", $errno, $error, STREAM_SERVER_BIND);
+        if (!is_resource($client)) {
+            throw new RuntimeException($error);
         }
-        echo "QUIC_UDP_PKTINFO_REJECTS_DUAL_STACK=ok\n";
-    } finally {
-        fclose($dual);
+        stream_set_blocking($client, false);
+        $clients[$host] = $client;
     }
+    $paths = [
+        ['127.0.0.1', '127.0.0.2:' . $port],
+        ['[::1]', '[::1]:' . $port],
+        ['127.0.0.1', '127.0.0.1:' . $port],
+    ];
+    // Чередуем семейства на одном descriptor; IPv4 не должен стать mapped IPv6.
+    foreach (["bin\0ary", '', str_repeat('p', 1452)] as $payload) {
+        foreach ($paths as [$host, $destination]) {
+            $client = $clients[$host];
+            $peer = stream_socket_get_name($client, false);
+            pktinfoCheck(QuicEndpoint::sendUdpPacket($client, $destination, $payload) === strlen($payload), 'Dual-stack input failed.');
+            pktinfoReadable($dual);
+            $packet = QuicEndpoint::receiveUdpPacketInfo($dual);
+            pktinfoCheck($packet !== null && $packet['address'] === $peer
+                && $packet['local_address'] === $destination && $packet['datagram'] === $payload
+                && $packet['interface_index'] > 0, 'Dual-stack path normalization failed: ' . json_encode($packet));
+            foreach ([0, $packet['interface_index']] as $interface) {
+                pktinfoCheck(
+                    QuicEndpoint::sendUdpPacketFrom($dual, $peer, $payload, $destination, $interface) === strlen($payload),
+                    'Dual-stack output failed.'
+                );
+                pktinfoReadable($client);
+                pktinfoCheck(
+                    QuicEndpoint::receiveUdpPacket($client) === ['address' => $destination, 'datagram' => $payload],
+                    'Dual-stack reply used another source.'
+                );
+            }
+        }
+    }
+    echo "QUIC_UDP_PKTINFO_DUAL_STACK=ok\n";
+
+    // Не принимаем mixed family и mapped input от приложения.
+    foreach ([
+        ['127.0.0.1:1234', '[::1]:' . $port],
+        ['[::1]:1234', '127.0.0.1:' . $port],
+        ['[::ffff:127.0.0.1]:1234', '[::ffff:127.0.0.2]:' . $port],
+        ['127.0.0.1:1234', '0.0.0.0:' . $port],
+    ] as [$remote, $source]) {
+        try {
+            QuicEndpoint::sendUdpPacketFrom($dual, $remote, 'invalid', $source);
+            throw new RuntimeException('Invalid dual-stack path accepted.');
+        } catch (ValueError) {
+        }
+    }
+    QuicEndpoint::configureUdpPacketInfo($dual, false);
+    foreach ($paths as [$host, $destination]) {
+        pktinfoCheck(QuicEndpoint::sendUdpPacket($clients[$host], $destination, 'off') === 3, 'UDP input failed.');
+        pktinfoReadable($dual);
+        pktinfoCheck(QuicEndpoint::receiveUdpPacketInfo($dual) === null, 'Disabled ancillary data accepted.');
+    }
+    QuicEndpoint::configureUdpPacketInfo($dual, true);
+    // Ошибки ICMP обеих IP family приходят на тот же error queue.
+    foreach ($paths as [$host, $source]) {
+        $dead = stream_socket_server("udp://{$host}:0", $errno, $error, STREAM_SERVER_BIND);
+        if (!is_resource($dead)) {
+            throw new RuntimeException($error);
+        }
+        $deadAddress = stream_socket_get_name($dead, false);
+        fclose($dead);
+        pktinfoCheck(QuicEndpoint::sendUdpPacketFrom($dual, $deadAddress, 'icmp', $source) === 4, 'ICMP fixture send failed.');
+        $records = [];
+        $deadline = hrtime(true) + 2_000_000_000;
+        while ($records === [] && hrtime(true) < $deadline) {
+            $records = QuicEndpoint::pollUdpErrors($dual);
+            usleep(1000);
+        }
+        $record = $records[0] ?? null;
+        $v6 = $host === '[::1]';
+        pktinfoCheck($record !== null && $record['address'] === $deadAddress
+            && $record['origin'] === ($v6 ? 3 : 2) && $record['type'] === ($v6 ? 1 : 3)
+            && $record['code'] === ($v6 ? 4 : 3) && !$record['packet_too_big'],
+            'Dual-stack error queue lost family/address: ' . json_encode($records));
+        $client = $clients[$host];
+        pktinfoCheck(QuicEndpoint::sendUdpPacket($client, $source, 'live') === 4, 'UDP recovery input failed.');
+        pktinfoReadable($dual);
+        $packet = QuicEndpoint::receiveUdpPacketInfo($dual);
+        pktinfoCheck($packet !== null && $packet['local_address'] === $source && $packet['datagram'] === 'live',
+            'PKTINFO did not recover after ICMP.');
+    }
+    QuicEndpoint::configureUdpErrorQueue($dual, false);
+    echo "QUIC_UDP_DUAL_STACK_ICMP=ok\n";
+    echo "QUIC_UDP_DUAL_STACK_VALIDATION=ok\n";
+} finally {
+    foreach ($clients as $client) {
+        fclose($client);
+    }
+    fclose($dual);
 }
