@@ -17,6 +17,7 @@ use localzet\Server;
 use localzet\Timer;
 use localzet\Server\Connection\ConnectionInterface;
 use localzet\Server\Connection\Http3Connection;
+use localzet\Server\Transport\DatagramOutputQueue;
 use Localzet\Server\Native\Http3Endpoint;
 use RuntimeException;
 use Throwable;
@@ -27,7 +28,7 @@ final class Http3
     private const MAX_DATAGRAM_BYTES = 65535;
     private const MAX_OUTPUT_QUEUE_BYTES = 1024 * 1024;
 
-    /** @var array<int,array{endpoint:Http3Endpoint,socket:resource,local_address:string,connections:array<int,Http3Connection>,timer:int,queue:list<array{address:string,datagram:string}>,queue_bytes:int,writable:bool}> */
+    /** @var array<int,array{endpoint:Http3Endpoint,socket:resource,local_address:string,connections:array<int,Http3Connection>,timer:int,queue:DatagramOutputQueue,writable:bool}> */
     private static array $states = [];
 
     /**
@@ -143,8 +144,7 @@ final class Http3
             // Сопоставление нативных идентификаторов с объектами только этого endpoint-а.
             'connections' => [],
             'timer' => 0,
-            'queue' => [],
-            'queue_bytes' => 0,
+            'queue' => new DatagramOutputQueue(self::MAX_OUTPUT_QUEUE_BYTES),
             'writable' => false,
         ];
         self::scheduleTimeout($server);
@@ -310,7 +310,7 @@ final class Http3
     {
         $state = self::$states[spl_object_id($server)] ?? null;
         return $state !== null && method_exists($state['endpoint'], 'hasPendingDrain')
-            && ($state['queue_bytes'] > 0 || $state['endpoint']->hasPendingDrain());
+            && (!$state['queue']->isEmpty() || $state['endpoint']->hasPendingDrain());
     }
 
     /**
@@ -463,17 +463,9 @@ final class Http3
             $state['writable'] = false;
         }
 
-        // Drain only with an empty socket queue so a bounded native batch is never truncated.
-        $packets = $state['endpoint']->drainOutput();
-        $batchBytes = 0;
-        foreach ($packets as $packet) {
-            $batchBytes += strlen($packet['datagram']);
-        }
-        if ($batchBytes > self::MAX_OUTPUT_QUEUE_BYTES) {
-            throw new RuntimeException('The HTTP/3 native output batch exceeded its configured byte limit.');
-        }
-        $state['queue'] = $packets;
-        $state['queue_bytes'] = $batchBytes;
+        // Забираем native batch только после отправки предыдущей очереди,
+        // чтобы не потерять пакеты при временной недоступности UDP-сокета.
+        $state['queue']->appendBatch($state['endpoint']->drainOutput());
 
         self::sendQueuedDatagrams($server, $socket, $state);
     }
@@ -483,13 +475,12 @@ final class Http3
      *
      * @param Server $server Listener that owns the endpoint.
      * @param resource $socket Bound UDP listener socket.
-     * @param array{endpoint:Http3Endpoint,socket:resource,local_address:string,connections:array<int,Http3Connection>,timer:int,queue:list<array{address:string,datagram:string}>,queue_bytes:int,writable:bool} $state Mutable endpoint state.
+     * @param array{endpoint:Http3Endpoint,socket:resource,local_address:string,connections:array<int,Http3Connection>,timer:int,queue:DatagramOutputQueue,writable:bool} $state Mutable endpoint state.
      * @return bool Whether the entire queue was sent.
      */
     private static function sendQueuedDatagrams(Server $server, $socket, array &$state): bool
     {
-        while ($state['queue'] !== []) {
-            $packet = $state['queue'][0];
+        while (($packet = $state['queue']->peek()) !== null) {
             $warning = null;
             $sent = self::captureStreamWarning(
                 static fn () => stream_socket_sendto($socket, $packet['datagram'], 0, $packet['address']),
@@ -503,8 +494,7 @@ final class Http3
                 throw new RuntimeException('Unable to send an HTTP/3 datagram: ' . ($warning ?? 'partial datagram write.'));
             }
             ConnectionInterface::$statistics['bytes_written'] += $sent;
-            array_shift($state['queue']);
-            $state['queue_bytes'] -= $sent;
+            $state['queue']->acknowledge($sent);
         }
 
         return true;
@@ -515,7 +505,7 @@ final class Http3
      *
      * @param Server $server Listener that owns the endpoint.
      * @param resource $socket Bound UDP listener socket.
-     * @param array{endpoint:Http3Endpoint,socket:resource,local_address:string,connections:array<int,Http3Connection>,timer:int,queue:list<array{address:string,datagram:string}>,queue_bytes:int,writable:bool} $state Mutable endpoint state.
+     * @param array{endpoint:Http3Endpoint,socket:resource,local_address:string,connections:array<int,Http3Connection>,timer:int,queue:DatagramOutputQueue,writable:bool} $state Mutable endpoint state.
      * @return void
      */
     private static function watchWritable(Server $server, $socket, array &$state): void
