@@ -78,7 +78,7 @@ final class QuicEndpoint
     {
     }
 
-    /** @return list<array{address:string,datagram:string}> */
+    /** @return list<array{address:string,datagram:string,local_address?:string}> */
     public function drainOutput(): array
     {
     }
@@ -114,6 +114,11 @@ final class QuicEndpoint
      * @return list<array{address:?string,errno:int,origin:int,type:int,code:int,packet_too_big:bool,mtu:?int}>
      */
     public static function pollUdpErrors($socket, int $maxEvents = 32): array
+    {
+    }
+
+    /** Запускает проверку нового локального пути; true не означает завершение миграции. */
+    public function migrateLocalAddress(int $connectionId, string $localAddress): bool
     {
     }
 

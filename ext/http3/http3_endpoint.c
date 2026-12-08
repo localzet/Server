@@ -112,6 +112,8 @@ typedef struct _h3_output {
     uint64_t connection_id;
     char *address;
     size_t address_len;
+    char local_address[INET6_ADDRSTRLEN + 10];
+    size_t local_address_len;
     uint8_t *datagram;
     size_t datagram_len;
 } h3_output;
@@ -151,6 +153,8 @@ struct _h3_connection {
     socklen_t remote_len;
     struct sockaddr_storage local;
     socklen_t local_len;
+    struct sockaddr_storage pending_local;
+    socklen_t pending_local_len;
     char remote_text[INET6_ADDRSTRLEN + 10];
     size_t output_bytes;
     size_t buffered_bytes;
@@ -196,6 +200,7 @@ typedef struct _h3_endpoint {
     zend_bool raw_mode;
     size_t allow_rebinding;
     size_t allow_ip_migration;
+    size_t client_migration;
     zend_bool local_is_server;
     size_t streaming_receive;
     size_t manual_receive_credit;
@@ -341,6 +346,7 @@ static int h3_output_enqueue_datagram(h3_endpoint *endpoint, uint64_t connection
         return -1;
     }
     output->address_len = addr_len;
+    output->local_address_len = 0;
     output->next = NULL;
     if (endpoint->output_tail != NULL) endpoint->output_tail->next = output;
     else endpoint->output_head = output;
@@ -354,7 +360,9 @@ static int h3_output_enqueue_datagram(h3_endpoint *endpoint, uint64_t connection
 static void h3_output_enqueue(h3_connection *connection, const ngtcp2_path *path, const uint8_t *data, size_t len)
 {
     h3_endpoint *endpoint = connection->endpoint;
-    struct sockaddr_storage remote;
+    struct sockaddr_storage remote, local;
+    char local_address[INET6_ADDRSTRLEN + 10];
+    size_t local_address_len = 0;
     if (path->remote.addr == NULL || path->remote.addrlen > sizeof(remote)
         || path->remote.addrlen == 0) {
         connection->closing = 1;
@@ -362,11 +370,29 @@ static void h3_output_enqueue(h3_connection *connection, const ngtcp2_path *path
     }
     memset(&remote, 0, sizeof(remote));
     memcpy(&remote, path->remote.addr, path->remote.addrlen);
+    if (endpoint->client_migration) {
+        if (path->local.addr == NULL || path->local.addrlen == 0
+            || path->local.addrlen > sizeof(local)) {
+            connection->closing = 1;
+            return;
+        }
+        memset(&local, 0, sizeof(local));
+        memcpy(&local, path->local.addr, path->local.addrlen);
+        local_address_len = h3_format_address(&local, local_address, sizeof(local_address));
+        if (!local_address_len) {
+            connection->closing = 1;
+            return;
+        }
+    }
     if (len > endpoint->max_output_bytes
         || connection->output_bytes > endpoint->max_output_bytes - len
         || h3_output_enqueue_datagram(endpoint, connection->id, &remote, data, len) != 0) {
         connection->closing = 1;
         return;
+    }
+    if (local_address_len) {
+        memcpy(endpoint->output_tail->local_address, local_address, local_address_len + 1);
+        endpoint->output_tail->local_address_len = local_address_len;
     }
     connection->output_bytes += len;
 }
@@ -870,6 +896,30 @@ static int quic_path_validated(ngtcp2_conn *conn, uint32_t flags,
     struct sockaddr_storage remote;
     char address[INET6_ADDRSTRLEN + 10];
     (void)conn; (void)flags; (void)old_path;
+    if (!connection->endpoint->local_is_server) {
+        h3_event *event;
+        const char *type;
+        size_t address_len;
+        /* Один pending путь; не принимаем callback для постороннего адреса. */
+        if (!connection->pending_local_len || path->local.addrlen != connection->pending_local_len
+            || memcmp(path->local.addr, &connection->pending_local, connection->pending_local_len) != 0
+            || path->remote.addrlen != connection->remote_len
+            || memcmp(path->remote.addr, &connection->remote, connection->remote_len) != 0) return 0;
+        address_len = h3_format_address(&connection->pending_local, address, sizeof(address));
+        if (!address_len) return NGTCP2_ERR_CALLBACK_FAILURE;
+        if (result == NGTCP2_PATH_VALIDATION_RESULT_SUCCESS) {
+            connection->local = connection->pending_local;
+            connection->local_len = connection->pending_local_len;
+            type = "local_path_validated";
+        } else {
+            type = "local_path_failed";
+        }
+        connection->pending_local_len = 0;
+        h3_event_enqueue(connection->endpoint, type, connection, NULL);
+        event = connection->endpoint->event_tail;
+        add_assoc_stringl(&event->value, "local_address", address, address_len);
+        return 0;
+    }
     if (result != NGTCP2_PATH_VALIDATION_RESULT_SUCCESS || !connection->connected
         || path->local.addrlen != connection->local_len
         || memcmp(path->local.addr, &connection->local, connection->local_len) != 0
@@ -1671,7 +1721,8 @@ static int h3_create_connection(h3_endpoint *endpoint, const ngtcp2_pkt_hd *hd,
     callbacks.get_new_connection_id = h3_get_new_cid;
     callbacks.remove_connection_id = h3_remove_cid;
     callbacks.get_path_challenge_data = ngtcp2_crypto_get_path_challenge_data_cb;
-    if (endpoint->raw_mode && endpoint->local_is_server && endpoint->allow_rebinding)
+    if (endpoint->raw_mode && ((endpoint->local_is_server && endpoint->allow_rebinding)
+        || (!endpoint->local_is_server && endpoint->client_migration)))
         callbacks.path_validation = quic_path_validated;
     callbacks.update_key = h3_update_key;
     callbacks.delete_crypto_aead_ctx = ngtcp2_crypto_delete_crypto_aead_ctx_cb;
@@ -1914,6 +1965,11 @@ ZEND_BEGIN_ARG_INFO_EX(arginfo_h3_close, 0, 0, 1)
     ZEND_ARG_TYPE_INFO(0, connectionId, IS_LONG, 0)
 ZEND_END_ARG_INFO()
 
+ZEND_BEGIN_ARG_INFO_EX(arginfo_quic_migrate, 0, 0, 2)
+    ZEND_ARG_TYPE_INFO(0, connectionId, IS_LONG, 0)
+    ZEND_ARG_TYPE_INFO(0, localAddress, IS_STRING, 0)
+ZEND_END_ARG_INFO()
+
 ZEND_BEGIN_ARG_INFO_EX(arginfo_quic_connect, 0, 0, 3)
     ZEND_ARG_TYPE_INFO(0, remoteAddress, IS_STRING, 0)
     ZEND_ARG_TYPE_INFO(0, localAddress, IS_STRING, 0)
@@ -2106,9 +2162,16 @@ PHP_METHOD(Http3Endpoint, receive)
         created = 1;
     } else if (connection->local_len != local_len
                || memcmp(&connection->local, &local, local_len) != 0) {
-        if (!(endpoint->raw_mode && endpoint->allow_rebinding))
-            h3_close_connection(endpoint, connection, "local_path_changed");
-        RETURN_NULL();
+        /* Клиентский runtime владеет обоими сокетами. Не принимаем трафик
+         * с неизвестного local tuple даже при совпадающем CID. */
+        if (!(endpoint->client_migration && connection->connected
+            && connection->pending_local_len == local_len
+            && memcmp(&connection->pending_local, &local, local_len) == 0
+            && (((uint8_t)ZSTR_VAL(datagram)[0]) & 0x80) == 0)) {
+            if (!(endpoint->raw_mode && (endpoint->allow_rebinding || endpoint->client_migration)))
+                h3_close_connection(endpoint, connection, "local_path_changed");
+            RETURN_NULL();
+        }
     }
     memset(&path, 0, sizeof(path));
     path.local.addr = (struct sockaddr *)&local;
@@ -2252,6 +2315,8 @@ PHP_METHOD(Http3Endpoint, drainOutput)
         }
         array_init(&item);
         add_assoc_stringl(&item, "address", output->address, output->address_len);
+        if (output->local_address_len)
+            add_assoc_stringl(&item, "local_address", output->local_address, output->local_address_len);
         add_assoc_stringl(&item, "datagram", (char *)output->datagram, output->datagram_len);
         add_next_index_zval(return_value, &item);
         efree(output->address);
@@ -2827,6 +2892,63 @@ PHP_METHOD(QuicEndpoint, pollUdpErrors)
 #endif
 }
 
+/* Сначала validate, затем migrate. Вызывающая сторона обязана оставить
+ * старый сокет открытым и направлять output по local_address. */
+PHP_METHOD(QuicEndpoint, migrateLocalAddress)
+{
+    zend_long connection_id;
+    zend_string *local_text;
+    h3_endpoint *endpoint = Z_H3_ENDPOINT_P(ZEND_THIS);
+    h3_connection *connection = endpoint->connections;
+    struct sockaddr_storage local;
+    socklen_t local_len;
+    ngtcp2_path path;
+    int rv;
+    ZEND_PARSE_PARAMETERS_START(2, 2)
+        Z_PARAM_LONG(connection_id)
+        Z_PARAM_STR(local_text)
+    ZEND_PARSE_PARAMETERS_END();
+    if (!endpoint->initialized || endpoint->local_is_server || !endpoint->client_migration || endpoint->draining) {
+        zend_throw_exception(spl_ce_LogicException, "QUIC client migration is unavailable.", 0);
+        RETURN_THROWS();
+    }
+    if (connection_id <= 0) RETURN_FALSE;
+    while (connection != NULL && connection->id != (uint64_t)connection_id) connection = connection->next;
+    if (connection == NULL || !connection->connected || connection->closing || connection->pending_local_len)
+        RETURN_FALSE;
+    if (h3_parse_address(ZSTR_VAL(local_text), ZSTR_LEN(local_text), &local, &local_len) != 0
+        || local.ss_family != connection->local.ss_family
+        || (local.ss_family == AF_INET && ((struct sockaddr_in *)&local)->sin_addr.s_addr == INADDR_ANY)
+        || (local.ss_family == AF_INET6 && IN6_IS_ADDR_UNSPECIFIED(&((struct sockaddr_in6 *)&local)->sin6_addr))) {
+        zend_value_error("Migration requires a concrete local address in the same IP family.");
+        RETURN_THROWS();
+    }
+    if (local_len == connection->local_len && memcmp(&connection->local, &local, local_len) == 0)
+        RETURN_FALSE;
+    memset(&path, 0, sizeof(path));
+    path.local.addr = (struct sockaddr *)&local;
+    path.local.addrlen = local_len;
+    path.remote.addr = (struct sockaddr *)&connection->remote;
+    path.remote.addrlen = connection->remote_len;
+    rv = ngtcp2_conn_initiate_migration(connection->quic, &path, h3_now_ns());
+    if (rv == NGTCP2_ERR_INVALID_STATE || rv == NGTCP2_ERR_CONN_ID_BLOCKED
+        || rv == NGTCP2_ERR_INVALID_ARGUMENT) RETURN_FALSE;
+    if (rv != 0) {
+        h3_close_connection(endpoint, connection, "migration_error");
+        zend_throw_exception(spl_ce_RuntimeException, "QUIC migration initialization failed.", 0);
+        RETURN_THROWS();
+    }
+    connection->pending_local = local;
+    connection->pending_local_len = local_len;
+    h3_emit_packets(connection);
+    if (connection->closing || atomic_load(&h3_random_failed)) {
+        h3_close_connection(endpoint, connection, "migration_output_error");
+        zend_throw_exception(spl_ce_RuntimeException, "QUIC migration output failed.", 0);
+        RETURN_THROWS();
+    }
+    RETURN_TRUE;
+}
+
 PHP_METHOD(QuicEndpoint, supportsPeerIpMigration)
 {
     ZEND_PARSE_PARAMETERS_NONE();
@@ -3337,6 +3459,12 @@ PHP_METHOD(Http3Endpoint, __construct)
             zend_value_error("allow_ip_migration requires allow_rebinding.");
             goto failed;
         }
+        if (!h3_read_limit(options, "client_migration", sizeof("client_migration") - 1,
+                           &endpoint->client_migration, 0, 0, 1)) goto failed;
+        if (!client_mode && endpoint->client_migration) {
+            zend_value_error("client_migration requires raw QUIC client mode.");
+            goto failed;
+        }
         if (client_mode && endpoint->allow_rebinding) {
             zend_value_error("allow_rebinding is a raw QUIC server option.");
             goto failed;
@@ -3503,6 +3631,7 @@ static const zend_function_entry quic_endpoint_methods[] = {
     PHP_ME(Http3Endpoint, handleTimeout, arginfo_h3_none, ZEND_ACC_PUBLIC)
     PHP_ME(Http3Endpoint, closeConnection, arginfo_h3_close, ZEND_ACC_PUBLIC)
     PHP_ME(QuicEndpoint, connect, arginfo_quic_connect, ZEND_ACC_PUBLIC)
+    PHP_ME(QuicEndpoint, migrateLocalAddress, arginfo_quic_migrate, ZEND_ACC_PUBLIC)
     PHP_ME(QuicEndpoint, getMaxDatagramSize, arginfo_h3_close, ZEND_ACC_PUBLIC)
     PHP_ME(QuicEndpoint, getPathMaxUdpPayloadSize, arginfo_h3_close, ZEND_ACC_PUBLIC)
     PHP_ME(QuicEndpoint, supportsRebinding, arginfo_h3_none, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)

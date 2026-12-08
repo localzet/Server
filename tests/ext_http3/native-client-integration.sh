@@ -12,7 +12,7 @@ cleanup() {
         wait "$PID" >/dev/null 2>&1 || true
     fi
     if [[ "$rc" -ne 0 ]]; then
-        cat "$DIR/server.log" >&2 || true
+        cat "$DIR/server.log" "$DIR/migration.log" >&2 || true
     fi
     rm -rf "$DIR"
     return "$rc"
@@ -37,3 +37,18 @@ php -d"extension=$EXTENSION" tests/ext_http3/native-path-mtu.php "$(cat "$DIR/re
 kill -0 "$PID"
 php -d"extension=$EXTENSION" tests/ext_http3/udp-pmtu-socket.php
 php -d"extension=$EXTENSION" tests/ext_http3/udp-error-queue.php
+# aioquic 1.2 не отправляет PATH_RESPONSE на новый чисто probing путь.
+# Для active migration используем отдельный ngtcp2 peer; остальные тесты — aioquic.
+kill "$PID"
+wait "$PID" || true
+PID=''
+php -d"extension=$EXTENSION" tests/ext_http3/native-migration-peer.php "$DIR/cert.pem" "$DIR/key.pem" "$DIR/migration-ready" >"$DIR/migration.log" 2>&1 &
+PID=$!
+for _ in $(seq 1 100); do
+    [[ ! -s "$DIR/migration-ready" ]] || break
+    kill -0 "$PID"
+    sleep 0.05
+done
+[[ -s "$DIR/migration-ready" ]]
+php -d"extension=$EXTENSION" tests/ext_http3/native-client-migration.php "$(cat "$DIR/migration-ready")" "$DIR/cert.pem"
+kill -0 "$PID"
