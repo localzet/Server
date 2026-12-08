@@ -1,0 +1,248 @@
+<?php
+
+declare(strict_types=1);
+
+/**
+ * @package     Localzet Server
+ * @link        https://github.com/localzet/Server
+ *
+ * @author      Ivan Zorin <creator@localzet.com>
+ * @copyright   Copyright © 2016-2026 Localzet Group. All rights reserved.
+ * @license     https://www.gnu.org/licenses/agpl-3.0 GNU Affero General Public License v3.0
+ *
+ *              This program is free software: you can redistribute it and/or modify
+ *              it under the terms of the GNU Affero General Public License as published
+ *              by the Free Software Foundation, either version 3 of the License, or
+ *              (at your option) any later version.
+ *
+ *              This program is distributed in the hope that it will be useful,
+ *              but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *              MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ *              GNU Affero General Public License for more details.
+ *
+ *              You should have received a copy of the GNU Affero General Public License
+ *              along with this program. If not, see <https://www.gnu.org/licenses/>.
+ *
+ *              For any questions, please contact <creator@localzet.com>
+ */
+
+namespace localzet\Server\Transport\Quic;
+
+use InvalidArgumentException;
+use localzet\Server;
+use localzet\Server\Connection\ConnectionInterface;
+use localzet\Server\Events\EventInterface;
+use localzet\Server\Protocols\Http3;
+use localzet\Server\Transport\DatagramSocketIo;
+use localzet\Server\Transport\DatagramTransportRuntime;
+use Localzet\Server\Native\QuicEndpoint;
+use RuntimeException;
+use Throwable;
+
+/**
+ * Связывает самостоятельный QUIC endpoint с UDP listener-ом Server.
+ * Не владеет сокетом: master передаёт descriptor единственному worker-у.
+ *
+ * @internal
+ */
+final class QuicListener
+{
+    private readonly QuicServerEngine $engine;
+    private readonly DatagramTransportRuntime $runtime;
+    private bool $closed = false;
+
+    /** @param resource $socket @param array<string,mixed> $ssl */
+    public function __construct(
+        private readonly Server $server,
+        EventInterface $loop,
+        private $socket,
+        array $ssl,
+    ) {
+        $local = stream_socket_get_name($socket, false);
+        if (!is_string($local) || $local === '') {
+            throw new RuntimeException('Unable to determine bound QUIC address.');
+        }
+        $this->engine = new QuicServerEngine(self::options($server, $ssl));
+        $this->runtime = new DatagramTransportRuntime(
+            $this->engine,
+            $loop,
+            $socket,
+            $local,
+            $this->engine->dispatchEvents(...),
+            static function (int $bytes): void {
+                ConnectionInterface::$statistics['bytes_read'] += $bytes;
+            },
+            static function (int $bytes): void {
+                ConnectionInterface::$statistics['bytes_written'] += $bytes;
+            },
+            fn (Throwable $error) => $this->reportError($error),
+        );
+        $this->engine->onProgress = function (): void {
+            $this->runtime->flushOutput();
+            $this->runtime->refreshTimeout();
+        };
+        $this->engine->onError = fn (Throwable $error, ?QuicConnection $connection) => $this->reportError($error, $connection);
+        $this->engine->onConnection = function (QuicConnection $connection): void {
+            ConnectionInterface::$statistics['connection_count']++;
+            ConnectionInterface::$statistics['connection_total']++;
+            $connection->onStream = function (QuicStream $stream): void {
+                if ($this->server->onQuicStream !== null) {
+                    ($this->server->onQuicStream)($stream);
+                }
+            };
+            if ($this->server->onQuicConnection !== null) {
+                ($this->server->onQuicConnection)($connection);
+            }
+        };
+        $this->engine->onClose = function (QuicConnection $connection): void {
+            ConnectionInterface::$statistics['connection_count'] = max(0, ConnectionInterface::$statistics['connection_count'] - 1);
+            if ($this->server->onQuicClose !== null) {
+                ($this->server->onQuicClose)($connection);
+            }
+        };
+        $this->runtime->refreshTimeout();
+    }
+
+    /**
+     * Проверяем конфигурацию до bind/fork. Native endpoint создаётся в worker-е.
+     * @param array<string,mixed> $ssl
+     * @return array<string,int|string>
+     */
+    public static function options(Server $server, array $ssl): array
+    {
+        if (!class_exists(QuicEndpoint::class) || !method_exists(QuicEndpoint::class, 'consumeStream')
+            || !method_exists(QuicEndpoint::class, 'getWritableBytes')) {
+            throw new RuntimeException('quic:// requires the native QUIC stream extension.');
+        }
+        if ($server->count !== 1 || $server->reusePort || $server->protocol !== null) {
+            throw new InvalidArgumentException('quic:// requires one worker, no reusePort and no byte-stream codec.');
+        }
+        if ($server->maxRequests > 0) {
+            throw new InvalidArgumentException('QUIC has no implicit message count for maxRequests; use application policy.');
+        }
+        $host = parse_url($server->getSocketName(), PHP_URL_HOST);
+        $host = is_string($host) ? trim($host, '[]') : '';
+        // Сравниваем бинарное представление: текстовые формы IPv6 могут
+        // различаться, а адрес привязки при этом остаётся wildcard.
+        $packedHost = filter_var($host, FILTER_VALIDATE_IP) !== false ? inet_pton($host) : false;
+        if ($packedHost === false || $packedHost === str_repeat("\0", strlen($packedHost))
+            || $packedHost === inet_pton('::ffff:0.0.0.0')) {
+            throw new InvalidArgumentException('quic:// requires a concrete numeric local IP address.');
+        }
+        Http3::validateTlsOptions($ssl);
+        $options = $server->quicOptions;
+        $alpn = $options['alpn'] ?? null;
+        if (!is_string($alpn) || $alpn === '' || strlen($alpn) > 255 || str_contains($alpn, "\0")
+            || $alpn === 'h3' || str_starts_with($alpn, 'h3-')) {
+            throw new InvalidArgumentException('quic:// requires a non-HTTP/3 quic.alpn.');
+        }
+        if (isset($ssl['alpn_protocols']) && $ssl['alpn_protocols'] !== $alpn) {
+            throw new InvalidArgumentException('ssl.alpn_protocols must match quic.alpn for a raw QUIC listener.');
+        }
+        $limits = [
+            'max_connections' => [1, 8192, $server->maxConnections > 0 ? $server->maxConnections : 1024],
+            'max_streams' => [1, 10000, 100],
+            'max_body_bytes' => [1, 64 * 1024 * 1024, 1024 * 1024],
+            'max_buffer_bytes' => [1024, 128 * 1024 * 1024, 8 * 1024 * 1024],
+            'idle_timeout_ms' => [1000, 86400000, $server->idleTimeout > 0 ? (int)($server->idleTimeout * 1000) : 30000],
+            'max_output_bytes' => [1200, 1024 * 1024, 1024 * 1024],
+        ];
+        foreach ($limits as $name => [$min, $max, $default]) {
+            $value = $options[$name] ?? $default;
+            if (!is_int($value) || $value < $min || $value > $max) {
+                throw new InvalidArgumentException("Invalid QUIC limit {$name}.");
+            }
+            $options[$name] = $value;
+        }
+        $halfOpen = $options['max_half_open_connections'] ?? min(128, $options['max_connections']);
+        if (!is_int($halfOpen) || $halfOpen < 1 || $halfOpen > $options['max_connections']) {
+            throw new InvalidArgumentException('Invalid QUIC max_half_open_connections.');
+        }
+        $options['max_half_open_connections'] = $halfOpen;
+        foreach (array_keys($options) as $key) {
+            if ($key !== 'alpn' && $key !== 'max_half_open_connections' && !isset($limits[$key])) {
+                throw new InvalidArgumentException("Unknown QUIC option {$key}.");
+            }
+        }
+        $options['certificate'] = $ssl['local_cert'];
+        $options['private_key'] = $ssl['local_pk'] ?? $ssl['local_cert'];
+        if (!empty($ssl['passphrase'])) {
+            $options['private_key_password'] = $ssl['passphrase'];
+        }
+        return $options;
+    }
+
+    public function acceptDatagram(): bool
+    {
+        if ($this->closed) {
+            return false;
+        }
+        try {
+            $packet = DatagramSocketIo::receive($this->socket);
+            if ($packet === null || $packet['datagram'] === '') {
+                return false;
+            }
+            $this->runtime->receive($packet['datagram'], $packet['address']);
+            return true;
+        } catch (Throwable $error) {
+            $this->reportError($error);
+            return false;
+        }
+    }
+
+    /** @return array<int,QuicConnection> */
+    public function getConnections(): array
+    {
+        return $this->engine->getConnections();
+    }
+
+    public function beginDrain(): void
+    {
+        if (!$this->closed) {
+            $this->engine->beginDrain();
+        }
+    }
+
+    public function hasPendingDrain(): bool
+    {
+        return !$this->closed && ($this->runtime->hasPendingOutput() || $this->engine->hasPendingDrain());
+    }
+
+    public function close(): void
+    {
+        if ($this->closed) {
+            return;
+        }
+        $this->closed = true;
+        $this->engine->onProgress = null;
+        try {
+            $this->engine->beginDrain();
+            foreach ($this->engine->getConnections() as $connection) {
+                try {
+                    $connection->abort();
+                } catch (Throwable $error) {
+                    $this->reportError($error, $connection);
+                }
+            }
+            $this->runtime->flushOutput();
+        } catch (Throwable $error) {
+            $this->reportError($error);
+        } finally {
+            $this->runtime->close();
+            $this->socket = null;
+        }
+    }
+
+    private function reportError(Throwable $error, ?QuicConnection $connection = null): void
+    {
+        ConnectionInterface::$statistics['throw_exception']++;
+        Server::log($error);
+        if ($this->server->onQuicError !== null) {
+            try {
+                ($this->server->onQuicError)($error, $connection);
+            } catch (Throwable $callbackError) {
+                Server::log($callbackError);
+            }
+        }
+    }
+}

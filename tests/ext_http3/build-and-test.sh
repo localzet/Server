@@ -57,4 +57,5 @@ docker run --rm \
     LOCALZET_QUIC_STREAMING=1 bash tests/ext_http3/raw-quic-integration.sh /workspace/ext/http3/modules/localzet_http3.so
     LOCALZET_QUIC_STREAMING=1 LOCALZET_QUIC_MANUAL_CREDIT=1 bash tests/ext_http3/raw-quic-integration.sh /workspace/ext/http3/modules/localzet_http3.so
     LOCALZET_QUIC_PHP_API=1 bash tests/ext_http3/raw-quic-integration.sh /workspace/ext/http3/modules/localzet_http3.so
+    LOCALZET_QUIC_PHP_API=1 LOCALZET_QUIC_SERVER_LISTENER=1 bash tests/ext_http3/raw-quic-integration.sh /workspace/ext/http3/modules/localzet_http3.so
   '

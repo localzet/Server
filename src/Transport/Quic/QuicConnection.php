@@ -31,6 +31,7 @@ namespace localzet\Server\Transport\Quic;
 use Closure;
 use localzet\Server\Transport\MultiplexedConnectionInterface;
 use LogicException;
+use Throwable;
 
 /** Одно установленное QUIC-соединение на серверной стороне. */
 final class QuicConnection implements MultiplexedConnectionInterface
@@ -99,8 +100,11 @@ final class QuicConnection implements MultiplexedConnectionInterface
             return;
         }
         $this->engine->native()->abortConnection($this->id, $applicationErrorCode);
-        $this->nativeClosed();
-        $this->engine->changed();
+        try {
+            $this->nativeClosed();
+        } finally {
+            $this->engine->changed();
+        }
     }
 
     /** @internal */
@@ -112,8 +116,16 @@ final class QuicConnection implements MultiplexedConnectionInterface
         $this->closed = true;
         $streams = $this->streams;
         $this->streams = [];
+        $error = null;
         foreach ($streams as $stream) {
-            $stream->transportClosed(true);
+            try {
+                $stream->transportClosed(true);
+            } catch (Throwable $streamError) {
+                $error ??= $streamError;
+            }
+        }
+        if ($error !== null) {
+            throw $error;
         }
     }
 
