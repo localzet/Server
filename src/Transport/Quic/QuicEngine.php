@@ -77,6 +77,10 @@ abstract class QuicEngine implements PacketEngineInterface, QuicStreamEngine, Qu
         if (($options['allow_ip_migration'] ?? 0) !== 0 && !method_exists(QuicEndpoint::class, 'supportsPeerIpMigration')) {
             throw new LogicException('Native QUIC peer IP migration is unavailable.');
         }
+        if ((isset($options['worker_id']) || isset($options['worker_route_key']))
+            && !method_exists(QuicEndpoint::class, 'routePacket')) {
+            throw new LogicException('Native QUIC worker routing is unavailable.');
+        }
         $this->endpoint = new QuicEndpoint(array_replace($options, [
             'client' => $localIsServer ? 0 : 1,
             'streaming_receive' => 1,

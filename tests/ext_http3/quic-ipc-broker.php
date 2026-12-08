@@ -32,63 +32,70 @@ try {
             throw new RuntimeException('Unable to fork QUIC worker.');
         }
         if ($pid === 0) {
-            // Ребёнок оставляет только собственный IPC endpoint.
-            fclose($socket);
-            foreach ($pairs as $index => [$brokerEnd, $workerEnd]) {
-                fclose($brokerEnd);
-                if ($index !== $worker) {
-                    fclose($workerEnd);
-                }
-            }
-            $channel = new QuicIpcChannel($pairs[$worker][1]);
-            $loop = new Select();
-            $engine = new QuicServerEngine([
-                'certificate' => $certificate,
-                'private_key' => $key,
-                'alpn' => 'localzet-php-test/1',
-                'worker_id' => $worker,
-                'worker_route_key' => $routingKey,
-                'allow_rebinding' => 1,
-                'allow_ip_migration' => 1,
-                'max_body_bytes' => 65536,
-            ]);
-            $engine->onConnection = static function (QuicConnection $connection) use ($trace, $worker): void {
-                file_put_contents($trace, "connect {$worker} " . getmypid() . ' ' . $connection->getRemoteAddress() . "\n", FILE_APPEND | LOCK_EX);
-                $connection->onPathValidated = static function (QuicConnection $connection, string $previous) use ($trace, $worker): void {
-                    file_put_contents($trace . '.path', $previous . ' ' . $connection->getRemoteAddress() . "\n", FILE_APPEND | LOCK_EX);
-                    file_put_contents($trace, "migrate {$worker} " . getmypid() . ' ' . $connection->getRemoteAddress() . "\n", FILE_APPEND | LOCK_EX);
-                };
-                $connection->onStream = static function (QuicStream $stream): void {
-                    $pending = '';
-                    $pump = static function (QuicStream $stream) use (&$pending): void {
-                        if (!$stream->canSend()) {
-                            return;
-                        }
-                        if ($pending === '' && ($capacity = $stream->getWritableBytes()) > 0) {
-                            $data = $stream->read($capacity);
-                            if (is_string($data)) {
-                                $pending = $data;
-                            }
-                        }
-                        if ($pending !== '') {
-                            $pending = substr($pending, $stream->write($pending));
-                        }
-                        if ($pending === '' && !$stream->canReceive() && $stream->getReadableBytes() === 0) {
-                            $stream->finish();
-                        }
-                    };
-                    $stream->onReadable($pump);
-                    $stream->onWritable($pump);
-                };
-            };
-            $runtime = new QuicWorkerRuntime($engine, $channel, $loop, $local, $onError);
-            $loop->onSignal(SIGTERM, static fn () => $loop->stop());
-            file_put_contents($ready . '.' . $worker, (string)getmypid());
+            // Не выполняем parent cleanup при исключении в дочернем процессе.
             try {
-                $loop->run();
-            } finally {
-                $runtime->close();
-                fclose($channel->socket());
+                // Ребёнок оставляет только собственный IPC endpoint.
+                fclose($socket);
+                foreach ($pairs as $index => [$brokerEnd, $workerEnd]) {
+                    fclose($brokerEnd);
+                    if ($index !== $worker) {
+                        fclose($workerEnd);
+                    }
+                }
+                $channel = new QuicIpcChannel($pairs[$worker][1]);
+                $loop = new Select();
+                $engine = new QuicServerEngine([
+                    'certificate' => $certificate,
+                    'private_key' => $key,
+                    'alpn' => 'localzet-php-test/1',
+                    'worker_id' => $worker,
+                    'worker_route_key' => $routingKey,
+                    'allow_rebinding' => 1,
+                    'allow_ip_migration' => 1,
+                    'max_body_bytes' => 65536,
+                ]);
+                $engine->onConnection = static function (QuicConnection $connection) use ($trace, $worker): void {
+                    file_put_contents($trace, "connect {$worker} " . getmypid() . ' ' . $connection->getRemoteAddress() . "\n", FILE_APPEND | LOCK_EX);
+                    $connection->onPathValidated = static function (QuicConnection $connection, string $previous) use ($trace, $worker): void {
+                        file_put_contents($trace . '.path', $previous . ' ' . $connection->getRemoteAddress() . "\n", FILE_APPEND | LOCK_EX);
+                        file_put_contents($trace, "migrate {$worker} " . getmypid() . ' ' . $connection->getRemoteAddress() . "\n", FILE_APPEND | LOCK_EX);
+                    };
+                    $connection->onStream = static function (QuicStream $stream): void {
+                        $pending = '';
+                        $pump = static function (QuicStream $stream) use (&$pending): void {
+                            if (!$stream->canSend()) {
+                                return;
+                            }
+                            if ($pending === '' && ($capacity = $stream->getWritableBytes()) > 0) {
+                                $data = $stream->read($capacity);
+                                if (is_string($data)) {
+                                    $pending = $data;
+                                }
+                            }
+                            if ($pending !== '') {
+                                $pending = substr($pending, $stream->write($pending));
+                            }
+                            if ($pending === '' && !$stream->canReceive() && $stream->getReadableBytes() === 0) {
+                                $stream->finish();
+                            }
+                        };
+                        $stream->onReadable($pump);
+                        $stream->onWritable($pump);
+                    };
+                };
+                $runtime = new QuicWorkerRuntime($engine, $channel, $loop, $local, $onError);
+                $loop->onSignal(SIGTERM, static fn () => $loop->stop());
+                $loop->delay(40, static fn () => $loop->stop());
+                file_put_contents($ready . '.' . $worker, (string)getmypid());
+                try {
+                    $loop->run();
+                } finally {
+                    $runtime->close();
+                    fclose($channel->socket());
+                }
+            } catch (Throwable $error) {
+                fwrite(STDERR, (string)$error . "\n");
+                exit(1);
             }
             exit(0);
         }
@@ -102,6 +109,7 @@ try {
     $broker = new QuicSocketBroker($socket, $loop, $channels, $routingKey, $onError);
     $broker->start();
     $loop->onSignal(SIGTERM, static fn () => $loop->stop());
+    $loop->delay(35, static fn () => $loop->stop());
     $deadline = hrtime(true) + 5_000_000_000;
     while ((!is_file($ready . '.0') || !is_file($ready . '.1')) && hrtime(true) < $deadline) {
         usleep(1000);

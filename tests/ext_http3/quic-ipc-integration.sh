@@ -31,7 +31,8 @@ done
 python3 tests/ext_http3/quic-ipc-client.py "$(cat "$DIR/ready")" "$DIR/trace"
 python3 tests/ext_http3/quic-rebinding.py "$(cat "$DIR/ready")" "$DIR/trace" --ip
 # Проверяем, что миграция осталась в том же процессе, который принял соединение.
-awk '$1 == "connect" {owner[$2 ":" $3]++} $1 == "migrate" {if (!owner[$2 ":" $3]) exit 1; seen++} END {if (seen != 1) exit 1}' "$DIR/trace"
+read -r OLD NEW < "$DIR/trace.path"
+awk -v old="$OLD" -v new="$NEW" '$1 == "connect" && $4 == old {owner=$2 ":" $3} $1 == "migrate" && $4 == new {if (owner != $2 ":" $3) exit 1; seen++} END {if (seen != 1) exit 1}' "$DIR/trace"
 kill -TERM "$PID"
 for _ in $(seq 1 100); do
     if ! kill -0 "$PID" 2>/dev/null; then break; fi

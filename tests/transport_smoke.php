@@ -243,6 +243,45 @@ try {
     fclose($ioPeer);
 }
 
+// IPC codec и kernel backpressure не требуют native QUIC.
+$ipc = \localzet\Server\Transport\Quic\QuicIpcChannel::class;
+foreach (['127.0.0.1:1234', '[::1]:65535'] as $ipcAddress) {
+    foreach (['', "bin\0ary", str_repeat('x', 65535)] as $ipcData) {
+        $frame = $ipc::encode($ipcAddress, $ipcData);
+        transportOk($ipc::decode($frame) === ['address' => $ipcAddress, 'datagram' => $ipcData], 'IPC frame preserves binary payload and numeric address');
+    }
+}
+$frame = $ipc::encode('127.0.0.1:1234', 'data');
+foreach (['', substr($frame, 0, -1), $frame . 'x', 'X' . substr($frame, 1)] as $invalidFrame) {
+    try {
+        $ipc::decode($invalidFrame);
+        throw new RuntimeException('Malformed IPC frame accepted.');
+    } catch (UnexpectedValueException) {
+    }
+}
+[$ipcLeft, $ipcRight] = $ipc::pair();
+try {
+    $left = new $ipc($ipcLeft);
+    $right = new $ipc($ipcRight);
+    transportOk($right->receive() === null, 'IPC empty channel is nonblocking');
+    $accepted = 0;
+    $data = str_repeat('p', 1452);
+    while ($accepted < 8192 && $left->send('127.0.0.1:1234', $data)) {
+        ++$accepted;
+    }
+    transportOk($accepted > 0 && $accepted < 8192, 'IPC pressure drops rather than growing userspace memory');
+    for ($i = 0; $i < $accepted; ++$i) {
+        if ($right->receive() !== ['address' => '127.0.0.1:1234', 'datagram' => $data]) {
+            throw new RuntimeException('IPC lost frame boundary.');
+        }
+    }
+    transportOk($right->receive() === null && $left->send('[::1]:443', "\0")
+        && $right->receive() === ['address' => '[::1]:443', 'datagram' => "\0"], 'IPC recovers after pressure and preserves IPv6');
+} finally {
+    fclose($ipcLeft);
+    fclose($ipcRight);
+}
+
 // Пакетный runtime работает с произвольным движком, без native HTTP/3.
 $runtimeSocket = stream_socket_server('udp://127.0.0.1:0', $errno, $error, STREAM_SERVER_BIND);
 $runtimePeer = stream_socket_server('udp://127.0.0.1:0', $errno, $error, STREAM_SERVER_BIND);
