@@ -95,6 +95,10 @@ final class QuicEndpoint
 
     /** Консервативный предел payload; 0 означает отсутствие поддержки. */
     /** @param resource $socket */
+    public static function markBrokerSocketCloseOnExec($socket): void
+    {
+    }
+
     public static function configurePmtuSocket($socket): void
     {
     }

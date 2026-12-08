@@ -22,6 +22,7 @@
 #include <gnutls/crypto.h>
 #include <arpa/inet.h>
 #include <sys/socket.h>
+#include <fcntl.h>
 #ifdef __linux__
 # include <linux/errqueue.h>
 # include <netinet/ip_icmp.h>
@@ -2815,6 +2816,35 @@ static size_t quic_max_datagram_size(h3_connection *connection)
 /* Возвращаем именно оценку UDP payload текущего пути, не IP MTU. */
 /* Заимствуем descriptor PHP stream только на время системного вызова.
  * Не закрываем его и не меняем владельца ресурса. */
+/* Передача через SCM_RIGHTS должна быть единственным источником descriptors
+ * после exec. Проверяем тип сокета и устанавливаем FD_CLOEXEC на исходный fd. */
+PHP_METHOD(QuicEndpoint, markBrokerSocketCloseOnExec)
+{
+    zval *resource;
+    php_stream *stream;
+    int fd, type = 0, flags;
+    struct sockaddr_storage local;
+    socklen_t local_len = sizeof(local), type_len = sizeof(type);
+    ZEND_PARSE_PARAMETERS_START(1, 1)
+        Z_PARAM_RESOURCE(resource)
+    ZEND_PARSE_PARAMETERS_END();
+    php_stream_from_zval_no_verify(stream, resource);
+    if (stream == NULL || php_stream_cast(stream, PHP_STREAM_AS_SOCKETD, (void **)&fd, 0) != SUCCESS
+        || getsockname(fd, (struct sockaddr *)&local, &local_len) != 0
+        || getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &type_len) != 0
+        || type != SOCK_DGRAM
+        || (local.ss_family != AF_UNIX && local.ss_family != AF_INET && local.ss_family != AF_INET6)) {
+        zend_throw_exception(spl_ce_LogicException, "Expected a broker datagram socket.", 0);
+        RETURN_THROWS();
+    }
+    flags = fcntl(fd, F_GETFD);
+    if (flags < 0 || fcntl(fd, F_SETFD, flags | FD_CLOEXEC) < 0
+        || ((flags = fcntl(fd, F_GETFD)) < 0) || !(flags & FD_CLOEXEC)) {
+        zend_throw_exception(spl_ce_RuntimeException, "Unable to set broker socket close-on-exec.", 0);
+        RETURN_THROWS();
+    }
+}
+
 static int quic_udp_fd(zval *resource, int *fd, int *family)
 {
     php_stream *stream;
@@ -3867,6 +3897,7 @@ static const zend_function_entry quic_endpoint_methods[] = {
     PHP_ME(QuicEndpoint, supportsPeerIpMigration, arginfo_h3_none, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_ME(QuicEndpoint, routePacket, arginfo_quic_route_packet, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_ME(QuicEndpoint, configurePmtuSocket, arginfo_quic_udp_socket, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+    PHP_ME(QuicEndpoint, markBrokerSocketCloseOnExec, arginfo_quic_udp_socket, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_ME(QuicEndpoint, sendUdpPacket, arginfo_quic_udp_send, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_ME(QuicEndpoint, receiveUdpPacket, arginfo_quic_udp_socket, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_ME(QuicEndpoint, configureUdpErrorQueue, arginfo_quic_udp_error_queue, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)

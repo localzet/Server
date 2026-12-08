@@ -32,6 +32,7 @@ use Closure;
 use InvalidArgumentException;
 use localzet\Server\Events\EventInterface;
 use LogicException;
+use Localzet\Server\Native\QuicEndpoint;
 use Throwable;
 
 /**
@@ -63,12 +64,57 @@ final class QuicSupervisorSlots
         Closure $onError,
         bool $pmtuSocket = false,
         ?Closure $onUdpError = null,
+        ?string $routingKey = null,
     ) {
         if ($count < 2 || $count > 65536) {
             throw new InvalidArgumentException('Invalid QUIC supervisor worker count.');
         }
-        $this->routingKey = random_bytes(32);
+        if ($routingKey !== null && strlen($routingKey) !== 32) {
+            throw new InvalidArgumentException('Invalid inherited QUIC routing key.');
+        }
+        $this->routingKey = $routingKey ?? random_bytes(32);
+        if (method_exists(QuicEndpoint::class, 'markBrokerSocketCloseOnExec')) {
+            QuicEndpoint::markBrokerSocketCloseOnExec($socket);
+        }
         $this->broker = new QuicSocketBroker($socket, $loop, array_fill(0, $count, null), $this->routingKey, $onError, $pmtuSocket, $onUdpError);
+    }
+
+    /** Только для приватного SCM_RIGHTS transfer, не для status/log. 
+     * @return array{key:string,count:int,slots:list<int>}
+     */
+    public function transferMetadata(): array
+    {
+        if ($this->closed || $this->pending !== null || count($this->channels) !== $this->count
+            || !method_exists(QuicEndpoint::class, 'markBrokerSocketCloseOnExec')) {
+            throw new LogicException('QUIC hot upgrade requires all worker slots and close-on-exec support.');
+        }
+        $slots = array_keys($this->channels);
+        sort($slots);
+        return ['key' => base64_encode($this->routingKey), 'count' => $this->count, 'slots' => $slots];
+    }
+
+    /** @return array<string,resource> */
+    public function transferResources(int $index): array
+    {
+        $this->transferMetadata();
+        $resources = [];
+        foreach ($this->channels as $worker => $channel) {
+            $resources["quic:{$index}:{$worker}"] = $channel->socket();
+        }
+        return $resources;
+    }
+
+    /** @param resource $socket Восстановленный master end, не worker end. */
+    public function adoptChannel(int $worker, $socket): void
+    {
+        if ($this->closed || $this->pending !== null || $worker < 0 || $worker >= $this->count
+            || isset($this->channels[$worker]) || !method_exists(QuicEndpoint::class, 'markBrokerSocketCloseOnExec')) {
+            throw new LogicException('Invalid inherited QUIC worker slot.');
+        }
+        QuicEndpoint::markBrokerSocketCloseOnExec($socket);
+        $channel = new QuicIpcChannel($socket);
+        $this->broker->setChannel($worker, $channel);
+        $this->channels[$worker] = $channel;
     }
 
     public function broker(): QuicSocketBroker
@@ -84,7 +130,17 @@ final class QuicSupervisorSlots
             throw new LogicException('QUIC supervisor slot is unavailable.');
         }
         [$brokerEnd, $workerEnd] = QuicIpcChannel::pair();
-        $this->pending = [$worker, $brokerEnd, $workerEnd];
+        try {
+            if (method_exists(QuicEndpoint::class, 'markBrokerSocketCloseOnExec')) {
+                QuicEndpoint::markBrokerSocketCloseOnExec($brokerEnd);
+                QuicEndpoint::markBrokerSocketCloseOnExec($workerEnd);
+            }
+            $this->pending = [$worker, $brokerEnd, $workerEnd];
+        } catch (Throwable $error) {
+            fclose($brokerEnd);
+            fclose($workerEnd);
+            throw $error;
+        }
     }
 
     /** Вызывается только в родителе после успешного fork. */
