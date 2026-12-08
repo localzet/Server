@@ -13,6 +13,7 @@ $options = [
     'streaming_receive' => getenv('LOCALZET_QUIC_STREAMING') ? 1 : 0,
     'manual_receive_credit' => getenv('LOCALZET_QUIC_MANUAL_CREDIT') ? 1 : 0,
     'max_streams' => 32,
+    'max_datagram_frame_size' => getenv('LOCALZET_QUIC_STREAMING') ? 0 : 1200,
 ];
 foreach (['', 'h3', 'h3-29', str_repeat('a', 256)] as $invalid) {
     try {
@@ -83,6 +84,12 @@ while (hrtime(true) < $deadline) {
         $heldCredits = [];
     }
     foreach ($endpoint->pollEvents() as $event) {
+        if ($event['type'] === 'datagram') {
+            if (!$endpoint->sendDatagram($event['connection_id'], $event['data'])) {
+                throw new RuntimeException('DATAGRAM echo not accepted.');
+            }
+            continue;
+        }
         if ($event['type'] === 'stream_reset' || $event['type'] === 'stream_closed') {
             if ($event['type'] === 'stream_reset' && $event['error_code'] === 55) {
                 $endpoint->submitStream($event['connection_id'], $event['stream_id'], 'reset-observed');
