@@ -322,9 +322,23 @@ fclose($connection);
 
 // Проверяем обе роли QUIC без native расширения. Заглушка хранит только
 // вызовы движка: управление направлениями, буфером и EOF проверяет PHP API.
-$quicEngine = new class () implements \localzet\Server\Transport\Quic\QuicStreamEngine {
+$quicEngine = new class () implements \localzet\Server\Transport\Quic\QuicStreamEngine, \localzet\Server\Transport\Quic\QuicDatagramEngine {
     public array $calls = [];
     public ?int $nextStream = null;
+    public int $datagramLimit = 1100;
+    public bool $acceptDatagram = true;
+    public int $progressCount = 0;
+
+    public function getMaxDatagramSize(int $connectionId): int
+    {
+        return $this->datagramLimit;
+    }
+
+    public function sendDatagram(int $connectionId, string $data): bool
+    {
+        $this->calls[] = ['datagram', $connectionId, $data];
+        return $this->acceptDatagram;
+    }
 
     public function openStream(int $connectionId, bool $bidirectional): ?int
     {
@@ -370,6 +384,7 @@ $quicEngine = new class () implements \localzet\Server\Transport\Quic\QuicStream
 
     public function changed(): void
     {
+        ++$this->progressCount;
     }
 };
 
@@ -385,6 +400,23 @@ foreach ([false, true] as $isServer) {
         $isServer,
     );
     transportOk($quic->isServer() === $isServer, 'QUIC preserves local endpoint role');
+    $receivedDatagrams = [];
+    $quic->onDatagram = static function ($connection, string $data) use (&$receivedDatagrams, $quic): void {
+        if ($connection !== $quic) {
+            throw new RuntimeException('Unexpected DATAGRAM connection.');
+        }
+        $receivedDatagrams[] = $data;
+    };
+    $quic->dispatch(['type' => 'datagram', 'data' => "binary\x00"]);
+    $quic->dispatch(['type' => 'datagram', 'data' => '']);
+    transportOk($receivedDatagrams === ["binary\x00", ''] && $quic->getStreams() === [], 'QUIC DATAGRAM preserves message boundaries without streams');
+    $progress = $quicEngine->progressCount;
+    $quicEngine->acceptDatagram = true;
+    transportOk($quic->getMaxDatagramSize() === 1100 && $quic->sendDatagram(''), 'QUIC DATAGRAM accepts empty message');
+    $quicEngine->acceptDatagram = false;
+    transportOk(!$quic->sendDatagram('blocked') && $quicEngine->progressCount === $progress + 2, 'QUIC DATAGRAM notifies runtime even when blocked');
+    $quicEngine->calls = [];
+
     $incoming = [];
     $quic->onStream = static function ($stream) use (&$incoming): void {
         $incoming[] = $stream->getId();

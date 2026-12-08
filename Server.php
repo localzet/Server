@@ -243,6 +243,9 @@ class Server
     /** Новый удалённый QUIC-поток. @var ?callable */
     public $onQuicStream = null;
 
+    /** Ненадёжное QUIC-сообщение. @var ?callable */
+    public $onQuicDatagram = null;
+
     /** Закрытое QUIC-соединение. @var ?callable */
     public $onQuicClose = null;
 
