@@ -87,8 +87,10 @@ foreach ([3, 2147483647] as $zone) {
     $output = $server->drainOutput();
     checkRouting($output !== [], 'Missing scoped handshake output.');
     foreach ($output as $packet) {
-        checkRouting($packet['address'] === $remote && ($packet['local_address'] ?? '') === $local,
-            'Scoped handshake output lost its zone.');
+        checkRouting(
+            $packet['address'] === $remote && ($packet['local_address'] ?? '') === $local,
+            'Scoped handshake output lost its zone.'
+        );
     }
     $snapshot = $server->getRoutingStats();
     $server->receive($initial, $remote, $local);

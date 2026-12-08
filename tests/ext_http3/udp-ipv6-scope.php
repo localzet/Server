@@ -28,8 +28,10 @@ try {
     QuicEndpoint::configureUdpPacketInfo($server, true);
     QuicEndpoint::configureUdpPacketInfo($client, true);
     foreach (["bin\0ary", '', str_repeat('p', 1452)] as $payload) {
-        scopeCheck(QuicEndpoint::sendUdpPacketFrom($client, $local, $payload, $peer) === strlen($payload),
-            'Scoped UDP input failed.');
+        scopeCheck(
+            QuicEndpoint::sendUdpPacketFrom($client, $local, $payload, $peer) === strlen($payload),
+            'Scoped UDP input failed.'
+        );
         $read = [$server];
         $write = $except = [];
         scopeCheck(stream_select($read, $write, $except, 2) === 1, 'Scoped UDP input missing.');
@@ -40,8 +42,10 @@ try {
             'local_address' => $local,
             'interface_index' => $scope,
         ], 'Scoped packet info mismatch: ' . json_encode($packet));
-        scopeCheck(QuicEndpoint::sendUdpPacketFrom($server, $peer, $payload, $local, $scope) === strlen($payload),
-            'Scoped UDP reply failed.');
+        scopeCheck(
+            QuicEndpoint::sendUdpPacketFrom($server, $peer, $payload, $local, $scope) === strlen($payload),
+            'Scoped UDP reply failed.'
+        );
         $read = [$client];
         $write = $except = [];
         scopeCheck(stream_select($read, $write, $except, 2) === 1, 'Scoped UDP reply missing.');
