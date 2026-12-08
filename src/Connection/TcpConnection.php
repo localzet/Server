@@ -110,6 +110,8 @@ class TcpConnection extends ConnectionInterface implements JsonSerializable, Byt
     protected int $tlsHandshakeTimerId = 0;
     protected bool $endWriteShutdown = false;
     protected bool $paused = false;
+    /** @var (Closure():int)|null Динамический бюджет чтения для raw relay. */
+    protected ?Closure $rawReadBudget = null;
     protected bool $destroyed = false;
     protected bool $sslHandshakeCompleted = false;
     protected ?Closure $sslHandshakeCompleteCallback = null;
@@ -529,6 +531,26 @@ class TcpConnection extends ConnectionInterface implements JsonSerializable, Byt
         }
     }
 
+    /**
+     * Ограничивает объём raw-данных за один шаг чтения и dispatch.
+     * Ноль приостанавливает чтение до явного resumeRecv().
+     * Протокольные frames не дробятся этим механизмом.
+     *
+     * @param (Closure():int)|null $budget
+     */
+    public function setRawReadBudget(?Closure $budget): void
+    {
+        $this->rawReadBudget = $budget;
+    }
+
+    private function rawReadLimit(): int
+    {
+        if ($this->rawReadBudget === null || $this->protocol !== null || $this->status !== self::STATUS_ESTABLISHED) {
+            return self::READ_BUFFER_SIZE;
+        }
+        return max(0, min(self::READ_BUFFER_SIZE, $this->maxPackageSize, ($this->rawReadBudget)()));
+    }
+
     /** @internal вызывается event loop при готовности socket к чтению. */
     public function baseRead($socket): void
     {
@@ -541,7 +563,12 @@ class TcpConnection extends ConnectionInterface implements JsonSerializable, Byt
             return;
         }
 
-        $buffer = @fread($socket, self::READ_BUFFER_SIZE);
+        $limit = $this->rawReadLimit();
+        if ($limit === 0) {
+            $this->pauseRecv();
+            return;
+        }
+        $buffer = @fread($socket, $limit);
         if ($buffer === '' || $buffer === false) {
             if (feof($socket)) {
                 $this->destroy();
@@ -816,6 +843,13 @@ class TcpConnection extends ConnectionInterface implements JsonSerializable, Byt
             $payloadLength = $length;
 
             try {
+                if ($this->protocol === null && $this->rawReadBudget !== null) {
+                    $payloadLength = min($length, $this->rawReadLimit());
+                    if ($payloadLength === 0) {
+                        $this->pauseRecv();
+                        return;
+                    }
+                }
                 if ($this->protocol !== null) {
                     $protocol = $this->protocol;
                     $payloadLength = (int)$protocol::input($this->recvBuffer, $this);
