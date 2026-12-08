@@ -114,7 +114,12 @@ async def run_streaming(address, trace):
             chunks.append(chunk)
         assert b"".join(chunks) == payload
         assert sum(e["fin"] for e in events) == 1 and events[-1]["fin"]
+        reader, writer = await client.create_stream()
+        writer.write(b"download")
+        writer.write_eof()
+        assert await asyncio.wait_for(reader.read(), 15) == payload
     print("NATIVE_RAW_QUIC_INCREMENTAL_RECEIVE=ok bytes=131072 window=4096")
+    print("NATIVE_RAW_QUIC_INCREMENTAL_WRITE=ok bytes=131072 buffer=4096")
 
 
 scenario = run_streaming if os.getenv("LOCALZET_QUIC_STREAMING") else run

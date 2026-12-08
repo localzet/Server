@@ -31,6 +31,29 @@ if (!is_resource($socket)) {
 stream_set_blocking($socket, false);
 $local = stream_socket_get_name($socket, false);
 file_put_contents($ready, $local);
+$downloads = [];
+$downloadPayload = str_repeat(implode('', array_map('chr', range(0, 255))), 512);
+$pump = static function (int $connectionId, int $streamId) use ($endpoint, &$downloads, $downloadPayload): void {
+    $id = $connectionId . ':' . $streamId;
+    if (!isset($downloads[$id])) {
+        return;
+    }
+    $offset = $downloads[$id];
+    $written = $endpoint->writeStream($connectionId, $streamId, substr($downloadPayload, $offset));
+    if ($written < 0 || $written > 4096) {
+        throw new RuntimeException('Unexpected incremental write size.');
+    }
+    $downloads[$id] += $written;
+    if ($written > 0 && $downloads[$id] < strlen($downloadPayload)) {
+        if ($endpoint->writeStream($connectionId, $streamId, 'must-not-be-accepted') !== 0) {
+            throw new RuntimeException('Unacknowledged block did not apply backpressure.');
+        }
+    }
+    if ($downloads[$id] === strlen($downloadPayload)) {
+        unset($downloads[$id]);
+        $endpoint->finishStream($connectionId, $streamId);
+    }
+};
 $deadline = hrtime(true) + 60_000_000_000;
 while (hrtime(true) < $deadline) {
     $read = [$socket];
@@ -48,6 +71,10 @@ while (hrtime(true) < $deadline) {
         $endpoint->handleTimeout();
     }
     foreach ($endpoint->pollEvents() as $event) {
+        if ($event['type'] === 'stream_writable') {
+            $pump($event['connection_id'], $event['stream_id']);
+            continue;
+        }
         if ($event['type'] === 'stream_data') {
             // Отмечаем каждую порцию отдельно: клиент проверяет offset и FIN.
             file_put_contents($trace, json_encode([
@@ -58,7 +85,12 @@ while (hrtime(true) < $deadline) {
                 'data' => base64_encode($event['data']),
             ]) . "\n", FILE_APPEND);
             if ($event['fin'] && $event['bidirectional']) {
-                $endpoint->submitStream($event['connection_id'], $event['stream_id'], 'received');
+                if ($event['data'] === 'download') {
+                    $downloads[$event['connection_id'] . ':' . $event['stream_id']] = 0;
+                    $pump($event['connection_id'], $event['stream_id']);
+                } else {
+                    $endpoint->submitStream($event['connection_id'], $event['stream_id'], 'received');
+                }
             }
             continue;
         }
