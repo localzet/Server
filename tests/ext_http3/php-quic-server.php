@@ -8,25 +8,12 @@ use localzet\Server\Transport\Quic\QuicConnection;
 use localzet\Server\Transport\Quic\QuicServerEngine;
 use localzet\Server\Transport\Quic\QuicStream;
 use localzet\Server\Events\Select;
+use localzet\Server;
 
 require dirname(__DIR__, 2) . '/vendor/autoload.php';
 
 [$script, $certificate, $key, $ready, $trace] = $argv;
-$engine = new QuicServerEngine([
-    'certificate' => $certificate,
-    'private_key' => $key,
-    'alpn' => 'localzet-php-test/1',
-    'max_body_bytes' => 4096,
-    'max_streams' => 32,
-]);
-$socket = stream_socket_server('udp://127.0.0.1:0', $errno, $error, STREAM_SERVER_BIND);
-if (!is_resource($socket)) {
-    throw new RuntimeException($error);
-}
-stream_set_blocking($socket, false);
-$local = stream_socket_get_name($socket, false);
-$loop = new Select();
-$engine->onConnection = static function (QuicConnection $connection) use ($trace): void {
+$onConnection = static function (QuicConnection $connection) use ($trace): void {
     if (!$connection->isIpV4() || $connection->getRemotePort() <= 0 || $connection->getLocalPort() <= 0) {
         throw new RuntimeException('Invalid QUIC connection address.');
     }
@@ -72,6 +59,57 @@ $engine->onConnection = static function (QuicConnection $connection) use ($trace
         $stream->onWritable($pump);
     };
 };
+if (getenv('LOCALZET_QUIC_SERVER_LISTENER')) {
+    $server = new Server('quic://127.0.0.1:0', [
+        'ssl' => ['local_cert' => $certificate, 'local_pk' => $key],
+        'quic' => ['alpn' => 'localzet-php-test/1', 'max_body_bytes' => 4096, 'max_streams' => 32],
+    ]);
+    $server->name = 'integration-raw-quic';
+    $server->count = 2;
+    try {
+        $server->listen();
+        throw new RuntimeException('QUIC accepted multiple workers.');
+    } catch (InvalidArgumentException) {
+        if (is_resource($server->getMainSocket())) {
+            throw new RuntimeException('Invalid QUIC listener acquired a socket.');
+        }
+    }
+    $server->count = 1;
+    $server->onQuicConnection = $onConnection;
+    $server->onQuicError = static function (Throwable $error): void {
+        fwrite(STDERR, (string)$error . "\n");
+    };
+    $server->onServerStart = static function (Server $server) use ($ready): void {
+        file_put_contents($ready, stream_socket_get_name($server->getMainSocket(), false));
+    };
+    $server->onServerStop = static function (Server $server) use ($trace): void {
+        file_put_contents($trace . '.stop', "clean\n");
+    };
+    Server::$pidFile = $ready . '.pid';
+    Server::$statusFile = $ready . '.status';
+    Server::$logFile = $ready . '.log';
+    Server::$stopTimeout = 3;
+    $argv = [$script, 'start'];
+    $_SERVER['argv'] = $argv;
+    Server::runAll();
+    return;
+}
+
+$engine = new QuicServerEngine([
+    'certificate' => $certificate,
+    'private_key' => $key,
+    'alpn' => 'localzet-php-test/1',
+    'max_body_bytes' => 4096,
+    'max_streams' => 32,
+]);
+$socket = stream_socket_server('udp://127.0.0.1:0', $errno, $error, STREAM_SERVER_BIND);
+if (!is_resource($socket)) {
+    throw new RuntimeException($error);
+}
+stream_set_blocking($socket, false);
+$local = stream_socket_get_name($socket, false);
+$loop = new Select();
+$engine->onConnection = $onConnection;
 $runtime = new DatagramTransportRuntime(
     $engine,
     $loop,

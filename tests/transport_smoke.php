@@ -320,3 +320,7 @@ transportOk($listener === null && $companion === null, 'listener close clears re
 fclose($connection);
 
 echo "TRANSPORT_CONTRACTS=ok\n";
+
+// quic:// разрешается в UDP carrier без подмены byte-stream кодеком.
+$quicDefinition = \localzet\Server\Protocols\ProtocolRegistry::resolveListener('quic://127.0.0.1:4433');
+transportOk($quicDefinition === ['scheme' => 'quic', 'transport' => 'udp', 'protocol' => null, 'socket' => 'udp://127.0.0.1:4433'], 'QUIC listener resolves to UDP carrier without codec');
