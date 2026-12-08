@@ -10,7 +10,8 @@ from aioquic.quic.configuration import QuicConfiguration
 
 async def run(address, trace):
     port = int(address.rsplit(":", 1)[1])
-    hosts = ("127.0.0.1", "127.0.0.2")
+    ipv6 = address.startswith("[")
+    hosts = ("::1",) if ipv6 else ("127.0.0.1", "127.0.0.2")
 
     async def echo(host, index):
         observed = []
@@ -35,9 +36,12 @@ async def run(address, trace):
 
     await asyncio.gather(*(echo(host, i) for host in hosts for i in range(4)))
     local = Path(trace + ".local").read_text().splitlines()
-    assert sorted(local) == sorted(f"{host}:{port}" for host in hosts for _ in range(4)), local
+    expected = [f"[{host}]:{port}" if ipv6 else f"{host}:{port}" for host in hosts for _ in range(4)]
+    assert sorted(local) == sorted(expected), local
     print("SERVER_QUIC_WILDCARD_SOURCE_SYMMETRY=ok")
     print("SERVER_QUIC_WILDCARD_LOCAL_ADDRESS=ok")
+    if ipv6:
+        print("SERVER_QUIC_WILDCARD_IPV6=ok")
 
 
 asyncio.run(asyncio.wait_for(run(sys.argv[1], sys.argv[2]), 15))

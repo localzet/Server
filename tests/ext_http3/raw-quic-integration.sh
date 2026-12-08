@@ -36,7 +36,7 @@ for _ in $(seq 1 100); do
     sleep 0.05
 done
 [[ -s "$DIR/ready" ]]
-if [[ "${LOCALZET_QUIC_WILDCARD:-0}" == "1" ]]; then
+if [[ "${LOCALZET_QUIC_WILDCARD:-0}" != "0" ]]; then
     python3 tests/ext_http3/quic-wildcard-client.py "$(cat "$DIR/ready")" "$DIR/trace"
 else
     python3 "tests/ext_http3/$FIXTURE-client.py" "$(cat "$DIR/ready")" "$DIR/trace"
@@ -47,7 +47,7 @@ if [[ "${LOCALZET_QUIC_SERVER_LISTENER:-0}" == "1" ]]; then
     if [[ "${LOCALZET_QUIC_WILDCARD:-0}" == "1" ]]; then
         BOUND="$(cat "$DIR/ready")"
         python3 tests/ext_http3/quic-rebinding.py "127.0.0.2:${BOUND##*:}" "$DIR/trace" --ip
-    else
+    elif [[ "${LOCALZET_QUIC_WILDCARD:-0}" == "0" ]]; then
         python3 tests/ext_http3/quic-rebinding.py "$(cat "$DIR/ready")" "$DIR/trace"
         python3 tests/ext_http3/quic-rebinding.py "$(cat "$DIR/ready")" "$DIR/trace" --ip
     fi

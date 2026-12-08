@@ -202,6 +202,14 @@ final class QuicListener
             || $packedHost === inet_pton('::ffff:0.0.0.0')) {
             throw new InvalidArgumentException('quic:// requires a concrete numeric local IP address.');
         }
+        if ($packetInfo === 1 && ((strlen($packedHost) === 16
+                && (substr($packedHost, 0, 12) === substr(inet_pton('::ffff:0.0.0.0'), 0, 12)
+                    || ord($packedHost[0]) === 0xff
+                    || (ord($packedHost[0]) === 0xfe && (ord($packedHost[1]) & 0xc0) === 0x80)))
+            || (strlen($packedHost) === 4 && ((ord($packedHost[0]) & 0xf0) === 0xe0
+                || $packedHost === "\xff\xff\xff\xff")))) {
+            throw new InvalidArgumentException('QUIC udp_pktinfo requires a unicast IPv4 or IPv6-only address.');
+        }
         Http3::validateTlsOptions($ssl);
         $options = $server->quicOptions;
         $alpn = $options['alpn'] ?? null;
