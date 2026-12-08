@@ -45,8 +45,7 @@ final class TcpProxy
     public function __construct(
         private readonly UpstreamPool $pool,
         private readonly float        $connectTimeout = 2.0,
-    )
-    {
+    ) {
     }
 
     /**
@@ -142,12 +141,12 @@ final class TcpProxy
                     $source->destroy();
                 }
             };
-            $client->onMessage = static fn(TcpConnection $source, mixed $data) => $forward($source, $backend, $data);
-            $backend->onMessage = static fn(AsyncTcpConnection $source, mixed $data) => $forward($source, $client, $data);
-            $backend->onBufferFull = static fn() => $client->pauseRecv();
-            $backend->onBufferDrain = static fn() => $client->resumeRecv();
-            $client->onBufferFull = static fn() => $backend->pauseRecv();
-            $client->onBufferDrain = static fn() => $backend->resumeRecv();
+            $client->onMessage = static fn (TcpConnection $source, mixed $data) => $forward($source, $backend, $data);
+            $backend->onMessage = static fn (AsyncTcpConnection $source, mixed $data) => $forward($source, $client, $data);
+            $backend->onBufferFull = static fn () => $client->pauseRecv();
+            $backend->onBufferDrain = static fn () => $client->resumeRecv();
+            $client->onBufferFull = static fn () => $backend->pauseRecv();
+            $client->onBufferDrain = static fn () => $backend->resumeRecv();
             $client->resumeRecv();
         };
         $backend->onError = function (AsyncTcpConnection $backend) use ($client, $upstream, $excluded, $release, &$connected): void {
