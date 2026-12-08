@@ -19,6 +19,16 @@ FIXTURE='tests/live_runtime_hooks.php'
 SERVER_PID=''
 
 cleanup() {
+    local rc=$?
+    if [[ "$rc" -ne 0 ]]; then
+        echo "Runtime lifecycle fixture failed (exit $rc)" >&2
+        for file in start.log server.log trace.log; do
+            if [[ -f "$RUNTIME_DIR/$file" ]]; then
+                echo "--- $file ---" >&2
+                cat "$RUNTIME_DIR/$file" >&2
+            fi
+        done
+    fi
     php "$FIXTURE" stop >/dev/null 2>&1 || true
     if [[ -n "$SERVER_PID" ]] && kill -0 "$SERVER_PID" >/dev/null 2>&1; then
         kill "$SERVER_PID" >/dev/null 2>&1 || true

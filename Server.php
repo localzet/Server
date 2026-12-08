@@ -41,6 +41,7 @@ use localzet\Server\Protocols\ProtocolRegistry;
 use localzet\Server\Runtime\HotUpgradeBroker;
 use localzet\Server\Runtime\ListenerSocket;
 use localzet\Server\Runtime\RollingReloadPolicy;
+use localzet\Server\Runtime\RuntimeSnapshotStore;
 use localzet\Server\Runtime\WorkerRestartPolicy;
 use RuntimeException;
 use stdClass;
@@ -1714,7 +1715,8 @@ class Server
                     throw new RuntimeException('Localzet Server is not running.');
                 }
                 $status = self::readJsonFile(self::$statusFile);
-                if (!(bool)($status['capabilities']['hot_upgrade'] ?? false)) {
+                if (!RuntimeSnapshotStore::matchesMaster($status, $pid)
+                    || !(bool)($status['capabilities']['hot_upgrade'] ?? false)) {
                     throw new RuntimeException(
                         'The running Localzet master does not advertise hot-upgrade support. '
                         . 'Use `restart -g` once when upgrading from an older Server version.'
@@ -2779,22 +2781,7 @@ class Server
 
     protected static function writeFileAtomically(string $file, string $contents, int $mode): void
     {
-        $directory = dirname($file);
-        if (!is_dir($directory) || is_link($directory)) {
-            return;
-        }
-        $tmp = $directory . DIRECTORY_SEPARATOR . '.' . basename($file) . '.' . bin2hex(random_bytes(12)) . '.tmp';
-        $handle = @fopen($tmp, 'x');
-        if (!is_resource($handle)) {
-            return;
-        }
-        @chmod($tmp, $mode);
-        $ok = fwrite($handle, $contents) === strlen($contents) && fflush($handle);
-        fclose($handle);
-        if ($ok) {
-            @rename($tmp, $file);
-        }
-        @unlink($tmp);
+        RuntimeSnapshotStore::writeAtomically($file, $contents, $mode);
     }
 
     protected static function writeMasterStatusSnapshot(): void
@@ -2860,8 +2847,8 @@ class Server
         }
 
         $connections = [];
-        foreach ($server->connections as $connection) {
-            if ($includeConnections) {
+        if ($includeConnections) {
+            foreach ($server->connections as $connection) {
                 $connections[] = $connection->jsonSerialize();
             }
         }
@@ -2921,11 +2908,15 @@ class Server
     /** CLI status/connections: обновляет workers через SIGWINCH и собирает snapshots. */
     protected static function displayRuntimeStatus(bool $includeConnections): void
     {
-        $master = self::readJsonFile(self::$statusFile) ?? [
-            'running' => true,
-            'master_pid' => self::readPidFile(self::$pidFile),
-            'servers' => [],
-        ];
+        $masterPid = self::readPidFile(self::$pidFile);
+        $master = self::readJsonFile(self::$statusFile);
+        if (!RuntimeSnapshotStore::matchesMaster($master, $masterPid)) {
+            $master = [
+                'running' => true,
+                'master_pid' => $masterPid,
+                'servers' => [],
+            ];
+        }
 
         $pids = [];
         foreach ($master['servers'] ?? [] as $server) {
@@ -2936,21 +2927,25 @@ class Server
             }
         }
 
-        if (defined('SIGWINCH')) {
+        $requestedAt = null;
+        $freshSnapshots = [];
+        if (defined('SIGWINCH') && function_exists('posix_kill') && $pids !== []) {
             $requestedAt = microtime(true);
             foreach ($pids as $pid) {
                 @posix_kill($pid, SIGWINCH);
             }
             $deadline = $requestedAt + max(0.05, self::$statusRefreshTimeout);
             do {
-                $fresh = 0;
                 foreach ($pids as $pid) {
+                    if (isset($freshSnapshots[$pid])) {
+                        continue;
+                    }
                     $snapshot = self::readJsonFile(self::workerStatusFile($pid));
-                    if (($snapshot['updated_at'] ?? 0) >= $requestedAt) {
-                        $fresh++;
+                    if (RuntimeSnapshotStore::matchesWorker($snapshot, $masterPid, $pid, $includeConnections, $requestedAt)) {
+                        $freshSnapshots[$pid] = $snapshot;
                     }
                 }
-                if ($fresh >= count($pids)) {
+                if (count($freshSnapshots) >= count($pids)) {
                     break;
                 }
                 usleep(20_000);
@@ -2959,8 +2954,11 @@ class Server
 
         $workers = [];
         foreach ($pids as $pid) {
-            $snapshot = self::readJsonFile(self::workerStatusFile($pid));
-            if ($snapshot !== null) {
+            // Сохраняем свежий ответ: следующий heartbeat мог уже заменить
+            // снимок без connection_details. Для status допустим последний
+            // известный heartbeat того же воркера; connections требует детали.
+            $snapshot = $freshSnapshots[$pid] ?? self::readJsonFile(self::workerStatusFile($pid));
+            if (RuntimeSnapshotStore::matchesWorker($snapshot, $masterPid, $pid, $includeConnections, $includeConnections ? $requestedAt : null)) {
                 if (!$includeConnections) {
                     unset($snapshot['connection_details']);
                 }
@@ -3019,12 +3017,7 @@ class Server
 
     protected static function readJsonFile(string $file): ?array
     {
-        $raw = @file_get_contents($file);
-        if ($raw === false || $raw === '') {
-            return null;
-        }
-        $data = json_decode($raw, true);
-        return is_array($data) ? $data : null;
+        return RuntimeSnapshotStore::readJson($file);
     }
 
     protected static function formatBytes(int $bytes): string
