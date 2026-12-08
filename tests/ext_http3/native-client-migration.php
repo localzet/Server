@@ -117,7 +117,7 @@ try {
                     break;
                 case 'local_path_validated':
                     if ($stage !== 'validating' || $event['local_address'] !== $candidate || $validated) {
-                        throw new RuntimeException('Unexpected local path validation.');
+                        throw new RuntimeException('Unexpected local path validation at ' . $stage . ': ' . json_encode($event));
                     }
                     $validated = true;
                     $stage = 'migrated';
@@ -128,7 +128,7 @@ try {
                     break;
                 case 'local_path_failed':
                     if ($stage !== 'failing' || $event['local_address'] !== $blackhole || $failed) {
-                        throw new RuntimeException('Unexpected local path failure.');
+                        throw new RuntimeException('Unexpected local path failure at ' . $stage . ': ' . json_encode($event));
                     }
                     $failed = true;
                     $stage = 'fallback';
