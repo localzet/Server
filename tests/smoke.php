@@ -204,6 +204,23 @@ ok($pipeSource->getStatus() === TcpConnection::STATUS_CLOSED && $pipeDestination
 fclose($sourcePeer);
 fclose($destinationPeer);
 
+// Rolling reload выбирает только один живой PID, без реальных сигналов и fork.
+$reloadPolicy = \localzet\Server\Runtime\RollingReloadPolicy::class;
+$pidFixture = [1 => [11 => 11, 12 => 12], 2 => [21 => 21], 3 => [31 => 31]];
+$reloadPlan = $reloadPolicy::plan($pidFixture, [1 => true, 2 => false], true);
+$firstReload = ['server_id' => 1, 'pid' => 11, 'graceful' => true];
+$secondReload = ['server_id' => 1, 'pid' => 12, 'graceful' => true];
+ok($reloadPlan === [$firstReload, $secondReload], 'rolling reload excludes non-reloadable and missing servers');
+ok($reloadPolicy::takeNext($reloadPlan, $pidFixture) === ['next' => $firstReload, 'remaining' => [$secondReload]], 'rolling reload selects exactly one worker');
+$replacementFixture = [1 => [12 => 12, 13 => 13]];
+ok($reloadPolicy::takeNext($reloadPlan, $replacementFixture) === ['next' => $secondReload, 'remaining' => []], 'rolling reload skips an exited PID without reloading replacement');
+ok($reloadPolicy::takeNext($reloadPlan, []) === ['next' => null, 'remaining' => []], 'rolling reload discards all stale tasks');
+ok($reloadPolicy::removeExited($reloadPlan, 12) === [$firstReload], 'rolling reload removes independently exited queued worker');
+$reloadCurrent = $firstReload + ['started_at' => 100.0];
+ok(!$reloadPolicy::gracefulDeadlineExpired($reloadCurrent, 102.99, 3.0) && $reloadPolicy::gracefulDeadlineExpired($reloadCurrent, 103.0, 3.0), 'rolling reload graceful timeout matches exact deadline');
+ok(!$reloadPolicy::gracefulDeadlineExpired(array_replace($reloadCurrent, ['started_at' => PHP_FLOAT_MAX]), 200.0, 3.0), 'rolling reload escalates only once until worker reap');
+ok(!$reloadPolicy::gracefulDeadlineExpired(array_replace($reloadCurrent, ['graceful' => false]), 200.0, 3.0), 'non-graceful reload timeout policy is unchanged');
+
 // Проверяем подключение внешних кодеков без копирования в namespace Server.
 $registry = \localzet\Server\Protocols\ProtocolRegistry::class;
 $registry::register('smoke+tcp', 'tcp', BatchSmokeProtocol::class, BatchSmokeProtocol::class);

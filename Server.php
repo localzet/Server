@@ -40,6 +40,7 @@ use localzet\Server\Protocols\Http3;
 use localzet\Server\Protocols\ProtocolRegistry;
 use localzet\Server\Runtime\HotUpgradeBroker;
 use localzet\Server\Runtime\ListenerSocket;
+use localzet\Server\Runtime\RollingReloadPolicy;
 use RuntimeException;
 use stdClass;
 use Throwable;
@@ -2277,9 +2278,7 @@ class Server
                 continue;
             }
 
-            if (self::$reloadCurrent !== null
-                && self::$reloadCurrent['graceful']
-                && microtime(true) - self::$reloadCurrent['started_at'] >= self::$stopTimeout) {
+            if (RollingReloadPolicy::gracefulDeadlineExpired(self::$reloadCurrent, microtime(true), self::$stopTimeout)) {
                 @posix_kill(self::$reloadCurrent['pid'], SIGKILL);
                 // Не сбрасываем reloadCurrent здесь: handleChildExit() завершит шаг
                 // и только после reap поднимет replacement worker.
@@ -2395,10 +2394,7 @@ class Server
         } else {
             // Worker мог умереть сам ещё до своей очереди reload. Новый процесс уже
             // считается replacement, поэтому старый PID из очереди можно удалить.
-            self::$reloadQueue = array_values(array_filter(
-                self::$reloadQueue,
-                static fn (array $item): bool => $item['pid'] !== $pid
-            ));
+            self::$reloadQueue = RollingReloadPolicy::removeExited(self::$reloadQueue, $pid);
         }
 
         self::writeMasterStatusSnapshot();
@@ -2597,20 +2593,17 @@ class Server
         }
         self::emitLifecycleEvent('Server::Master::Reload', ['graceful' => $graceful]);
 
-        self::$reloadQueue = [];
-        foreach (self::$pidMap as $serverId => $pids) {
-            $server = self::$servers[$serverId] ?? null;
-            if ($server === null || !$server->reloadable) {
-                continue;
-            }
-            foreach ($pids as $pid) {
-                self::$reloadQueue[] = [
-                    'server_id' => $serverId,
-                    'pid' => $pid,
-                    'graceful' => $graceful,
-                ];
-            }
+        // Пользовательский callback мог инициировать shutdown прямо во время reload.
+        if (self::$masterStopping) {
+            self::$reloadQueue = [];
+            self::$masterReloading = false;
+            return;
         }
+        $reloadable = [];
+        foreach (self::$servers as $serverId => $server) {
+            $reloadable[$serverId] = $server->reloadable;
+        }
+        self::$reloadQueue = RollingReloadPolicy::plan(self::$pidMap, $reloadable, $graceful);
 
         self::writeMasterStatusSnapshot();
         self::advanceRollingReload();
@@ -2629,16 +2622,23 @@ class Server
             return;
         }
 
-        while (($next = array_shift(self::$reloadQueue)) !== null) {
-            $serverId = $next['server_id'];
-            $pid = $next['pid'];
-            if (!isset(self::$pidMap[$serverId][$pid])) {
-                continue;
-            }
+        // Повторный вызов не должен начать второй шаг до reap текущего PID.
+        if (self::$reloadCurrent !== null) {
+            return;
+        }
 
+        $plan = RollingReloadPolicy::takeNext(self::$reloadQueue, self::$pidMap);
+        self::$reloadQueue = $plan['remaining'];
+        $next = $plan['next'];
+        if (self::$masterStopping) {
+            self::$reloadQueue = [];
+            self::$masterReloading = false;
+            return;
+        }
+        if ($next !== null) {
             self::$reloadCurrent = $next + ['started_at' => microtime(true)];
             $signal = $next['graceful'] && defined('SIGUSR2') ? SIGUSR2 : SIGUSR1;
-            @posix_kill($pid, $signal);
+            @posix_kill($next['pid'], $signal);
             self::writeMasterStatusSnapshot();
             return;
         }
