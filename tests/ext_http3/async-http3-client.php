@@ -58,7 +58,11 @@ function scenario(string $remote, string $caFile, string $mode): void
             }
         } elseif ($mode === 'request_timeout' || $mode === 'request_cancelled') {
             $cancelId = $client->request(
-                'GET', 'localhost', '/stall', [], '',
+                'GET',
+                'localhost',
+                '/stall',
+                [],
+                '',
                 static function (?Http3ClientResponse $response, ?Throwable $error) use ($client, $mode, &$completed): void {
                     if ($response !== null || $error === null || !$client->isConnected()
                         || !str_contains($error->getMessage(), $mode)) {
@@ -69,7 +73,11 @@ function scenario(string $remote, string $caFile, string $mode): void
                 $mode === 'request_timeout' ? 0.2 : 3.0
             );
             $survivorId = $client->request(
-                'GET', 'localhost', '/after-cancel', [], '',
+                'GET',
+                'localhost',
+                '/after-cancel',
+                [],
+                '',
                 static function (?Http3ClientResponse $response, ?Throwable $error) use ($client, &$completed): void {
                     if ($error !== null || $response === null || $response->body !== 'ok'
                         || $completed !== 1 || $client->cancelRequest($response->streamId)) {
@@ -78,7 +86,11 @@ function scenario(string $remote, string $caFile, string $mode): void
                     ++$completed;
                     // После отмены соединение должно принимать новые запросы.
                     $next = $client->request(
-                        'GET', 'localhost', '/get', [], '',
+                        'GET',
+                        'localhost',
+                        '/get',
+                        [],
+                        '',
                         static function (?Http3ClientResponse $response, ?Throwable $error) use ($client, &$completed): void {
                             if ($error !== null || $response === null || $response->body !== 'ok') {
                                 throw new RuntimeException('Unable to reuse HTTP/3 connection after cancellation.');
