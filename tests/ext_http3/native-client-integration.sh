@@ -12,7 +12,7 @@ cleanup() {
         wait "$PID" >/dev/null 2>&1 || true
     fi
     if [[ "$rc" -ne 0 ]]; then
-        cat "$DIR/server.log" "$DIR/http3.log" "$DIR/migration.log" >&2 || true
+        cat "$DIR/server.log" "$DIR/http3.log" "$DIR/migration.log" "$DIR/http3-migration.log" >&2 || true
     fi
     rm -rf "$DIR"
     return "$rc"
@@ -71,6 +71,20 @@ done
 php -d"extension=$EXTENSION" tests/ext_http3/native-client-migration.php "$(cat "$DIR/migration-ready")" "$DIR/cert.pem"
 kill -0 "$PID"
 php -d"extension=$EXTENSION" tests/ext_http3/async-client-migration.php "$(cat "$DIR/migration-ready")" "$DIR/cert.pem"
+kill -0 "$PID"
+# Отдельный native HTTP/3 peer: active migration с проверкой PATH_RESPONSE.
+kill "$PID"
+wait "$PID" || true
+PID=''
+php -d"extension=$EXTENSION" tests/ext_http3/native-http3-migration-peer.php "$DIR/cert.pem" "$DIR/key.pem" "$DIR/http3-migration-ready" >"$DIR/http3-migration.log" 2>&1 &
+PID=$!
+for _ in $(seq 1 100); do
+    [[ ! -s "$DIR/http3-migration-ready" ]] || break
+    kill -0 "$PID"
+    sleep 0.05
+done
+[[ -s "$DIR/http3-migration-ready" ]]
+php -d"extension=$EXTENSION" tests/ext_http3/native-http3-migration.php "$(cat "$DIR/http3-migration-ready")" "$DIR/cert.pem"
 kill -0 "$PID"
 php -d"extension=$EXTENSION" tests/ext_http3/native-routing-index.php "$DIR/cert.pem" "$DIR/key.pem"
 php -d"extension=$EXTENSION" tests/ext_http3/native-worker-routing.php "$DIR/cert.pem" "$DIR/key.pem"
