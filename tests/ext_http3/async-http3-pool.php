@@ -28,7 +28,12 @@ $submit = static function (Http3ClientPool $pool) use ($loop, &$submit, &$comple
     } elseif (($completed === 1 && $first !== $client) || ($completed === 2 && $first === $client)) {
         throw new RuntimeException('Pool reuse or lifetime rotation mismatch.');
     }
-    $id = $client->request('GET', 'localhost', '/get', [], '',
+    $id = $client->request(
+        'GET',
+        'localhost',
+        '/get',
+        [],
+        '',
         static function (?Http3ClientResponse $response, ?Throwable $error) use ($pool, $client, $loop, &$submit, &$completed): void {
             if ($error !== null || $response === null || $response->body !== 'ok') {
                 throw new RuntimeException('Pooled response mismatch.');
@@ -47,7 +52,9 @@ $submit = static function (Http3ClientPool $pool) use ($loop, &$submit, &$comple
             } else {
                 throw new RuntimeException('Unexpected duplicate pooled completion.');
             }
-        }, 5.0);
+        },
+        5.0
+    );
     if ($id === null || $pool->acquire() !== null || $pool->getConnectionCount() !== 1) {
         throw new RuntimeException('Pool exceeded connection or pending admission limit.');
     }
@@ -102,14 +109,21 @@ $pool->onAvailable = static function (Http3ClientPool $pool) use ($finish, &$old
         $old = $client;
         // Пул владеет lifecycle callbacks. Повторный acquire во время
         // незавершённого запроса открывает второй физический клиент.
-        $id = $client->request('GET', 'localhost', '/goaway', [], '',
+        $id = $client->request(
+            'GET',
+            'localhost',
+            '/goaway',
+            [],
+            '',
             static function (?Http3ClientResponse $response, ?Throwable $error) use ($client, $finish): void {
                 if ($error !== null || $response === null || $response->body !== 'ok'
                     || $client->isAcceptingRequests()) {
                     throw new RuntimeException('Accepted draining request interrupted.');
                 }
                 $finish();
-            }, 5.0);
+            },
+            5.0
+        );
         if ($id === null || $pool->acquire() !== null || $pool->getConnectionCount() !== 2) {
             throw new RuntimeException('Pool failed to open replacement within limit.');
         }
@@ -117,13 +131,20 @@ $pool->onAvailable = static function (Http3ClientPool $pool) use ($finish, &$old
         if ($old === $client || $pool->getConnectionCount() > 2) {
             throw new RuntimeException('Pool selected busy/draining client.');
         }
-        $id = $client->request('GET', 'localhost', '/get', [], '',
+        $id = $client->request(
+            'GET',
+            'localhost',
+            '/get',
+            [],
+            '',
             static function (?Http3ClientResponse $response, ?Throwable $error) use ($finish): void {
                 if ($error !== null || $response === null || $response->body !== 'ok') {
                     throw new RuntimeException('Replacement connection failed.');
                 }
                 $finish();
-            }, 5.0);
+            },
+            5.0
+        );
         if ($id === null) {
             throw new RuntimeException('No credit on replacement connection.');
         }
