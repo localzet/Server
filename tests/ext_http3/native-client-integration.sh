@@ -53,6 +53,7 @@ php -d"extension=$EXTENSION" tests/ext_http3/native-http3-handshake.php "$(cat "
 php -d"extension=$EXTENSION" tests/ext_http3/async-http3-client.php "$(cat "$DIR/http3-ready")" "$DIR/cert.pem" "$DIR/other-cert.pem"
 php -d"extension=$EXTENSION" tests/ext_http3/async-http3-streaming.php "$(cat "$DIR/http3-ready")" "$DIR/cert.pem"
 php -d"extension=$EXTENSION" tests/ext_http3/async-http3-goaway.php "$(cat "$DIR/http3-ready")" "$DIR/cert.pem"
+php -d"extension=$EXTENSION" tests/ext_http3/async-http3-pool.php "$(cat "$DIR/http3-ready")" "$DIR/cert.pem"
 kill -0 "$PID"
 # aioquic 1.2 не отправляет PATH_RESPONSE на новый чисто probing путь.
 # Для active migration используем отдельный ngtcp2 peer; остальные тесты — aioquic.

@@ -42,6 +42,8 @@ final class Http3Client
     private bool $started = false;
     private bool $connected = false;
     private ?string $goawayBoundary = null;
+    private readonly int $maxRequests;
+    private int $submittedRequests = 0;
     private bool $closing = false;
     private bool $closed = false;
     private bool $errorReported = false;
@@ -54,6 +56,8 @@ final class Http3Client
     public ?Closure $onClose = null;
     /** @var (Closure(Http3Client,string):void)|null */
     public ?Closure $onGoaway = null;
+    /** @var (Closure(Http3Client):void)|null */
+    public ?Closure $onIdle = null;
     /** @var (Closure(Throwable):void)|null */
     public ?Closure $onError = null;
 
@@ -94,6 +98,8 @@ final class Http3Client
             'max_half_open_connections' => 1,
             'manual_response_credit' => 1,
         ] + $options);
+        // Лимит native max_streams учитывает запросы за всю жизнь соединения.
+        $this->maxRequests = (int)($options['max_streams'] ?? 100);
     }
 
     /** Запускает handshake, не дожидаясь ответа peer-а. */
@@ -199,6 +205,7 @@ final class Http3Client
         if ($id === null) {
             return null;
         }
+        ++$this->submittedRequests;
         try {
             $timer = $this->loop->delay($timeout, function () use ($id): void {
                 if (isset($this->pending[$id])) {
@@ -294,7 +301,14 @@ final class Http3Client
     /** GOAWAY прекращает приём новых запросов, но не закрывает транспорт. */
     public function isAcceptingRequests(): bool
     {
-        return $this->isConnected() && $this->goawayBoundary === null;
+        return $this->isConnected() && $this->goawayBoundary === null
+            && $this->getRemainingRequestBudget() > 0;
+    }
+
+    /** Остаток локального lifetime limit, не транспортный stream credit. */
+    public function getRemainingRequestBudget(): int
+    {
+        return $this->maxRequests - $this->submittedRequests;
     }
 
     /** Десятичная граница stream ID, включая специальный shutdown notice. */
@@ -451,6 +465,9 @@ final class Http3Client
         unset($this->pending[$id]);
         $this->loop->offDelay($request['timer']);
         ($request['callback'])($response, $error);
+        if ($this->isConnected() && $this->pending === [] && $this->onIdle !== null) {
+            ($this->onIdle)($this);
+        }
     }
 
     private function shutdown(string $reason): void
