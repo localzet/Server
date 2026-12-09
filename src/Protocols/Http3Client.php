@@ -33,8 +33,11 @@ final class Http3Client
     private readonly string $remoteAddress;
     private ?Http3Endpoint $endpoint;
     private ?DatagramTransportRuntime $runtime = null;
-    /** @var resource|null */
-    private $socket = null;
+    /** @var array<string,resource> */
+    private array $sockets = [];
+    private ?string $localAddress = null;
+    private ?string $candidateAddress = null;
+    private readonly bool $migrationEnabled;
     private ?int $connectionId = null;
     private ?int $handshakeTimer = null;
     /** @var array<int,array{callback:Closure(?Http3ClientResponse,?Throwable):void,timer:int,headers:?Closure,data:?Closure,writable:?Closure,upload:bool}> */
@@ -58,6 +61,8 @@ final class Http3Client
     public ?Closure $onGoaway = null;
     /** @var (Closure(Http3Client):void)|null */
     public ?Closure $onIdle = null;
+    /** @var (Closure(Http3Client,string,bool):void)|null */
+    public ?Closure $onMigration = null;
     /** @var (Closure(Throwable):void)|null */
     public ?Closure $onError = null;
 
@@ -77,7 +82,7 @@ final class Http3Client
         }
         $this->remoteAddress = (string)$remote;
         $allowed = ['ca_file', 'max_streams', 'max_header_bytes', 'max_header_count',
-            'max_body_bytes', 'max_buffer_bytes', 'idle_timeout_ms', 'max_output_bytes'];
+            'max_body_bytes', 'max_buffer_bytes', 'idle_timeout_ms', 'max_output_bytes', 'client_migration'];
         foreach (array_keys($options) as $key) {
             if (!in_array($key, $allowed, true)) {
                 throw new InvalidArgumentException("Unknown HTTP/3 client option {$key}.");
@@ -90,6 +95,14 @@ final class Http3Client
             || !method_exists(Http3Endpoint::class, 'writeRequestBody')
             || !method_exists(Http3Endpoint::class, 'finishRequestBody')) {
             throw new LogicException('Native HTTP/3 client extension is unavailable or outdated.');
+        }
+        $migration = $options['client_migration'] ?? 0;
+        if ($migration !== 0 && $migration !== 1) {
+            throw new InvalidArgumentException('client_migration must be integer 0 or 1.');
+        }
+        $this->migrationEnabled = $migration === 1;
+        if ($this->migrationEnabled && !method_exists(Http3Endpoint::class, 'migrateLocalAddress')) {
+            throw new LogicException('Native HTTP/3 migration is unavailable.');
         }
         // Нельзя переключить роль, отключить проверку TLS или заменить ALPN.
         $this->endpoint = new Http3Endpoint([
@@ -110,18 +123,8 @@ final class Http3Client
         }
         $this->started = true;
         try {
-            $socket = @stream_socket_client('udp://' . $this->remoteAddress, $errno, $error, 0, STREAM_CLIENT_CONNECT);
-            if (!is_resource($socket)) {
-                throw new RuntimeException('Unable to open HTTP/3 UDP socket: ' . $error, $errno);
-            }
-            $this->socket = $socket;
-            if (!stream_set_blocking($socket, false)) {
-                throw new RuntimeException('Unable to configure nonblocking HTTP/3 UDP socket.');
-            }
-            $local = stream_socket_get_name($socket, false);
-            if (!is_string($local) || $local === '') {
-                throw new RuntimeException('Unable to determine local HTTP/3 address.');
-            }
+            [$local, $socket] = $this->openPath();
+            $this->localAddress = $local;
             $this->runtime = new DatagramTransportRuntime(
                 new Http3PacketEngine($this->endpoint),
                 $this->loop,
@@ -135,9 +138,10 @@ final class Http3Client
                     $this->bytesWritten += $bytes;
                 },
                 $this->fail(...),
+                multiPath: $this->migrationEnabled,
             );
             $this->connectionId = $this->endpoint->connect($this->remoteAddress, $local, $this->serverName);
-            $this->loop->onReadable($socket, $this->readDatagrams(...));
+            $this->watchPath($local, $socket);
             $this->handshakeTimer = $this->loop->delay($this->handshakeTimeout, function (): void {
                 $this->handshakeTimer = null;
                 if (!$this->connected && !$this->closed) {
@@ -338,18 +342,143 @@ final class Http3Client
         $this->runtime?->refreshTimeout();
     }
 
-    private function readDatagrams(): void
+    /** @return array{string,resource} */
+    private function openPath(?string $bind = null): array
+    {
+        $context = stream_context_create($bind === null ? [] : ['socket' => ['bindto' => $bind]]);
+        $socket = @stream_socket_client('udp://' . $this->remoteAddress, $errno, $error, 0, STREAM_CLIENT_CONNECT, $context);
+        if (!is_resource($socket)) {
+            throw new RuntimeException('Unable to open HTTP/3 UDP socket: ' . $error, $errno);
+        }
+        try {
+            if (!stream_set_blocking($socket, false)) {
+                throw new RuntimeException('Unable to configure nonblocking HTTP/3 UDP socket.');
+            }
+            $local = stream_socket_get_name($socket, false);
+            if (!is_string($local) || $local === '') {
+                throw new RuntimeException('Unable to determine local HTTP/3 address.');
+            }
+            $local = (string)QuicAddress::parse($local);
+            if (isset($this->sockets[$local])) {
+                throw new RuntimeException('HTTP/3 UDP path already exists.');
+            }
+            $this->sockets[$local] = $socket;
+            return [$local, $socket];
+        } catch (Throwable $error) {
+            fclose($socket);
+            throw $error;
+        }
+    }
+
+    /** @param resource $socket */
+    private function watchPath(string $local, $socket): void
+    {
+        $this->loop->onReadable($socket, function () use ($local, $socket): void {
+            if (($this->sockets[$local] ?? null) === $socket) {
+                $this->readDatagrams($local);
+            }
+        });
+    }
+
+    private function retirePath(string $local): void
+    {
+        $this->runtime?->removePath($local);
+        $socket = $this->sockets[$local] ?? null;
+        unset($this->sockets[$local]);
+        if (is_resource($socket)) {
+            $this->loop->offReadable($socket);
+            fclose($socket);
+        }
+    }
+
+    public function getLocalAddress(): ?string
+    {
+        return $this->localAddress;
+    }
+
+    /** true означает запуск проверки, а не завершённую миграцию. */
+    public function migrate(string $localIp, int $port = 0): bool
+    {
+        if (!$this->migrationEnabled) {
+            throw new LogicException('HTTP/3 client migration is disabled.');
+        }
+        if (!$this->isConnected() || $this->endpoint === null || $this->runtime === null
+            || $this->connectionId === null || $this->candidateAddress !== null) {
+            return false;
+        }
+        $packed = filter_var($localIp, FILTER_VALIDATE_IP) !== false ? inet_pton($localIp) : false;
+        if ($packed === false || $port < 0 || $port > 65535
+            || $packed === str_repeat("\0", strlen($packed)) || $packed === inet_pton('::ffff:0.0.0.0')
+            || (strlen($packed) === 16) !== str_starts_with($this->remoteAddress, '[')) {
+            throw new InvalidArgumentException('Migration requires a concrete same-family local IP and valid port.');
+        }
+        // QuicAddress также отвергает unscoped link-local.
+        $address = QuicAddress::fromPacked($packed, $port ?: 1);
+        $bind = ($address->family() === 6 ? '[' . $address->ip . ']' : $address->ip) . ':' . $port;
+        [$local, $socket] = $this->openPath($bind);
+        try {
+            $actual = QuicAddress::parse($local);
+            if ($actual->packed !== $packed || ($port !== 0 && $actual->port !== $port)) {
+                throw new RuntimeException('UDP bind did not select the requested migration address.');
+            }
+            $this->runtime->addPath($local, $socket);
+            $this->candidateAddress = $local;
+            $this->watchPath($local, $socket);
+            if (!$this->endpoint->migrateLocalAddress($this->connectionId, $local)) {
+                $this->candidateAddress = null;
+                $this->retirePath($local);
+                return false;
+            }
+        } catch (Throwable $error) {
+            $this->candidateAddress = null;
+            $this->retirePath($local);
+            // Фатальное native событие closed может быть уже в очереди.
+            $this->dispatchEvents();
+            throw $error;
+        }
+        try {
+            $this->progress();
+        } catch (Throwable $error) {
+            $this->fail($error);
+            throw $error;
+        }
+        return true;
+    }
+
+    private function handleMigration(string $address, bool $success): void
+    {
+        if ($this->candidateAddress !== $address || $this->localAddress === null) {
+            throw new LogicException('Unexpected HTTP/3 migration result.');
+        }
+        $this->candidateAddress = null;
+        if ($success) {
+            $previous = $this->localAddress;
+            $this->localAddress = $address;
+            $this->retirePath($previous);
+        } else {
+            $this->retirePath($address);
+        }
+        if ($this->onMigration !== null) {
+            ($this->onMigration)($this, $address, $success);
+        }
+    }
+
+    private function readDatagrams(string $local): void
     {
         try {
-            // Ограничиваем обработку за tick, чтобы не монополизировать loop.
-            for ($i = 0; $i < 32 && !$this->closed && is_resource($this->socket); ++$i) {
-                $packet = DatagramSocketIo::receive($this->socket);
+            // Ограничиваем обработку за tick для каждого активного сокета.
+            for ($i = 0; $i < 32 && !$this->closed; ++$i) {
+                $socket = $this->sockets[$local] ?? null;
+                if (!is_resource($socket)) {
+                    break;
+                }
+                $packet = DatagramSocketIo::receive($socket);
                 if ($packet === null) {
                     break;
                 }
                 if ($packet['datagram'] !== '') {
                     // Сокет connected: ядро ОС фильтрует чужие UDP tuple.
-                    $this->runtime?->receive($packet['datagram'], $this->remoteAddress);
+                    $this->runtime?->receive($packet['datagram'], $this->remoteAddress, $local);
                 }
             }
         } catch (Throwable $error) {
@@ -379,6 +508,10 @@ final class Http3Client
                     if ($this->onConnect !== null) {
                         ($this->onConnect)($this);
                     }
+                    break;
+                case 'local_path_validated':
+                case 'local_path_failed':
+                    $this->handleMigration($event['local_address'], $event['type'] === 'local_path_validated');
                     break;
                 case 'goaway':
                     $this->handleGoaway($event['first_rejected_stream_id']);
@@ -560,11 +693,11 @@ final class Http3Client
         $this->pending = [];
         $this->runtime?->close();
         $this->runtime = null;
-        if (is_resource($this->socket)) {
-            $this->loop->offReadable($this->socket);
-            fclose($this->socket);
+        foreach (array_keys($this->sockets) as $local) {
+            $this->retirePath($local);
         }
-        $this->socket = null;
+        $this->localAddress = null;
+        $this->candidateAddress = null;
         $this->endpoint = null;
     }
 }
