@@ -143,4 +143,42 @@ $plainServer = new Server('http://127.0.0.1:' . (int)getenv('LOCALZET_TEST_HTTP_
 $plainServer->name = 'integration-http';
 $plainServer->onHttpRequest = $handleRequest;
 
+// Отдельный concrete HTTPS listener сохраняет исходный wildcard сценарий.
+$migrationServer = new Server('https://127.0.0.1:' . (int)getenv('LOCALZET_TEST_HTTP3_MIGRATION_PORT'), [
+    'ssl' => [
+        'local_cert' => (string)getenv('LOCALZET_TEST_HTTP3_CERT'),
+        'local_pk' => (string)getenv('LOCALZET_TEST_HTTP3_KEY'),
+    ],
+]);
+$migrationServer->name = 'integration-http3-migration';
+$migrationServer->count = 2;
+$migrationServer->http3Options = ['allow_rebinding' => 1, 'allow_ip_migration' => 1];
+$migrationServer->onConnect = static function ($connection): void {
+    if ($connection instanceof Http3Connection) {
+        $connection->context->initialAddress = $connection->getRemoteAddress();
+        $connection->context->initialId = $connection->id;
+    }
+};
+$migrationServer->onHttp3PathValidated = static function (Http3Connection $connection, string $previous): void {
+    if ($connection->context->initialAddress !== $previous || $connection->context->initialId !== $connection->id
+        || ($connection->server->connections[$connection->id] ?? null) !== $connection
+        || $connection->getRemoteAddress() === $previous) {
+        throw new RuntimeException('HTTP/3 migration changed connection identity or missed path validation.');
+    }
+    $connection->context->validatedAddress = $connection->getRemoteAddress();
+};
+$migrationServer->onHttpRequest = static function (HttpRequestInterface $request, $connection): void {
+    if (!$connection instanceof Http3Connection || $request->getPath() !== '/migration'
+        || $connection->context->initialId !== $connection->id
+        || ($connection->context->validatedAddress ?? $connection->context->initialAddress) !== $connection->getRemoteAddress()) {
+        throw new RuntimeException('HTTP/3 application observed an unvalidated peer address or changed identity.');
+    }
+    // Клиентский PATH_RESPONSE не доказывает, что сервер уже проверил
+    // обратный путь. До своего path_validated сервер публикует старый адрес.
+    $request->respond(200, [
+        'x-peer-address' => $connection->getRemoteAddress(),
+        'x-validated-address' => $connection->context->validatedAddress ?? 'none',
+    ], hash('sha256', $request->getBody()));
+};
+
 Server::runAll();

@@ -38,7 +38,7 @@ final class Http3Connection extends ConnectionInterface implements JsonSerializa
      */
     public function __construct(
         private readonly int $connectionId,
-        private readonly string $remoteAddress,
+        private string $remoteAddress,
         private readonly string $localAddress,
         Server $server,
     ) {
@@ -156,6 +156,14 @@ final class Http3Connection extends ConnectionInterface implements JsonSerializa
             }
         }
         $this->server = null;
+    }
+
+    /** @internal Только после проверки PATH_RESPONSE нативным endpoint-ом. */
+    public function nativePathValidated(string $remoteAddress): void
+    {
+        if (!$this->closed) {
+            $this->remoteAddress = $remoteAddress;
+        }
     }
 
     /**

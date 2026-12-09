@@ -96,6 +96,40 @@ final class Http3
     }
 
     /**
+     * Разрешаем только явный opt-in на конкретном unscoped listener IP.
+     * Wildcard/dual-stack migration требует packet info и отдельной проверки.
+     *
+     * @return array<string,int>
+     */
+    public static function migrationOptions(Server $server): array
+    {
+        $options = $server->http3Options;
+        foreach ($options as $name => $value) {
+            if (!in_array($name, ['allow_rebinding', 'allow_ip_migration'], true)
+                || ($value !== 0 && $value !== 1)) {
+                throw new InvalidArgumentException('Invalid HTTP/3 listener migration option: ' . $name);
+            }
+        }
+        if (($options['allow_ip_migration'] ?? 0) === 1 && ($options['allow_rebinding'] ?? 0) !== 1) {
+            throw new InvalidArgumentException('HTTP/3 allow_ip_migration requires allow_rebinding.');
+        }
+        if (($options['allow_rebinding'] ?? 0) === 1) {
+            self::assertAvailable();
+            if (!method_exists(Http3Endpoint::class, 'migrateLocalAddress')) {
+                throw new RuntimeException('Native HTTP/3 migration extension is outdated.');
+            }
+            $host = trim((string)parse_url($server->getSocketName(), PHP_URL_HOST), '[]');
+            $packed = filter_var($host, FILTER_VALIDATE_IP) !== false ? inet_pton($host) : false;
+            if ($packed === false || $packed === str_repeat("\0", strlen($packed))
+                || (strlen($packed) === 16 && (substr($packed, 0, 12) === str_repeat("\0", 10) . "\xff\xff"
+                    || (ord($packed[0]) === 0xfe && (ord($packed[1]) & 0xc0) === 0x80)))) {
+                throw new InvalidArgumentException('HTTP/3 migration requires a concrete unscoped listener IP.');
+            }
+        }
+        return $options;
+    }
+
+    /**
      * Create the native endpoint and initialize per-listener state.
      *
      * @param Server $server Listener that owns the endpoint.
@@ -134,7 +168,7 @@ final class Http3
             }
             $options['private_key_password'] = $sslOptions['passphrase'];
         }
-        $endpoint = new Http3Endpoint($options);
+        $endpoint = new Http3Endpoint($options + self::migrationOptions($server));
 
         $runtime = new DatagramTransportRuntime(
             new Http3PacketEngine($endpoint),
@@ -392,6 +426,23 @@ final class Http3
                 unset($state['connections'][$connectionId]);
                 if ($connection instanceof Http3Connection) {
                     $connection->nativeClosed();
+                }
+                continue;
+            }
+
+            if ($type === 'path_validated') {
+                $connection = $state['connections'][$connectionId] ?? null;
+                if ($connection !== null) {
+                    $previous = $connection->getRemoteAddress();
+                    $connection->nativePathValidated((string)$event['remote_address']);
+                    if ($previous !== $connection->getRemoteAddress() && $server->onHttp3PathValidated !== null) {
+                        try {
+                            ($server->onHttp3PathValidated)($connection, $previous);
+                        } catch (Throwable $e) {
+                            Server::log($e);
+                            $connection->close();
+                        }
+                    }
                 }
                 continue;
             }
