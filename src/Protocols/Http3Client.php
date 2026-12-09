@@ -41,6 +41,7 @@ final class Http3Client
     private array $pending = [];
     private bool $started = false;
     private bool $connected = false;
+    private ?string $goawayBoundary = null;
     private bool $closing = false;
     private bool $closed = false;
     private bool $errorReported = false;
@@ -51,6 +52,8 @@ final class Http3Client
     public ?Closure $onConnect = null;
     /** @var (Closure(Http3Client,string):void)|null */
     public ?Closure $onClose = null;
+    /** @var (Closure(Http3Client,string):void)|null */
+    public ?Closure $onGoaway = null;
     /** @var (Closure(Throwable):void)|null */
     public ?Closure $onError = null;
 
@@ -167,8 +170,8 @@ final class Http3Client
         bool $streamUpload = false,
         ?Closure $onWritable = null,
     ): ?int {
-        if (!$this->isConnected() || $this->endpoint === null || $this->connectionId === null) {
-            throw new LogicException('HTTP/3 client is not connected.');
+        if (!$this->isAcceptingRequests() || $this->endpoint === null || $this->connectionId === null) {
+            throw new LogicException('HTTP/3 client is not accepting new requests.');
         }
         if (!is_finite($timeout) || $timeout <= 0) {
             throw new InvalidArgumentException('Invalid HTTP/3 request timeout.');
@@ -288,6 +291,18 @@ final class Http3Client
         return $this->connected && !$this->closing && !$this->closed;
     }
 
+    /** GOAWAY прекращает приём новых запросов, но не закрывает транспорт. */
+    public function isAcceptingRequests(): bool
+    {
+        return $this->isConnected() && $this->goawayBoundary === null;
+    }
+
+    /** Десятичная граница stream ID, включая специальный shutdown notice. */
+    public function getGoawayBoundary(): ?string
+    {
+        return $this->goawayBoundary;
+    }
+
     public function isClosed(): bool
     {
         return $this->closed;
@@ -351,6 +366,9 @@ final class Http3Client
                         ($this->onConnect)($this);
                     }
                     break;
+                case 'goaway':
+                    $this->handleGoaway($event['first_rejected_stream_id']);
+                    break;
                 case 'request_writable':
                     // ACK может быть уже в извлечённом batch при локальной отмене.
                     $callback = $this->pending[$event['stream_id']]['writable'] ?? null;
@@ -388,6 +406,23 @@ final class Http3Client
                     return;
                 default:
                     throw new LogicException('Unknown HTTP/3 client event.');
+            }
+        }
+    }
+
+    private function handleGoaway(string $boundary): void
+    {
+        $this->goawayBoundary = $boundary;
+        // Приложение может открыть другое соединение, пока принятые запросы
+        // продолжают работу. Автоматического replay не выполняем.
+        if ($this->onGoaway !== null) {
+            ($this->onGoaway)($this, $boundary);
+        }
+        foreach (array_keys($this->pending) as $id) {
+            // Реальные локальные ID ограничены max_streams; сравнение с
+            // десятичной QUIC varint не требует приведения границы к int.
+            if ($id >= $boundary) {
+                $this->cancelPending($id, 'request_rejected_goaway');
             }
         }
     }
