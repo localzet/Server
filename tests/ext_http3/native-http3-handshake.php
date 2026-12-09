@@ -139,7 +139,9 @@ function verifyHttp3Handshake(string $remote, string $ca, string $name, bool $su
                     ++$responses;
                 } elseif ($event['type'] === 'closed') {
                     if ($success || $connected) {
-                        throw new RuntimeException('Verified HTTP/3 client closed before SETTINGS: ' . json_encode($event));
+                        throw new RuntimeException('Verified HTTP/3 client closed before all responses: '
+                            . json_encode(['event' => $event, 'connected' => $connected,
+                                'responses' => $responses, 'pending_streams' => array_keys($pending)]));
                     }
                     if ($endpoint->getRoutingStats() !== ['connections' => 0, 'active_cids' => 0, 'initial_aliases' => 0]) {
                         throw new RuntimeException('Rejected HTTP/3 handshake leaked routing entries.');
@@ -163,7 +165,9 @@ function verifyHttp3Handshake(string $remote, string $ca, string $name, bool $su
                 return;
             }
         }
-        throw new RuntimeException('HTTP/3 client test exceeded deadline.');
+        throw new RuntimeException('HTTP/3 client test exceeded deadline: '
+            . json_encode(['connected' => $connected, 'responses' => $responses,
+                'pending_streams' => array_keys($pending)]));
     } finally {
         fclose($socket);
     }

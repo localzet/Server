@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 
 from aioquic.asyncio import QuicConnectionProtocol, serve
-from aioquic.h3.connection import H3Connection
+from aioquic.h3.connection import FrameType, H3Connection, encode_frame
 from aioquic.h3.events import HeadersReceived, DataReceived
 from aioquic.quic.configuration import QuicConfiguration
 from aioquic.quic.events import ProtocolNegotiated
@@ -44,9 +44,15 @@ async def run(certificate, key, ready, settings):
             elif path == b"/cached":
                 self.http.send_headers(stream_id, [(b":status", b"304"), (b"content-length", b"9999999")], end_stream=True)
             elif path == b"/echo":
-                self.http.send_headers(stream_id, [(b":status", b"103"), (b"link", b"</hint>; rel=preload")])
+                # aioquic 1.2 считает вторую секцию HEADERS трейлерами,
+                # даже после 1xx. Формируем корректную промежуточную секцию
+                # через QPACK и HEADERS frame, не меняя state финального ответа.
+                hint = self.http._encode_headers(
+                    stream_id, [(b":status", b"103"), (b"link", b"</hint>; rel=preload")]
+                )
+                self._quic.send_stream_data(stream_id, encode_frame(FrameType.HEADERS, hint), end_stream=False)
                 self.http.send_headers(stream_id, [(b":status", b"200"), (b"content-length", str(len(body)).encode()), (b"set-cookie", b"a=1"), (b"set-cookie", b"b=2")])
-                self.http.send_data(stream_id, bytes(body))
+                self.http.send_data(stream_id, bytes(body), end_stream=False)
                 self.http.send_headers(stream_id, [(b"x-trailer", b"done")], end_stream=True)
             elif path == b"/get":
                 self.http.send_headers(stream_id, [(b":status", b"200"), (b"content-length", b"2")])
