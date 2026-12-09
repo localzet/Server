@@ -63,6 +63,9 @@ $client->onConnect = static function (Http3Client $client) use ($finish, &$accep
     }
 };
 $client->onGoaway = static function (Http3Client $client, string $boundary) use (&$boundaries): void {
+    if ($boundaries !== [] && $boundary === end($boundaries)) {
+        throw new RuntimeException('Duplicate GOAWAY notification.');
+    }
     $boundaries[] = $boundary;
     if (!$client->isConnected() || $client->isAcceptingRequests() || $client->getGoawayBoundary() !== $boundary) {
         throw new RuntimeException('GOAWAY state mismatch.');
