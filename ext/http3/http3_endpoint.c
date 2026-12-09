@@ -897,8 +897,7 @@ static int h3_valid_authority(const zend_string *authority)
         for (i = host_start; i < host_end; i++) {
             unsigned char ch = (unsigned char)ZSTR_VAL(authority)[i];
             if (ch != 0 && ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')
-                || (ch >= '0' && ch <= '9') || strchr("-._~!            if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')
-                || (ch >= '0' && ch <= '9') || strchr("-._~!$&'()*+,;=", ch) != NULL) continue;'()*+,;=", ch) != NULL)) continue;
+                || (ch >= '0' && ch <= '9') || strchr("-._~!$&'()*+,;=", ch) != NULL)) continue;
             if (ch == '%' && i + 2 < host_end
                 && ((ZSTR_VAL(authority)[i + 1] >= '0' && ZSTR_VAL(authority)[i + 1] <= '9')
                     || (ZSTR_VAL(authority)[i + 1] >= 'a' && ZSTR_VAL(authority)[i + 1] <= 'f')
