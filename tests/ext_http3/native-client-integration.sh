@@ -85,6 +85,7 @@ for _ in $(seq 1 100); do
 done
 [[ -s "$DIR/http3-migration-ready" ]]
 php -d"extension=$EXTENSION" tests/ext_http3/native-http3-migration.php "$(cat "$DIR/http3-migration-ready")" "$DIR/cert.pem"
+php -d"extension=$EXTENSION" tests/ext_http3/async-http3-migration.php "$(cat "$DIR/http3-migration-ready")" "$DIR/cert.pem"
 kill -0 "$PID"
 php -d"extension=$EXTENSION" tests/ext_http3/native-routing-index.php "$DIR/cert.pem" "$DIR/key.pem"
 php -d"extension=$EXTENSION" tests/ext_http3/native-worker-routing.php "$DIR/cert.pem" "$DIR/key.pem"
