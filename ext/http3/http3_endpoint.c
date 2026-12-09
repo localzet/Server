@@ -2003,7 +2003,7 @@ static h3_connection *h3_find_connection(h3_endpoint *endpoint,
     if (connection != NULL) {
         zend_bool same_remote = connection->remote_len == remote_len
             && memcmp(&connection->remote, remote, remote_len) == 0;
-        if (same_remote || (endpoint->raw_mode && endpoint->local_is_server
+        if (same_remote || (endpoint->local_is_server
             && endpoint->allow_rebinding && connection->connected && short_header
             && connection->remote.ss_family == remote->ss_family
             && quic_scope_id(&connection->remote) == quic_scope_id(remote)
@@ -2180,8 +2180,8 @@ static int h3_create_connection(h3_endpoint *endpoint, const ngtcp2_pkt_hd *hd,
     callbacks.get_new_connection_id = h3_get_new_cid;
     callbacks.remove_connection_id = h3_remove_cid;
     callbacks.get_path_challenge_data = ngtcp2_crypto_get_path_challenge_data_cb;
-    if (endpoint->raw_mode && ((endpoint->local_is_server && endpoint->allow_rebinding)
-        || (!endpoint->local_is_server && endpoint->client_migration)))
+    if ((endpoint->local_is_server && endpoint->allow_rebinding)
+        || (!endpoint->local_is_server && endpoint->client_migration))
         callbacks.path_validation = quic_path_validated;
     callbacks.update_key = h3_update_key;
     callbacks.delete_crypto_aead_ctx = ngtcp2_crypto_delete_crypto_aead_ctx_cb;
@@ -2224,7 +2224,7 @@ static int h3_create_connection(h3_endpoint *endpoint, const ngtcp2_pkt_hd *hd,
     params.initial_max_streams_uni = endpoint->raw_mode ? endpoint->max_streams : 3;
     params.max_idle_timeout = endpoint->idle_timeout_ms * NGTCP2_MILLISECONDS;
     params.active_connection_id_limit = 8;
-    if (endpoint->raw_mode && endpoint->local_is_server)
+    if (endpoint->local_is_server)
         params.disable_active_migration = !endpoint->allow_ip_migration;
     params.max_datagram_frame_size = endpoint->max_datagram_frame_size;
     rv = endpoint->local_is_server
@@ -2723,7 +2723,8 @@ PHP_METHOD(Http3Endpoint, receive)
             && connection->pending_local_len == local_len
             && memcmp(&connection->pending_local, &local, local_len) == 0
             && (((uint8_t)ZSTR_VAL(datagram)[0]) & 0x80) == 0)) {
-            if (!(endpoint->raw_mode && (endpoint->allow_rebinding || endpoint->client_migration || endpoint->local_address_metadata || endpoint->client_ipv6_scope)))
+            if (!(endpoint->allow_rebinding || endpoint->client_migration
+                || endpoint->local_address_metadata || endpoint->client_ipv6_scope))
                 h3_close_connection(endpoint, connection, "local_path_changed");
             RETURN_NULL();
         }
@@ -4881,6 +4882,20 @@ PHP_METHOD(Http3Endpoint, __construct)
         goto failed;
     }
     if (!endpoint->raw_mode) {
+        /* Opt-in только для фиксированного server socket и unscoped пути.
+         * TLS/HTTP state остаются в том же соединении. */
+        if (!h3_read_limit(options, "allow_rebinding", sizeof("allow_rebinding") - 1,
+                           &endpoint->allow_rebinding, 0, 0, 1)
+            || !h3_read_limit(options, "allow_ip_migration", sizeof("allow_ip_migration") - 1,
+                              &endpoint->allow_ip_migration, 0, 0, 1)
+            || !h3_read_limit(options, "client_migration", sizeof("client_migration") - 1,
+                              &endpoint->client_migration, 0, 0, 1)) goto failed;
+        if ((endpoint->allow_ip_migration && !endpoint->allow_rebinding)
+            || (client_mode && endpoint->allow_rebinding)
+            || (!client_mode && endpoint->client_migration)) {
+            zend_value_error("Invalid HTTP/3 migration role or option combination.");
+            goto failed;
+        }
         if (!h3_read_limit(options, "manual_response_credit", sizeof("manual_response_credit") - 1,
                            &endpoint->manual_receive_credit, 0, 0, 1)) goto failed;
         if (endpoint->manual_receive_credit && !client_mode) {
@@ -5087,6 +5102,7 @@ static const zend_function_entry h3_endpoint_methods[] = {
     PHP_ME(Http3Endpoint, handleTimeout, arginfo_h3_none, ZEND_ACC_PUBLIC)
     PHP_ME(Http3Endpoint, closeConnection, arginfo_h3_close, ZEND_ACC_PUBLIC)
     PHP_ME(QuicEndpoint, connect, arginfo_quic_connect, ZEND_ACC_PUBLIC)
+    PHP_ME(QuicEndpoint, migrateLocalAddress, arginfo_quic_migrate, ZEND_ACC_PUBLIC)
     PHP_ME(Http3Endpoint, submitRequest, arginfo_h3_request, ZEND_ACC_PUBLIC)
     PHP_ME(Http3Endpoint, cancelRequest, arginfo_h3_cancel_request, ZEND_ACC_PUBLIC)
     PHP_ME(Http3Endpoint, writeRequestBody, arginfo_h3_write_request, ZEND_ACC_PUBLIC)

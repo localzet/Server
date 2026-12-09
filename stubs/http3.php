@@ -34,6 +34,11 @@ final class Http3Endpoint
     {
     }
 
+    /** Начинает проверку нового локального пути; true не означает успешную миграцию. */
+    public function migrateLocalAddress(int $connectionId, string $localAddress): bool
+    {
+    }
+
     /** @param array<string, string|list<string>> $headers */
     public function submitRequest(int $connectionId, string $method, string $authority, string $path, array $headers, string $body, bool $streaming = false, bool $streamResponse = false): ?int
     {
@@ -64,7 +69,7 @@ final class Http3Endpoint
     {
     }
 
-    /** @return list<array{address: string, datagram: string}> */
+    /** @return list<array{address: string, datagram: string, local_address?: string}> */
     public function drainOutput(): array
     {
     }
