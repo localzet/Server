@@ -67,7 +67,8 @@
     "test": [
       "php tests/smoke.php",
       "php tests/runtime_capabilities.php",
-      "php tests/transport_smoke.php"
+      "php tests/transport_smoke.php",
+      "php tests/grpc_framing.php"
     ],
     "test:integration": "bash tests/integration.sh",
     "analyze": "php vendor/bin/phpstan analyse --memory-limit=1G",

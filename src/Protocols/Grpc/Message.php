@@ -13,7 +13,11 @@ final class Message
 {
     public static function encode(string $protobuf): string
     {
-        return "\x00" . pack('N', strlen($protobuf)) . $protobuf;
+        $length = strlen($protobuf);
+        if ($length > 0xffffffff) {
+            throw new RpcException(Status::RESOURCE_EXHAUSTED, 'Message exceeds uint32 framing limit');
+        }
+        return "\x00" . pack('N', $length) . $protobuf;
     }
 
     public static function decodeUnary(string $body, int $maxBytes): string
