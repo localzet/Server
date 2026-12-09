@@ -115,6 +115,16 @@ function verifyHttp3Handshake(string $remote, string $ca, string $name, bool $su
                     throw new RuntimeException('Manual receive window was not respected.');
                 }
                 $creditResumed = true;
+                // Ошибочное подтверждение не должно менять ledger или credit.
+                foreach ([[$downloadId, $unconsumed + 1], [$downloadId, -1],
+                    [$downloadId + 4, 1], [$downloadId + 2, 1]] as [$stream, $bytes]) {
+                    try {
+                        $endpoint->consumeResponseBody($id, $stream, $bytes);
+                        throw new RuntimeException('Invalid receive credit accepted.');
+                    } catch (ValueError) {
+                    }
+                }
+                $endpoint->consumeResponseBody($id, $downloadId, 0);
                 $endpoint->consumeResponseBody($id, $downloadId, $unconsumed - 1);
                 $unconsumed = 1;
             }
