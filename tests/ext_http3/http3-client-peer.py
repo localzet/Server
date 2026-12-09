@@ -7,7 +7,7 @@ from aioquic.asyncio import QuicConnectionProtocol, serve
 from aioquic.h3.connection import FrameType, H3Connection, encode_frame
 from aioquic.h3.events import HeadersReceived, DataReceived
 from aioquic.quic.configuration import QuicConfiguration
-from aioquic.quic.events import ProtocolNegotiated
+from aioquic.quic.events import ProtocolNegotiated, StopSendingReceived
 
 
 async def run(certificate, key, ready, settings):
@@ -16,11 +16,20 @@ async def run(certificate, key, ready, settings):
             super().__init__(*args, **kwargs)
             self.http = None
             self.requests = {}
+            self.cancel_observed = False
+            self.waiting_for_cancel = []
 
         def quic_event_received(self, event):
             if isinstance(event, ProtocolNegotiated) and event.alpn_protocol == "h3":
                 self.http = H3Connection(self._quic)
             if self.http is not None:
+                if isinstance(event, StopSendingReceived) and event.error_code == 0x10c:
+                    self.cancel_observed = True
+                    # Независимый peer отвечает на другой запрос только после
+                    # получения реального STOP_SENDING / H3_REQUEST_CANCELLED.
+                    for stream_id in self.waiting_for_cancel:
+                        self.respond_ok(stream_id)
+                    self.waiting_for_cancel.clear()
                 for http_event in self.http.handle_event(event):
                     if isinstance(http_event, HeadersReceived):
                         self.requests[http_event.stream_id] = (dict(http_event.headers), bytearray())
@@ -33,6 +42,10 @@ async def run(certificate, key, ready, settings):
                 if self.http.received_settings is not None:
                     Path(settings).write_text("ok")
                 self.transmit()
+
+        def respond_ok(self, stream_id):
+            self.http.send_headers(stream_id, [(b":status", b"200"), (b"content-length", b"2")])
+            self.http.send_data(stream_id, b"ok", end_stream=True)
 
         def respond(self, stream_id):
             headers, body = self.requests.pop(stream_id)
@@ -57,9 +70,13 @@ async def run(certificate, key, ready, settings):
             elif path == b"/stall":
                 # Проверяем deadline приложения без искусственной задержки loop.
                 return
+            elif path == b"/after-cancel":
+                if self.cancel_observed:
+                    self.respond_ok(stream_id)
+                else:
+                    self.waiting_for_cancel.append(stream_id)
             elif path == b"/get":
-                self.http.send_headers(stream_id, [(b":status", b"200"), (b"content-length", b"2")])
-                self.http.send_data(stream_id, b"ok", end_stream=True)
+                self.respond_ok(stream_id)
             else:
                 self.http.send_headers(stream_id, [(b":status", b"404")], end_stream=True)
 
