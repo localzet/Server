@@ -83,12 +83,27 @@ jobs:
 
   cleanup-merged-branches:
     needs: publish
-    if: needs.publish.result == 'success'
+    if: >-
+      always() &&
+      (
+        needs.publish.result == 'success' ||
+        (
+          github.event.workflow_run.event == 'push' &&
+          github.event.workflow_run.conclusion == 'success' &&
+          github.event.workflow_run.head_branch == 'main' &&
+          contains(github.event.workflow_run.head_commit.message, '[cleanup-merged-branches]')
+        )
+      )
     runs-on: ubuntu-latest
     permissions:
       contents: write
       pull-requests: read
     steps:
+      - name: Check out the exact CI-tested commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+
       - name: Delete only explicitly listed, merged feature branches
         env:
           GH_TOKEN: ${{ github.token }}
@@ -98,6 +113,7 @@ jobs:
           candidates=(
             "ci/native-codeql"
             "chore/publish-v7.5.0"
+            "chore/fix-merged-branch-cleanup"
             "docs/prepare-7.5.0"
             "feat/http3-async-client"
             "feat/http3-async-migration"
