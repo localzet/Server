@@ -103,6 +103,7 @@ struct _h3_stream {
     size_t request_retained_bytes;
     unsigned int response_status;
     zend_bool final_headers;
+    zend_bool request_cancelled;
     zend_bool raw_fin_sent;
     uint64_t raw_recv_offset;
     uint64_t raw_send_base;
@@ -929,6 +930,7 @@ static int h3_end_stream(nghttp3_conn *http, int64_t stream_id,
     h3_event *event;
     zval value;
     if (!connection->endpoint->local_is_server) {
+        if (stream != NULL && stream->request_cancelled) return 0;
         if (stream == NULL || !stream->final_headers || stream->complete
             || (stream->content_length_seen && stream->content_length != stream->body_len
                 && !zend_string_equals_literal(stream->method, "HEAD")
@@ -1400,7 +1402,7 @@ static int h3_http_stream_close(nghttp3_conn *http, int64_t stream_id, uint64_t 
                 connection->endpoint->total_buffered_bytes -= stream->buffered_bytes;
             }
             if (!connection->endpoint->raw_mode && !connection->endpoint->local_is_server
-                && !stream->complete) {
+                && !stream->complete && !stream->request_cancelled) {
                 /* Ответа не будет: освобождаем бюджет до постановки error event. */
                 int rv = quic_stream_lifecycle_event(connection, "request_failed", stream_id,
                     app_error_code, app_error_code != NGHTTP3_H3_NO_ERROR);
@@ -2382,6 +2384,11 @@ ZEND_BEGIN_ARG_INFO_EX(arginfo_quic_submit, 0, 0, 3)
     ZEND_ARG_TYPE_INFO(0, data, IS_STRING, 0)
 ZEND_END_ARG_INFO()
 
+ZEND_BEGIN_ARG_INFO_EX(arginfo_h3_cancel_request, 0, 0, 2)
+    ZEND_ARG_TYPE_INFO(0, connectionId, IS_LONG, 0)
+    ZEND_ARG_TYPE_INFO(0, streamId, IS_LONG, 0)
+ZEND_END_ARG_INFO()
+
 ZEND_BEGIN_ARG_INFO_EX(arginfo_h3_request, 0, 0, 6)
     ZEND_ARG_TYPE_INFO(0, connectionId, IS_LONG, 0)
     ZEND_ARG_TYPE_INFO(0, method, IS_STRING, 0)
@@ -2993,6 +3000,53 @@ PHP_METHOD(Http3Endpoint, submitRequest)
         RETURN_THROWS();
     }
     RETURN_LONG((zend_long)stream_id);
+}
+
+/* Отменяем только request stream. Не уничтожаем nghttp3/QUIC stream
+ * вручную: буферы могут ещё использоваться до ACK/stream_close.
+ * true передаёт ответственность за terminal notification вызывающей стороне. */
+PHP_METHOD(Http3Endpoint, cancelRequest)
+{
+    zend_long connection_id, stream_id;
+    h3_endpoint *endpoint = Z_H3_ENDPOINT_P(ZEND_THIS);
+    h3_connection *connection;
+    h3_stream *stream;
+    ZEND_PARSE_PARAMETERS_START(2, 2)
+        Z_PARAM_LONG(connection_id)
+        Z_PARAM_LONG(stream_id)
+    ZEND_PARSE_PARAMETERS_END();
+    if (endpoint->local_is_server || connection_id <= 0 || stream_id < 0
+        || (stream_id & 3) != 0 || (uint64_t)stream_id > UINT64_C(0x3fffffffffffffff)) {
+        zend_value_error("Invalid HTTP/3 client request stream.");
+        RETURN_THROWS();
+    }
+    connection = h3_find_id(endpoint, (uint64_t)connection_id);
+    stream = connection != NULL ? h3_stream_find(connection, (int64_t)stream_id) : NULL;
+    if (connection == NULL || !connection->connected || connection->http == NULL
+        || connection->closing || stream == NULL || stream->complete || stream->request_cancelled)
+        RETURN_FALSE;
+
+    stream->request_cancelled = 1;
+    /* Сначала прекращаем HTTP framing и QPACK, затем оба направления QUIC.
+     * Ни один из shutdown вызовов не разрешает освободить send buffer. */
+    if (nghttp3_conn_shutdown_stream_read(connection->http, stream_id) != 0) {
+        h3_close_connection(endpoint, connection, "request_cancel_error");
+        zend_throw_exception(spl_ce_RuntimeException, "Unable to cancel HTTP/3 read stream.", 0);
+        RETURN_THROWS();
+    }
+    nghttp3_conn_shutdown_stream_write(connection->http, stream_id);
+    if (ngtcp2_conn_shutdown_stream(connection->quic, 0, stream_id, NGHTTP3_H3_REQUEST_CANCELLED) != 0) {
+        h3_close_connection(endpoint, connection, "request_cancel_error");
+        zend_throw_exception(spl_ce_RuntimeException, "Unable to cancel HTTP/3 QUIC stream.", 0);
+        RETURN_THROWS();
+    }
+    h3_emit_packets(connection);
+    if (connection->closing) {
+        h3_close_connection(endpoint, connection, "output_limit");
+        zend_throw_exception(spl_ce_RuntimeException, "HTTP/3 cancellation output failed.", 0);
+        RETURN_THROWS();
+    }
+    RETURN_TRUE;
 }
 
 PHP_METHOD(Http3Endpoint, submitResponse)
@@ -4744,6 +4798,7 @@ static const zend_function_entry h3_endpoint_methods[] = {
     PHP_ME(Http3Endpoint, closeConnection, arginfo_h3_close, ZEND_ACC_PUBLIC)
     PHP_ME(QuicEndpoint, connect, arginfo_quic_connect, ZEND_ACC_PUBLIC)
     PHP_ME(Http3Endpoint, submitRequest, arginfo_h3_request, ZEND_ACC_PUBLIC)
+    PHP_ME(Http3Endpoint, cancelRequest, arginfo_h3_cancel_request, ZEND_ACC_PUBLIC)
     PHP_ME(Http3Endpoint, submitResponse, arginfo_h3_response, ZEND_ACC_PUBLIC)
     PHP_FE_END
 };

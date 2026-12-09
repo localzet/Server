@@ -26,7 +26,7 @@ function scenario(string $remote, string $caFile, string $mode): void
         throw $error;
     };
     $client->onConnect = static function (Http3Client $client) use ($mode, &$connected, &$completed): void {
-        if (!in_array($mode, ['success', 'request_timeout', 'local_close'], true)
+        if (!in_array($mode, ['success', 'request_timeout', 'request_cancelled', 'local_close'], true)
             || !$client->isConnected() || ++$connected !== 1) {
             throw new RuntimeException('Unexpected asynchronous HTTP/3 handshake.');
         }
@@ -55,6 +55,51 @@ function scenario(string $remote, string $caFile, string $mode): void
                 if ($id === null) {
                     throw new RuntimeException('Unexpected HTTP/3 stream credit exhaustion.');
                 }
+            }
+        } elseif ($mode === 'request_timeout' || $mode === 'request_cancelled') {
+            $cancelId = $client->request(
+                'GET', 'localhost', '/stall', [], '',
+                static function (?Http3ClientResponse $response, ?Throwable $error) use ($client, $mode, &$completed): void {
+                    if ($response !== null || $error === null || !$client->isConnected()
+                        || !str_contains($error->getMessage(), $mode)) {
+                        throw new RuntimeException('Cancellation affected the whole HTTP/3 connection.');
+                    }
+                    ++$completed;
+                },
+                $mode === 'request_timeout' ? 0.2 : 3.0
+            );
+            $survivorId = $client->request(
+                'GET', 'localhost', '/after-cancel', [], '',
+                static function (?Http3ClientResponse $response, ?Throwable $error) use ($client, &$completed): void {
+                    if ($error !== null || $response === null || $response->body !== 'ok'
+                        || $completed !== 1 || $client->cancelRequest($response->streamId)) {
+                        throw new RuntimeException('Concurrent request failed after cancellation.');
+                    }
+                    ++$completed;
+                    // После отмены соединение должно принимать новые запросы.
+                    $next = $client->request(
+                        'GET', 'localhost', '/get', [], '',
+                        static function (?Http3ClientResponse $response, ?Throwable $error) use ($client, &$completed): void {
+                            if ($error !== null || $response === null || $response->body !== 'ok') {
+                                throw new RuntimeException('Unable to reuse HTTP/3 connection after cancellation.');
+                            }
+                            ++$completed;
+                            $client->close();
+                        },
+                        2.0
+                    );
+                    if ($next === null) {
+                        throw new RuntimeException('No credit for subsequent HTTP/3 request.');
+                    }
+                },
+                2.0
+            );
+            if ($cancelId === null || $survivorId === null || $cancelId === $survivorId) {
+                throw new RuntimeException('Unable to submit cancellation test requests.');
+            }
+            if ($mode === 'request_cancelled'
+                && (!$client->cancelRequest($cancelId) || $client->cancelRequest($cancelId))) {
+                throw new RuntimeException('HTTP/3 cancellation is not idempotent.');
             }
         } else {
             for ($i = 0; $i < 2; ++$i) {
@@ -105,10 +150,11 @@ function scenario(string $remote, string $caFile, string $mode): void
         $loop->offDelay($guard);
         $client->close();
     }
-    $success = in_array($mode, ['success', 'request_timeout', 'local_close'], true);
+    $success = in_array($mode, ['success', 'request_timeout', 'request_cancelled', 'local_close'], true);
+    $expectedCompleted = in_array($mode, ['request_timeout', 'request_cancelled'], true) ? 3 : ($success ? 2 : 0);
     if ($closed !== 1 || $connected !== ($success ? 1 : 0)
-        || $completed !== ($success ? 2 : 0) || $loop->getTimerCount() !== 0
-        || ($mode !== 'tls_rejected' && $reason !== ($mode === 'success' ? 'local_close' : $mode))
+        || $completed !== $expectedCompleted || $loop->getTimerCount() !== 0
+        || ($mode !== 'tls_rejected' && $reason !== ($success ? 'local_close' : $mode))
         || ($success && $client->bytesRead <= 0)) {
         throw new RuntimeException('HTTP/3 client did not clean up correctly: ' . json_encode([
             'mode' => $mode, 'closed' => $closed, 'connected' => $connected,
@@ -117,7 +163,7 @@ function scenario(string $remote, string $caFile, string $mode): void
     }
 }
 
-foreach (['success', 'request_timeout', 'local_close'] as $mode) {
+foreach (['success', 'request_timeout', 'request_cancelled', 'local_close'] as $mode) {
     scenario($remote, $certificate, $mode);
     echo 'ASYNC_HTTP3_CLIENT_' . strtoupper($mode) . "=ok\n";
 }

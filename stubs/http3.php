@@ -39,6 +39,11 @@ final class Http3Endpoint
     {
     }
 
+    /** true означает отмену без последующего terminal event для этого запроса. */
+    public function cancelRequest(int $connectionId, int $streamId): bool
+    {
+    }
+
     /** @param array<string, string|list<string>> $headers */
     public function submitResponse(int $connectionId, int $streamId, int $status, array $headers, string $body): void
     {

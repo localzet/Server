@@ -77,7 +77,8 @@ final class Http3Client
             }
         }
         if (!class_exists(Http3Endpoint::class) || !method_exists(Http3Endpoint::class, 'connect')
-            || !method_exists(Http3Endpoint::class, 'submitRequest')) {
+            || !method_exists(Http3Endpoint::class, 'submitRequest')
+            || !method_exists(Http3Endpoint::class, 'cancelRequest')) {
             throw new LogicException('Native HTTP/3 client extension is unavailable or outdated.');
         }
         // Нельзя переключить роль, отключить проверку TLS или заменить ALPN.
@@ -141,8 +142,7 @@ final class Http3Client
     /**
      * Возвращает stream ID либо null при исчерпании кредита peer-а.
      * При null запрос не принят, callback не регистрируется.
-     * Таймаут любого принятого запроса закрывает всё соединение, пока
-     * native API не предоставляет безопасную отмену отдельного HTTP-потока.
+     * Таймаут отменяет только собственный HTTP/3 поток, не закрывая соединение.
      *
      * @param array<string,string|list<string>> $headers
      * @param Closure(?Http3ClientResponse,?Throwable):void $onComplete
@@ -175,7 +175,7 @@ final class Http3Client
         try {
             $timer = $this->loop->delay($timeout, function () use ($id): void {
                 if (isset($this->pending[$id])) {
-                    $this->shutdown('request_timeout');
+                    $this->cancelPending($id, 'request_timeout');
                 }
             });
             $this->pending[$id] = ['callback' => $onComplete, 'timer' => $timer];
@@ -187,6 +187,33 @@ final class Http3Client
             throw $error;
         }
         return $id;
+    }
+
+    /** Отмена локального запроса. true означает вызванный completion callback с ошибкой. */
+    public function cancelRequest(int $streamId): bool
+    {
+        return $this->cancelPending($streamId, 'request_cancelled');
+    }
+
+    private function cancelPending(int $id, string $reason): bool
+    {
+        if (!$this->isConnected() || !isset($this->pending[$id])
+            || $this->endpoint === null || $this->connectionId === null) {
+            return false;
+        }
+        try {
+            // false: native terminal event уже поставлен в очередь или поток
+            // отсутствует. Не подменяем готовый ответ ошибкой отмены.
+            if (!$this->endpoint->cancelRequest($this->connectionId, $id)) {
+                return false;
+            }
+            $this->progress();
+            $this->complete($id, null, new RuntimeException('HTTP/3 request ended: ' . $reason));
+            return true;
+        } catch (Throwable $error) {
+            $this->fail($error);
+            throw $error;
+        }
     }
 
     public function isConnected(): bool
