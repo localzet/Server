@@ -104,6 +104,12 @@ struct _h3_stream {
     unsigned int response_status;
     zend_bool final_headers;
     zend_bool request_cancelled;
+    zend_bool upload_streaming;
+    zend_bool upload_finished;
+    zend_bool upload_length_seen;
+    uint64_t upload_length;
+    uint64_t upload_accepted;
+    size_t upload_acked;
     zend_bool raw_fin_sent;
     uint64_t raw_recv_offset;
     uint64_t raw_send_base;
@@ -1765,14 +1771,47 @@ static nghttp3_ssize h3_read_response_body(nghttp3_conn *http, int64_t stream_id
     if (stream == NULL || veccnt == 0) return NGHTTP3_ERR_CALLBACK_FAILURE;
     remaining = stream->response_len - stream->response_offset;
     if (remaining == 0) {
+        if (stream->upload_streaming && !stream->upload_finished)
+            return NGHTTP3_ERR_WOULDBLOCK;
         *pflags |= NGHTTP3_DATA_FLAG_EOF;
         return 0;
     }
     vec[0].base = (uint8_t *)stream->response_body + stream->response_offset;
     vec[0].len = remaining;
     stream->response_offset += remaining;
-    *pflags |= NGHTTP3_DATA_FLAG_EOF;
+    if (!stream->upload_streaming || stream->upload_finished)
+        *pflags |= NGHTTP3_DATA_FLAG_EOF;
     return 1;
+}
+
+/* nghttp3 сообщает ACK только для DATA payload, исключая framing и HEADERS.
+ * Один неизменяемый блок можно освободить после подтверждения всех его байтов. */
+static int h3_upload_acked(nghttp3_conn *http, int64_t stream_id, uint64_t len,
+                           void *conn_user_data, void *stream_user_data)
+{
+    h3_connection *connection = (h3_connection *)conn_user_data;
+    h3_stream *stream = (h3_stream *)stream_user_data;
+    (void)http;
+    (void)stream_id;
+    if (stream == NULL || !stream->upload_streaming || len == 0) return 0;
+    if (stream->response_body == NULL || stream->upload_acked > stream->response_offset
+        || len > stream->response_offset - stream->upload_acked)
+        return NGHTTP3_ERR_CALLBACK_FAILURE;
+    stream->upload_acked += (size_t)len;
+    if (stream->upload_acked == stream->response_len) {
+        size_t bytes = stream->response_len;
+        efree(stream->response_body);
+        stream->response_body = NULL;
+        stream->response_len = stream->response_offset = stream->upload_acked = 0;
+        stream->request_retained_bytes -= bytes;
+        stream->buffered_bytes -= bytes;
+        connection->buffered_bytes -= bytes;
+        connection->endpoint->total_buffered_bytes -= bytes;
+        if (!stream->upload_finished && !stream->request_cancelled && !stream->complete
+            && quic_stream_lifecycle_event(connection, "request_writable", stream_id, 0, 0) != 0)
+            return NGHTTP3_ERR_CALLBACK_FAILURE;
+    }
+    return 0;
 }
 
 static int h3_setup_http(h3_connection *connection)
@@ -1782,6 +1821,7 @@ static int h3_setup_http(h3_connection *connection)
     int64_t ctrl, qenc, qdec;
     int rv;
     memset(&callbacks, 0, sizeof(callbacks));
+    callbacks.acked_stream_data = h3_upload_acked;
     callbacks.stream_close = h3_http_stream_close;
     callbacks.stop_sending = h3_stop_sending;
     callbacks.reset_stream = h3_reset_stream;
@@ -2396,6 +2436,13 @@ ZEND_BEGIN_ARG_INFO_EX(arginfo_h3_request, 0, 0, 6)
     ZEND_ARG_TYPE_INFO(0, path, IS_STRING, 0)
     ZEND_ARG_TYPE_INFO(0, headers, IS_ARRAY, 0)
     ZEND_ARG_TYPE_INFO(0, body, IS_STRING, 0)
+    ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, streaming, _IS_BOOL, 0, "false")
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_h3_write_request, 0, 0, 3)
+    ZEND_ARG_TYPE_INFO(0, connectionId, IS_LONG, 0)
+    ZEND_ARG_TYPE_INFO(0, streamId, IS_LONG, 0)
+    ZEND_ARG_TYPE_INFO(0, data, IS_STRING, 0)
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_h3_response, 0, 0, 5)
@@ -2848,17 +2895,19 @@ PHP_METHOD(Http3Endpoint, submitRequest)
     size_t count = 4, bytes, retained, index = 4, name_offset = 0;
     uint8_t *names;
     uint64_t content_length = 0;
-    zend_bool cl_seen = 0;
+    zend_bool cl_seen = 0, streaming = 0;
     int64_t stream_id;
     int rv;
 
-    ZEND_PARSE_PARAMETERS_START(6, 6)
+    ZEND_PARSE_PARAMETERS_START(6, 7)
         Z_PARAM_LONG(connection_id)
         Z_PARAM_STR(method)
         Z_PARAM_STR(authority)
         Z_PARAM_STR(path)
         Z_PARAM_ARRAY_HT(headers)
         Z_PARAM_STR(body)
+        Z_PARAM_OPTIONAL
+        Z_PARAM_BOOL(streaming)
     ZEND_PARSE_PARAMETERS_END();
     connection = h3_find_id(endpoint, (uint64_t)connection_id);
     if (endpoint->local_is_server || !connection || !connection->connected
@@ -2882,8 +2931,9 @@ PHP_METHOD(Http3Endpoint, submitRequest)
     }
     bytes = 7 + ZSTR_LEN(method) + 7 + 5 + 10 + ZSTR_LEN(authority) + 5 + ZSTR_LEN(path);
     if (count > endpoint->max_header_count || bytes > endpoint->max_header_bytes
-        || ZSTR_LEN(body) > endpoint->max_body_bytes) {
-        zend_value_error("HTTP/3 request exceeds configured header or body limits.");
+        || ZSTR_LEN(body) > endpoint->max_body_bytes
+        || (streaming && ZSTR_LEN(body) != 0)) {
+        zend_value_error("HTTP/3 request exceeds configured limits or streaming initial body is not empty.");
         RETURN_THROWS();
     }
     /* Валидация до открытия stream: ошибочный ввод не расходует peer credit. */
@@ -2912,7 +2962,8 @@ PHP_METHOD(Http3Endpoint, submitRequest)
             }
             if (zend_string_equals_literal_ci(key, "content-length")) {
                 if (cl_seen || h3_parse_u64(Z_STRVAL_P(field), Z_STRLEN_P(field), &content_length) != 0
-                    || content_length != ZSTR_LEN(body)) {
+                    || content_length > UINT64_C(0x3fffffffffffffff)
+                    || (!streaming && content_length != ZSTR_LEN(body))) {
                     zend_value_error("HTTP/3 request Content-Length is invalid, duplicated or mismatched.");
                     RETURN_THROWS();
                 }
@@ -2950,6 +3001,9 @@ PHP_METHOD(Http3Endpoint, submitRequest)
     connection->streams = stream;
     ++connection->streams_seen;
     stream->request_retained_bytes = stream->buffered_bytes = retained;
+    stream->upload_streaming = streaming;
+    stream->upload_length_seen = cl_seen;
+    stream->upload_length = content_length;
     connection->buffered_bytes += retained;
     endpoint->total_buffered_bytes += retained;
     nva = ecalloc(count, sizeof(*nva));
@@ -2980,6 +3034,8 @@ PHP_METHOD(Http3Endpoint, submitRequest)
         stream->response_len = ZSTR_LEN(body);
         stream->response_body = emalloc(stream->response_len);
         memcpy(stream->response_body, ZSTR_VAL(body), stream->response_len);
+    }
+    if (streaming || ZSTR_LEN(body) > 0) {
         reader.read_data = h3_read_response_body;
         reader_ptr = &reader;
     }
@@ -3000,6 +3056,106 @@ PHP_METHOD(Http3Endpoint, submitRequest)
         RETURN_THROWS();
     }
     RETURN_LONG((zend_long)stream_id);
+}
+
+/* Один незавершённый DATA блок на поток. Ограничения буфера распространяются
+ * на фактически удерживаемые байты, а не на суммарный размер upload. */
+static h3_stream *h3_get_upload(h3_endpoint *endpoint, zend_long connection_id,
+                                zend_long stream_id, h3_connection **result)
+{
+    h3_connection *connection = connection_id > 0 ? h3_find_id(endpoint, (uint64_t)connection_id) : NULL;
+    h3_stream *stream = connection != NULL ? h3_stream_find(connection, (int64_t)stream_id) : NULL;
+    if (endpoint->local_is_server || connection == NULL || connection->closing
+        || connection->http == NULL || stream == NULL || !stream->upload_streaming
+        || stream->request_cancelled) {
+        zend_throw_exception(spl_ce_LogicException, "HTTP/3 streaming request is unavailable.", 0);
+        return NULL;
+    }
+    *result = connection;
+    return stream;
+}
+
+static zend_bool h3_resume_upload(h3_connection *connection, int64_t stream_id)
+{
+    h3_endpoint *endpoint = connection->endpoint;
+    if (nghttp3_conn_resume_stream(connection->http, stream_id) != 0) {
+        h3_close_connection(endpoint, connection, "upload_resume_error");
+        zend_throw_exception(spl_ce_RuntimeException, "Unable to resume HTTP/3 request body.", 0);
+        return 0;
+    }
+    h3_emit_packets(connection);
+    if (connection->closing) {
+        h3_close_connection(endpoint, connection, "output_limit");
+        zend_throw_exception(spl_ce_RuntimeException, "HTTP/3 request body output failed.", 0);
+        return 0;
+    }
+    return 1;
+}
+
+PHP_METHOD(Http3Endpoint, writeRequestBody)
+{
+    h3_endpoint *endpoint = Z_H3_ENDPOINT_P(ZEND_THIS);
+    zend_long connection_id, stream_id;
+    zend_string *data;
+    h3_connection *connection;
+    h3_stream *stream;
+    size_t len, available;
+    ZEND_PARSE_PARAMETERS_START(3, 3)
+        Z_PARAM_LONG(connection_id)
+        Z_PARAM_LONG(stream_id)
+        Z_PARAM_STR(data)
+    ZEND_PARSE_PARAMETERS_END();
+    stream = h3_get_upload(endpoint, connection_id, stream_id, &connection);
+    if (stream == NULL) RETURN_THROWS();
+    if (stream->upload_finished || stream->complete) {
+        zend_throw_exception(spl_ce_LogicException, "HTTP/3 request body is already finished or answered.", 0);
+        RETURN_THROWS();
+    }
+    if (ZSTR_LEN(data) > UINT64_C(0x3fffffffffffffff) - stream->upload_accepted
+        || (stream->upload_length_seen && ZSTR_LEN(data) > stream->upload_length - stream->upload_accepted)) {
+        zend_value_error("HTTP/3 request body exceeds declared or protocol length.");
+        RETURN_THROWS();
+    }
+    if (stream->response_body != NULL) RETURN_LONG(0);
+    available = endpoint->max_buffer_bytes - connection->buffered_bytes;
+    if (available > H3_MAX_TOTAL_BUFFER_BYTES - endpoint->total_buffered_bytes)
+        available = H3_MAX_TOTAL_BUFFER_BYTES - endpoint->total_buffered_bytes;
+    if (available > endpoint->max_body_bytes) available = endpoint->max_body_bytes;
+    if (available > 65536) available = 65536;
+    len = ZSTR_LEN(data) < available ? ZSTR_LEN(data) : available;
+    if (len == 0) RETURN_LONG(0);
+    stream->response_body = emalloc(len);
+    memcpy(stream->response_body, ZSTR_VAL(data), len);
+    stream->response_len = len;
+    stream->upload_accepted += len;
+    stream->request_retained_bytes += len;
+    stream->buffered_bytes += len;
+    connection->buffered_bytes += len;
+    endpoint->total_buffered_bytes += len;
+    if (!h3_resume_upload(connection, stream_id)) RETURN_THROWS();
+    RETURN_LONG((zend_long)len);
+}
+
+PHP_METHOD(Http3Endpoint, finishRequestBody)
+{
+    h3_endpoint *endpoint = Z_H3_ENDPOINT_P(ZEND_THIS);
+    zend_long connection_id, stream_id;
+    h3_connection *connection;
+    h3_stream *stream;
+    ZEND_PARSE_PARAMETERS_START(2, 2)
+        Z_PARAM_LONG(connection_id)
+        Z_PARAM_LONG(stream_id)
+    ZEND_PARSE_PARAMETERS_END();
+    stream = h3_get_upload(endpoint, connection_id, stream_id, &connection);
+    if (stream == NULL) RETURN_THROWS();
+    if (stream->upload_finished) RETURN_NULL();
+    if (stream->upload_length_seen && stream->upload_length != stream->upload_accepted) {
+        zend_value_error("HTTP/3 request body does not match Content-Length.");
+        RETURN_THROWS();
+    }
+    stream->upload_finished = 1;
+    if (!h3_resume_upload(connection, stream_id)) RETURN_THROWS();
+    RETURN_NULL();
 }
 
 /* Отменяем только request stream. Не уничтожаем nghttp3/QUIC stream
@@ -4799,6 +4955,8 @@ static const zend_function_entry h3_endpoint_methods[] = {
     PHP_ME(QuicEndpoint, connect, arginfo_quic_connect, ZEND_ACC_PUBLIC)
     PHP_ME(Http3Endpoint, submitRequest, arginfo_h3_request, ZEND_ACC_PUBLIC)
     PHP_ME(Http3Endpoint, cancelRequest, arginfo_h3_cancel_request, ZEND_ACC_PUBLIC)
+    PHP_ME(Http3Endpoint, writeRequestBody, arginfo_h3_write_request, ZEND_ACC_PUBLIC)
+    PHP_ME(Http3Endpoint, finishRequestBody, arginfo_h3_cancel_request, ZEND_ACC_PUBLIC)
     PHP_ME(Http3Endpoint, submitResponse, arginfo_h3_response, ZEND_ACC_PUBLIC)
     PHP_FE_END
 };

@@ -25,7 +25,8 @@ function verifyHttp3Handshake(string $remote, string $ca, string $name, bool $su
         'max_connections' => 1,
         'max_half_open_connections' => 1,
         'idle_timeout_ms' => 3000,
-        'max_streams' => 5,
+        'max_streams' => 6,
+        'max_body_bytes' => 16384,
     ]);
     $socket = stream_socket_client('udp://' . $remote, $errno, $error, 2);
     if (!is_resource($socket)) {
@@ -46,6 +47,11 @@ function verifyHttp3Handshake(string $remote, string $ca, string $name, bool $su
         $connected = false;
         $pending = [];
         $responses = 0;
+        $uploadId = null;
+        $upload = str_repeat("0123456789abcdef\x00", 4096);
+        $uploadOffset = 0;
+        $uploadFinished = false;
+        $uploadWritableEvents = 0;
         $payload = str_repeat("h3\x00body", 2048);
         $firstOutput = true;
         $deadline = hrtime(true) + 8_000_000_000;
@@ -73,6 +79,25 @@ function verifyHttp3Handshake(string $remote, string $ca, string $name, bool $su
             }
             if (($timeout = $endpoint->nextTimeout()) !== null && $timeout <= 0.0) {
                 $endpoint->handleTimeout();
+            }
+            if ($uploadId !== null && !$uploadFinished) {
+                if ($uploadOffset < strlen($upload)) {
+                    $chunk = substr($upload, $uploadOffset, 4096);
+                    $written = $endpoint->writeRequestBody($id, $uploadId, $chunk);
+                    if ($written < 0 || $written > strlen($chunk)) {
+                        throw new RuntimeException('Invalid streaming upload acceptance.');
+                    }
+                    $uploadOffset += $written;
+                    if ($written > 0 && $uploadOffset < strlen($upload)
+                        && $endpoint->writeRequestBody($id, $uploadId, substr($upload, $uploadOffset, 1)) !== 0) {
+                        throw new RuntimeException('Streaming upload accepted a second unacknowledged block.');
+                    }
+                }
+                if ($uploadOffset === strlen($upload)) {
+                    $endpoint->finishRequestBody($id, $uploadId);
+                    $endpoint->finishRequestBody($id, $uploadId);
+                    $uploadFinished = true;
+                }
             }
             foreach ($endpoint->pollEvents() as $event) {
                 if ($event['connection_id'] !== $id) {
@@ -118,11 +143,39 @@ function verifyHttp3Handshake(string $remote, string $ca, string $name, bool $su
                         }
                         $pending[$streamId] = [$status, $expected, $path];
                     }
+                    $uploadId = $endpoint->submitRequest(
+                        $id,
+                        'POST',
+                        'localhost',
+                        '/upload-digest',
+                        ['Content-Length' => (string)strlen($upload)],
+                        '',
+                        true
+                    );
+                    if ($uploadId !== 20) {
+                        throw new RuntimeException('Unable to open streaming upload.');
+                    }
+                    $pending[$uploadId] = [200, hash('sha256', $upload), '/upload-digest'];
+                    try {
+                        $endpoint->finishRequestBody($id, $uploadId);
+                        throw new RuntimeException('Premature upload FIN accepted.');
+                    } catch (ValueError) {
+                    }
+                    try {
+                        $endpoint->writeRequestBody($id, $uploadId, $upload . '!');
+                        throw new RuntimeException('Oversized upload accepted.');
+                    } catch (ValueError) {
+                    }
                     try {
                         $endpoint->submitRequest($id, 'GET', 'localhost', '/get', [], '');
                         throw new RuntimeException('HTTP/3 lifetime request limit was not enforced.');
                     } catch (LogicException) {
                     }
+                } elseif ($event['type'] === 'request_writable') {
+                    if ($event['stream_id'] !== $uploadId) {
+                        throw new RuntimeException('Unexpected streaming upload writable event.');
+                    }
+                    ++$uploadWritableEvents;
                 } elseif ($event['type'] === 'response') {
                     if (!$connected || !isset($pending[$event['stream_id']])) {
                         throw new RuntimeException('Unexpected HTTP/3 response.');
@@ -153,8 +206,11 @@ function verifyHttp3Handshake(string $remote, string $ca, string $name, bool $su
             }
             // TLS success недостаточен: независимый peer должен разобрать SETTINGS.
             clearstatcache(true, $settings);
-            if ($connected && $responses === 5 && $pending === []
+            if ($connected && $responses === 6 && $pending === []
                 && is_file($settings) && file_get_contents($settings) === 'ok') {
+                if (!$uploadFinished || $uploadWritableEvents < 2) {
+                    throw new RuntimeException('Streaming upload was not incrementally acknowledged.');
+                }
                 $endpoint->closeConnection($id);
                 foreach ($endpoint->drainOutput() as $packet) {
                     fwrite($socket, $packet['datagram']);
@@ -189,6 +245,7 @@ verifyHttp3Handshake($remote, $certificate, 'localhost', true, $settings);
 echo "HTTP3_NATIVE_CLIENT_RETRY_SETTINGS=ok\n";
 echo "HTTP3_NATIVE_CLIENT_MULTIPLEXED_REQUEST_RESPONSE=ok\n";
 echo "HTTP3_NATIVE_CLIENT_REQUEST_VALIDATION_AND_LIMITS=ok\n";
+echo "HTTP3_NATIVE_CLIENT_STREAMING_UPLOAD=ok\n";
 verifyHttp3Handshake($remote, $certificate, 'wrong.example', false, $settings);
 echo "HTTP3_NATIVE_CLIENT_HOSTNAME_REJECTED=ok\n";
 verifyHttp3Handshake($remote, $untrusted, 'localhost', false, $settings);
