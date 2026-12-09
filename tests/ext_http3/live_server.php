@@ -143,4 +143,40 @@ $plainServer = new Server('http://127.0.0.1:' . (int)getenv('LOCALZET_TEST_HTTP_
 $plainServer->name = 'integration-http';
 $plainServer->onHttpRequest = $handleRequest;
 
+// Отдельный concrete HTTPS listener сохраняет исходный wildcard сценарий.
+$migrationServer = new Server('https://127.0.0.1:' . (int)getenv('LOCALZET_TEST_HTTP3_MIGRATION_PORT'), [
+    'ssl' => [
+        'local_cert' => (string)getenv('LOCALZET_TEST_HTTP3_CERT'),
+        'local_pk' => (string)getenv('LOCALZET_TEST_HTTP3_KEY'),
+    ],
+]);
+$migrationServer->name = 'integration-http3-migration';
+$migrationServer->count = 2;
+$migrationServer->http3Options = ['allow_rebinding' => 1, 'allow_ip_migration' => 1];
+$migrationServer->onConnect = static function ($connection): void {
+    if ($connection instanceof Http3Connection) {
+        $connection->context->initialAddress = $connection->getRemoteAddress();
+        $connection->context->initialId = $connection->id;
+    }
+};
+$migrationServer->onHttp3PathValidated = static function (Http3Connection $connection, string $previous): void {
+    if ($connection->context->initialAddress !== $previous || $connection->context->initialId !== $connection->id
+        || ($connection->server->connections[$connection->id] ?? null) !== $connection
+        || $connection->getRemoteAddress() === $previous) {
+        throw new RuntimeException('HTTP/3 migration changed connection identity or missed path validation.');
+    }
+    $connection->context->validatedAddress = $connection->getRemoteAddress();
+};
+$migrationServer->onHttpRequest = static function (HttpRequestInterface $request, $connection): void {
+    if (!$connection instanceof Http3Connection || $request->getPath() !== '/migration'
+        || ($connection->context->validatedAddress ?? null) !== $connection->getRemoteAddress()
+        || $connection->context->initialId !== $connection->id) {
+        throw new RuntimeException('HTTP/3 application did not observe validated peer address.');
+    }
+    $request->respond(200, [
+        'x-peer-address' => $connection->getRemoteAddress(),
+        'x-validated-address' => $connection->context->validatedAddress,
+    ], hash('sha256', $request->getBody()));
+};
+
 Server::runAll();

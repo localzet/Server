@@ -65,6 +65,9 @@ echo 'HTTP3_PROCESS_CONTROL_AVAILABLE=ok'
 
 PORT="$(php -r '$s=stream_socket_server("udp://127.0.0.1:0",$e,$m,STREAM_SERVER_BIND); if(!$s)exit(1); echo substr(strrchr(stream_socket_get_name($s,false),":"),1); fclose($s);')"
 HTTP_PORT="$(php -r '$s=stream_socket_server("tcp://127.0.0.1:0",$e,$m,STREAM_SERVER_BIND|STREAM_SERVER_LISTEN); if(!$s)exit(1); echo substr(strrchr(stream_socket_get_name($s,false),":"),1); fclose($s);')"
+MIGRATION_PORT="$(php -r '$s=stream_socket_server("tcp://127.0.0.1:0",$e,$m,STREAM_SERVER_BIND|STREAM_SERVER_LISTEN);if(!$s)exit(1);echo substr(strrchr(stream_socket_get_name($s,false),":"),1);fclose($s);')"
+[[ "$MIGRATION_PORT" != "$PORT" && "$MIGRATION_PORT" != "$HTTP_PORT" ]]
+export LOCALZET_TEST_HTTP3_MIGRATION_PORT="$MIGRATION_PORT"
 export LOCALZET_TEST_HTTP3_PORT="$PORT"
 export LOCALZET_TEST_HTTP_PORT="$HTTP_PORT"
 export LOCALZET_TEST_HTTP3_PID_FILE="$TEST_DIR/server.pid"
@@ -86,6 +89,8 @@ echo 'HTTP3_SHARED_HTTPS_LISTENER_AND_MULTIWORKER=ok'
 # При несовместимой TLS-политике остаётся только TCP listener.
 php_with_extensions -r 'require "vendor/autoload.php"; $s=new localzet\Server("https://127.0.0.1:0",["ssl"=>["local_cert"=>getenv("LOCALZET_TEST_HTTP3_CERT"),"local_pk"=>getenv("LOCALZET_TEST_HTTP3_KEY"),"verify_peer"=>true,"cafile"=>getenv("LOCALZET_TEST_HTTP3_CERT")]]); $s->listen(); if($s->getHttp3AltSvcHeader()!==null)exit(1); $s->unlisten();'
 echo 'HTTPS_TLS_POLICY_COMPATIBILITY=ok'
+php_with_extensions -r 'require "vendor/autoload.php";foreach([["https://0.0.0.0:0",["allow_rebinding"=>1]],["https://127.0.0.1:0",["allow_ip_migration"=>1]],["https://127.0.0.1:0",["allow_rebinding"=>2]],["http://127.0.0.1:0",["allow_rebinding"=>1]]] as [$address,$options]){$s=new localzet\Server($address,["ssl"=>["local_cert"=>getenv("LOCALZET_TEST_HTTP3_CERT"),"local_pk"=>getenv("LOCALZET_TEST_HTTP3_KEY")]]);$s->http3Options=$options;try{$s->listen();$s->unlisten();throw new RuntimeException("Invalid migration listener accepted.");}catch(InvalidArgumentException $e){}}'
+echo 'HTTP3_LISTENER_MIGRATION_OPTIONS=ok'
 php_with_extensions tests/ext_http3/native-smoke.php "$TEST_DIR/server.pem" "$TEST_DIR/server.key"
 
 php_with_extensions tests/ext_http3/live_server.php start >"$TEST_DIR/server-output.log" 2>&1 &
@@ -107,6 +112,17 @@ for _ in $(seq 1 100); do
 done
 [[ "$READY" -eq 2 ]] || { cat "$LOCALZET_TEST_HTTP3_STATUS_FILE" >&2; echo 'HTTP/3 workers were not actually forked.' >&2; exit 1; }
 echo 'HTTP3_REAL_MULTIWORKER=ok'
+# Отдельный listener на двух workers с одним владельцем HTTP/3 state.
+for _ in $(seq 1 100); do
+    if php -r '$s=json_decode(file_get_contents($argv[1]),true);foreach($s["servers"]??[] as $server){if($server["name"]==="integration-http3-migration" && count($server["workers"])===2 && count(array_unique(array_column($server["workers"],"pid")))===2)exit(0);}exit(1);' "$LOCALZET_TEST_HTTP3_STATUS_FILE"; then
+        READY=3
+        break
+    fi
+    sleep 0.05
+done
+[[ "$READY" -eq 3 ]]
+php_with_extensions tests/ext_http3/async-http3-migration.php "127.0.0.1:$MIGRATION_PORT" "$TEST_DIR/server.pem"
+echo 'HTTP3_LISTENER_MIGRATION=ok'
 
 curl --http1.1 --insecure --silent --show-error --dump-header "$TEST_DIR/http1.headers" \
     --output "$TEST_DIR/http1.body" "https://127.0.0.1:$PORT/http1"
@@ -325,7 +341,7 @@ fi
 STALLED_CURL_PID=''
 echo 'HTTP3_GRACEFUL_DEADLINE_BOUNDED=ok'
 grep -Fqx 'response=1;stopping=1' "$LOCALZET_TEST_HTTP3_DRAIN_FILE"
-[[ "$(wc -l <"$LOCALZET_TEST_HTTP3_EXIT_FILE")" -eq 3 ]]
+[[ "$(wc -l <"$LOCALZET_TEST_HTTP3_EXIT_FILE")" -eq 5 ]]
 [[ "$(sort -u "$LOCALZET_TEST_HTTP3_EXIT_FILE")" == 'clean' ]]
 echo 'HTTP3_GRACEFUL_SHUTDOWN_DRAINS_ACCEPTED_RESPONSE=ok'
 echo 'HTTP3_GRACEFUL_DRAIN_AFTER_PAUSE_ACCEPT=ok'

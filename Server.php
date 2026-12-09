@@ -239,6 +239,12 @@ class Server
     /** Настройки самостоятельного QUIC endpoint-а. @var array<string,int|string> */
     public array $quicOptions = [];
 
+    /** Настройки миграции HTTP/3; по умолчанию fixed path. @var array<string,int> */
+    public array $http3Options = [];
+
+    /** После валидации peer path: (Http3Connection, string $previousAddress). @var ?callable */
+    public $onHttp3PathValidated = null;
+
     /** Установленное QUIC-соединение. @var ?callable */
     public $onQuicConnection = null;
 
@@ -712,6 +718,12 @@ class Server
     /** Validate optional protocol transports before opening the listener. */
     private function validateListenerConfiguration(): void
     {
+        if ($this->http3Options !== []) {
+            if ($this->protocol !== Http3::class && !$this->shouldBindHttp3Socket()) {
+                throw new InvalidArgumentException('http3Options requires an available HTTP/3 listener.');
+            }
+            Http3::migrationOptions($this);
+        }
         if ($this->socketScheme === 'quic') {
             $socketOptions = is_resource($this->socketContext)
                 ? (stream_context_get_options($this->socketContext)['socket'] ?? []) : [];
