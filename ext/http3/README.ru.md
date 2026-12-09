@@ -228,4 +228,36 @@ QuicSupervisorSlots подготавливает свежую IPC пару до 
 
 ### Буферизованные native HTTP/3-запросы
 
-После `connected` вызовите `submitRequest($connectionId, $method, $authority, $path, $headers, $body): ?int`. Authority должна совпадать с проверенным DNS-именем TLS (допустим отдельный порт origin); CONNECT и ручной Host не поддерживаются. Обычные заголовки — строки или списки строк, Content-Length должен совпадать с телом, connection-specific поля отклоняются. Возвращается ID потока запроса либо null при отсутствии stream credit peer-а. Локальный lifetime limit — `max_streams` запросов на соединение. Допустимо несколько одновременных запросов. Событие `response` содержит connection_id, stream_id, итоговый status, headers, trailers, body и remote_address; промежуточные секции 1xx проверяются и отбрасываются. Поток, закрытый без полного ответа, выдаёт `request_failed` с error_code и error_set; закрытие соединения завершает все ожидающие запросы ошибкой. Ошибка submit после открытия потока закрывает соединение. Бюджет исходящих данных удерживается до закрытия потока, даже если ответ пришёл раньше. Тела остаются буферизованными и ограниченными; автоматических retry, streaming, пула соединений и асинхронного PHP-фасада пока нет.
+После `connected` вызовите `submitRequest($connectionId, $method, $authority, $path, $headers, $body): ?int`. Authority должна совпадать с проверенным DNS-именем TLS (допустим отдельный порт origin); CONNECT и ручной Host не поддерживаются. Обычные заголовки — строки или списки строк, Content-Length должен совпадать с телом, connection-specific поля отклоняются. Возвращается ID потока запроса либо null при отсутствии stream credit peer-а. Локальный lifetime limit — `max_streams` запросов на соединение. Допустимо несколько одновременных запросов. Событие `response` содержит connection_id, stream_id, итоговый status, headers, trailers, body и remote_address; промежуточные секции 1xx проверяются и отбрасываются. Поток, закрытый без полного ответа, выдаёт `request_failed` с error_code и error_set; закрытие соединения завершает все ожидающие запросы ошибкой. Ошибка submit после открытия потока закрывает соединение. Бюджет исходящих данных удерживается до закрытия потока, даже если ответ пришёл раньше. Тела остаются буферизованными и ограниченными; автоматических retry, streaming и пула соединений пока нет.
+
+
+### Асинхронный PHP-клиент
+
+```php
+use localzet\Server\Events\Select;
+use localzet\Server\Protocols\Http3Client;
+use localzet\Server\Protocols\Http3ClientResponse;
+
+$loop = new Select();
+$client = new Http3Client('127.0.0.1:4433', 'example.com', [], $loop);
+$client->onConnect = static function (Http3Client $client): void {
+    $streamId = $client->request('GET', 'example.com', '/', [], '',
+        static function (?Http3ClientResponse $response, ?Throwable $error) use ($client): void {
+            if ($error !== null) {
+                throw $error;
+            }
+            echo $response->body;
+            $client->close();
+        });
+    if ($streamId === null) {
+        $client->close();
+    }
+};
+$client->onClose = static function () use ($loop): void {
+    $loop->stop();
+};
+$client->connect();
+$loop->run();
+```
+
+Клиент владеет одним connected UDP-сокетом, использует общий DatagramTransportRuntime и проверяет TLS до onConnect. Передавайте числовой адрес и DNS-имя отдельно. Каждый принятый запрос регистрирует completion callback (ответ или ошибка); null означает отсутствие stream credit и callback не регистрируется. Таймаут запроса по умолчанию 30 секунд; **таймаут одного запроса закрывает соединение и завершает все ожидающие запросы ошибкой**, пока native API не поддерживает отмену отдельного HTTP-потока. Таймаут handshake по умолчанию 10 секунд. close() идемпотентен и очищает watchers, таймеры и pending-запросы до onClose. Ошибки запуска синхронны; onError получает асинхронные ошибки runtime/callback либо они передаются в loop. Нет DNS resolver, автоматического retry, streaming, пула соединений и миграции. Синхронное исключение request необходимо обработать вызывающей стороне; ошибка отправки также может завершить ранее принятые запросы.
