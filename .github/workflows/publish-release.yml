@@ -97,6 +97,7 @@ jobs:
           set -euo pipefail
           candidates=(
             "ci/native-codeql"
+            "chore/publish-v7.5.0"
             "docs/prepare-7.5.0"
             "feat/http3-async-client"
             "feat/http3-async-migration"
