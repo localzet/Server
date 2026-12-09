@@ -47,13 +47,36 @@ $client->onConnect = static function (Http3Client $client) use ($loop, &$stream,
         '',
         static function (?Http3ClientResponse $response, ?Throwable $error) use ($client, &$migrated, &$completed): void {
             if ($error !== null || $response === null || $response->streamId !== 0
-                || $response->body !== hash('sha256', 'beforeafter') || !$migrated
-                || ($response->headers['x-peer-address'] ?? []) !== [$client->getLocalAddress()]
-                || ($response->headers['x-validated-address'] ?? []) !== [$client->getLocalAddress()]) {
-                throw new RuntimeException('Asynchronous HTTP/3 migration response mismatch.');
+                || $response->body !== hash('sha256', 'beforeafter') || !$migrated) {
+                throw new RuntimeException('Asynchronous HTTP/3 migration response mismatch: ' . json_encode([
+                    'response' => $response, 'local' => $client->getLocalAddress(), 'error' => $error?->getMessage(),
+                ]));
             }
             ++$completed;
-            $client->close();
+            // Валидация локального пути и peer path независимы. Проверяем
+            // адрес сервера отдельным запросом на том же соединении.
+            $probe = null;
+            $probe = static function () use ($client, &$probe, &$completed): void {
+                $id = $client->request('GET', 'localhost', '/migration', [], '',
+                    static function (?Http3ClientResponse $response, ?Throwable $error) use ($client, &$probe, &$completed): void {
+                        if ($error !== null || $response === null || $response->status !== 200
+                            || $response->body !== hash('sha256', '')) {
+                            throw new RuntimeException('Migration address probe failed.');
+                        }
+                        if (($response->headers['x-peer-address'] ?? []) !== [$client->getLocalAddress()]
+                            || ($response->headers['x-validated-address'] ?? []) !== [$client->getLocalAddress()]) {
+                            $probe();
+                            return;
+                        }
+                        ++$completed;
+                        $probe = null;
+                        $client->close();
+                    }, 5.0);
+                if ($id === null) {
+                    throw new RuntimeException('No credit for migration address probe.');
+                }
+            };
+            $probe();
         },
         8.0,
         streamUpload: true,
@@ -110,7 +133,7 @@ try {
     }
     $client->close();
 }
-if ($closed !== 1 || !$migrated || $completed !== 1 || !$client->isClosed()
+if ($closed !== 1 || !$migrated || $completed !== 2 || !$client->isClosed()
     || $client->getPendingRequestCount() !== 0 || $loop->getTimerCount() !== 0) {
     throw new RuntimeException('Async HTTP/3 migration leaked resources.');
 }
