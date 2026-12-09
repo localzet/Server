@@ -53,6 +53,7 @@ $pump = static function (int $id) use ($client, $payload, &$offset, &$finished):
 $client->onError = static function (Throwable $error): void {
     throw $error;
 };
+// Проверяем взаимоисключающие параметры до первого принятого запроса.
 $client->onConnect = static function (Http3Client $client) use (
     $payload,
     $digest,
@@ -64,6 +65,21 @@ $client->onConnect = static function (Http3Client $client) use (
     &$writable,
     &$headersSeen
 ): void {
+    foreach ([
+        ['onHeaders' => static function (): void {}],
+        ['onWritable' => static function (): void {}],
+    ] as $invalid) {
+        try {
+            $client->request('GET', 'localhost', '/get', [], '', static function (): void {
+                throw new RuntimeException('Invalid streaming request invoked callback.');
+            }, ...$invalid);
+            throw new RuntimeException('Invalid streaming options accepted.');
+        } catch (InvalidArgumentException) {
+        }
+    }
+    if ($client->getPendingRequestCount() !== 0) {
+        throw new RuntimeException('Invalid streaming request leaked pending state.');
+    }
     $upload = $client->request(
         'POST',
         'localhost',
