@@ -59,7 +59,12 @@ $client->onConnect = static function (Http3Client $client) use ($loop, &$stream,
             $probe = null;
             $probe = static function () use ($client, $loop, &$probeTimer, &$probe, &$completed): void {
                 $probeTimer = null;
-                $id = $client->request('GET', 'localhost', '/migration', [], '',
+                $id = $client->request(
+                    'GET',
+                    'localhost',
+                    '/migration',
+                    [],
+                    '',
                     static function (?Http3ClientResponse $response, ?Throwable $error) use ($client, $loop, &$probeTimer, &$probe, &$completed): void {
                         if ($error !== null || $response === null || $response->status !== 200
                             || $response->body !== hash('sha256', '')) {
@@ -73,7 +78,9 @@ $client->onConnect = static function (Http3Client $client) use ($loop, &$stream,
                         ++$completed;
                         $probe = null;
                         $client->close();
-                    }, 5.0);
+                    },
+                    5.0
+                );
                 if ($id === null) {
                     throw new RuntimeException('No credit for migration address probe.');
                 }
