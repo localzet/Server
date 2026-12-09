@@ -12,7 +12,7 @@ declare(strict_types=1);
 
 namespace localzet\Server\Protocols;
 
-/** Итоговый буферизованный ответ HTTP/3; заголовки сохраняют повторяющиеся значения. */
+/** Итоговый ответ HTTP/3; при потоковом приёме body пуст, bodyBytes содержит десятичный размер. */
 final class Http3ClientResponse
 {
     /**
@@ -25,6 +25,7 @@ final class Http3ClientResponse
         public readonly array $headers,
         public readonly array $trailers,
         public readonly string $body,
+        public readonly ?string $bodyBytes = null,
     ) {
     }
 }
