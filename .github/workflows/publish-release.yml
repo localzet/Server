@@ -1,6 +1,10 @@
-name: Publish release
+name: Cleanup merged release branches
 
 on:
+  pull_request:
+    paths:
+      - '.github/workflows/publish-release.yml'
+      - 'tests/cleanup-merged-branches.sh'
   workflow_run:
     workflows: ["CI"]
     types: [completed]
@@ -10,158 +14,41 @@ permissions:
   contents: read
 
 jobs:
-  publish:
+  dry-run:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate script and check real branch eligibility without writes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bash -n tests/cleanup-merged-branches.sh
+          bash tests/cleanup-merged-branches.sh dry-run "$GITHUB_REPOSITORY"
+
+  cleanup:
     if: >-
+      github.event_name == 'workflow_run' &&
       github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.head_branch == 'main' &&
-      contains(github.event.workflow_run.head_commit.message, '[publish-v7.5.0]')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      actions: read
-    steps:
-      - name: Check out the exact CI-tested commit
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.workflow_run.head_sha }}
-
-      - name: Require successful CodeQL analysis for this commit
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
-        run: |
-          set -euo pipefail
-          for attempt in $(seq 1 40); do
-            result="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$RELEASE_SHA&per_page=100" \
-              --jq '.workflow_runs[] | select(.name == "CodeQL manual" and .event == "push" and .head_branch == "main") | [.status, (.conclusion // "")] | @tsv' \
-              | head -n 1)"
-            if [[ "$result" == $'completed\tsuccess' ]]; then
-              echo "CodeQL passed for $RELEASE_SHA"
-              exit 0
-            fi
-            if [[ "$result" == completed$'\t'* ]]; then
-              echo "CodeQL did not succeed: $result" >&2
-              exit 1
-            fi
-            sleep 15
-          done
-          echo "Timed out waiting for CodeQL on $RELEASE_SHA" >&2
-          exit 1
-
-      - name: Publish v7.5.0 from the tested main commit
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
-        run: |
-          set -euo pipefail
-          main_sha="$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq '.commit.sha')"
-          [[ "$main_sha" == "$RELEASE_SHA" ]] || {
-            echo "main moved after CI; refusing to publish an older commit." >&2
-            exit 1
-          }
-          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v7.5.0" >/dev/null 2>&1; then
-            echo "Tag v7.5.0 already exists; refusing to overwrite it." >&2
-            exit 1
-          fi
-          awk '
-            /^## 7\.5\.0 / { found = 1; next }
-            /^## 7\.4\.0/ { if (found) exit }
-            found { print }
-          ' CHANGELOG.md > "$RUNNER_TEMP/release-notes.md"
-          [[ -s "$RUNNER_TEMP/release-notes.md" ]]
-          gh release create v7.5.0 \
-            --target "$RELEASE_SHA" \
-            --title "Localzet Server 7.5.0" \
-            --notes-file "$RUNNER_TEMP/release-notes.md"
-          {
-            echo "## Published Localzet Server 7.5.0"
-            echo
-            echo "- Tag: \`v7.5.0\`"
-            echo "- Commit: \`$RELEASE_SHA\`"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-  cleanup-merged-branches:
-    needs: publish
-    if: >-
-      always() &&
-      (
-        needs.publish.result == 'success' ||
-        (
-          github.event.workflow_run.event == 'push' &&
-          github.event.workflow_run.conclusion == 'success' &&
-          github.event.workflow_run.head_branch == 'main' &&
-          contains(github.event.workflow_run.head_commit.message, '[cleanup-merged-branches]')
-        )
-      )
+      contains(github.event.workflow_run.head_commit.message, '[cleanup-merged-branches]')
     runs-on: ubuntu-latest
     permissions:
       contents: write
       pull-requests: read
     steps:
-      - name: Check out the exact CI-tested commit
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
-
-      - name: Delete only explicitly listed, merged feature branches
+      - name: Remove only merged release branches using exact SHA leases
         env:
           GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
+          EXPECTED_MAIN: ${{ github.event.workflow_run.head_sha }}
         run: |
-          set -euo pipefail
-          candidates=(
-            "ci/native-codeql"
-            "chore/publish-v7.5.0"
-            "chore/fix-merged-branch-cleanup"
-            "docs/prepare-7.5.0"
-            "feat/http3-async-client"
-            "feat/http3-async-migration"
-            "feat/http3-async-streaming"
-            "feat/http3-client-goaway"
-            "feat/http3-client-pool"
-            "feat/http3-listener-migration"
-            "feat/http3-manual-response-credit"
-            "feat/http3-native-client-handshake"
-            "feat/http3-native-migration"
-            "feat/http3-native-request-response"
-            "feat/http3-request-cancellation"
-            "feat/http3-streaming-download"
-            "feat/http3-streaming-upload"
-          )
-          owner="${REPO%%/*}"
-          repository="${REPO#*/}"
-          open_heads="$(gh api --paginate "repos/$REPO/pulls?state=open&per_page=100" --jq '.[].head.ref')"
-          deleted=()
-          skipped=()
-          for branch in "${candidates[@]}"; do
-            if grep -Fqx "$branch" <<< "$open_heads"; then
-              skipped+=("$branch (open PR)")
-              continue
-            fi
-            info="$(gh api "repos/{owner}/{repo}/branches/{branch}" -F "owner=$owner" -F "repo=$repository" -F "branch=$branch")"
-            if [[ "$(jq -r '.protected' <<< "$info")" == "true" ]]; then
-              skipped+=("$branch (protected)")
-              continue
-            fi
-            comparison="$(gh api "repos/{owner}/{repo}/compare/main...{head}" -F "owner=$owner" -F "repo=$repository" -F "head=$branch")"
-            status="$(jq -r '.status' <<< "$comparison")"
-            ahead="$(jq -r '.ahead_by' <<< "$comparison")"
-            if [[ "$ahead" != "0" || ( "$status" != "behind" && "$status" != "identical" ) ]]; then
-              skipped+=("$branch (not fully merged: $status, ahead=$ahead)")
-              continue
-            fi
-            gh api --method DELETE "repos/{owner}/{repo}/git/refs/{ref}" \
-              -F "owner=$owner" -F "repo=$repository" -F "ref=heads/$branch"
-            deleted+=("$branch")
-          done
-          {
-            echo "## Merged branch cleanup"
-            echo
-            if ((${#deleted[@]})); then
-              printf '%s\n' "${deleted[@]}" | sed 's/^/- deleted: /'
-            fi
-            if ((${#skipped[@]})); then
-              printf '%s\n' "${skipped[@]}" | sed 's/^/- retained: /'
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
+          bash tests/cleanup-merged-branches.sh delete "$GITHUB_REPOSITORY" | tee -a "$GITHUB_STEP_SUMMARY"
