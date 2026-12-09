@@ -1,5 +1,29 @@
 # Changelog / История изменений
 
+## 7.5.0 (unreleased / в разработке)
+
+### English
+
+- Experimental HTTP/3 client: verified TLS 1.3 chain and DNS identity, ALPN h3, Retry and multiplexed requests, bounded buffered responses with headers/trailers.
+- Asynchronous `Http3Client` using the shared datagram runtime; independent cancellation and deadlines, incremental upload/download, ACK-based upload backpressure and optional native manual DATA receive credit.
+- Peer GOAWAY handling, refusal of new streams during drain, and bounded single-origin `Http3ClientPool` with lifetime rotation and no automatic replay.
+- Opt-in native and asynchronous client path migration and server path validation on concrete same-family addresses; preserve connection identity and application context. Default path policy stays fixed.
+- Manual CodeQL builds of both native extensions, with downloadable SARIF artifacts; uploading findings requires compatible repository code-scanning settings.
+
+**Scope:** server request/response bodies remain buffered. Client streaming callbacks consume data synchronously; native consumers may manage receive credit manually. One worker owns HTTP/3 state per listener. No automatic DNS resolution/retry, transparent HTTP fallback, HTTP/3 push, CONNECT, 0-RTT, gRPC, WebTransport or WebSocket-over-HTTP/3. Migration is experimental: no wildcard listener migration, scoped or cross-family migration, automatic network-change handling, or independent routed-network migration verification. Connection state cannot be recovered after worker loss. Existing PHP 8.1+ and native ABI build requirements apply. Test and rebuild the extension for the deployed PHP ABI.
+
+### Русский
+
+- Экспериментальный HTTP/3-клиент: проверка цепочки TLS 1.3 и DNS-имени, ALPN h3, Retry, мультиплексирование запросов, ограниченные буферизованные ответы с заголовками и trailers.
+- Асинхронный `Http3Client` поверх общего UDP runtime; независимые отмена и таймауты, потоковая отправка/приём, backpressure по ACK и ручное подтверждение DATA через native API.
+- Обработка GOAWAY, запрет новых потоков во время drain, ограниченный `Http3ClientPool` одного origin с ротацией по lifetime limit без автоматической повторной отправки.
+- Опциональная нативная и асинхронная миграция клиента, проверка пути на сервере для конкретных адресов одного семейства; сохранение ID соединения и контекста. По умолчанию путь фиксирован.
+- Ручная сборка обоих нативных расширений для CodeQL с SARIF-артефактами; загрузка результатов требует совместимых настроек code scanning репозитория.
+
+**Границы:** серверные тела запросов и ответов буферизуются. Потоковые callbacks клиента потребляют данные синхронно; native API допускает ручной receive credit. Состоянием HTTP/3 владеет один worker на listener. Нет автоматического DNS lookup/retry, прозрачного HTTP fallback, HTTP/3 push, CONNECT, 0-RTT, gRPC, WebTransport и WebSocket поверх HTTP/3. Миграция экспериментальна: wildcard, scoped и cross-family migration, автоматическая смена сети и независимая проверка в маршрутизируемой сети не обеспечены. После падения worker состояние соединения не восстанавливается. Сохраняются требования PHP 8.1+ и сборки расширения под используемый PHP ABI.
+
+See / См. [HTTP/3 (EN)](ext/http3/README.md), [HTTP/3 (RU)](ext/http3/README.ru.md).
+
 ## 7.4.0
 
 ### English
