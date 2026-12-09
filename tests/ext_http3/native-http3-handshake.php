@@ -144,8 +144,13 @@ function verifyHttp3Handshake(string $remote, string $ca, string $name, bool $su
                         $pending[$streamId] = [$status, $expected, $path];
                     }
                     $uploadId = $endpoint->submitRequest(
-                        $id, 'POST', 'localhost', '/upload-digest',
-                        ['Content-Length' => (string)strlen($upload)], '', true
+                        $id,
+                        'POST',
+                        'localhost',
+                        '/upload-digest',
+                        ['Content-Length' => (string)strlen($upload)],
+                        '',
+                        true
                     );
                     if ($uploadId !== 20) {
                         throw new RuntimeException('Unable to open streaming upload.');
