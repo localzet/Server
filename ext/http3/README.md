@@ -81,7 +81,7 @@ The QUIC library enforces packet anti-amplification before address validation. I
 - One worker handles HTTP/3 on each `https://` listener because QUIC connection state belongs to one process. Other configured workers continue handling TCP-based HTTP on that listener.
 - TLS is restricted to TLS 1.3 with ALPN `h3`; session resumption and 0-RTT are not supported.
 - Request and response bodies are buffered. Streaming bodies are not implemented.
-- By default, unknown peer paths are dropped. Explicit same-IP rebinding or same-family migration is available in the 7.5 development branch; see the opt-in migration section below.
+- By default, unknown peer paths are dropped. Explicit same-IP rebinding or same-family migration is available in the 7.5 release; see the opt-in migration section below.
 - HTTP/3 does not provide 0-RTT, gRPC, WebTransport, or WebSocket-over-HTTP/3. HTTPS responses advertise `Alt-Svc` automatically when this extension is active, provided the listener has a compatible TLS policy.
 - Application callbacks receive `Http3Request`/`Http3Connection` for HTTP/3 and the existing HTTP/1.1 or HTTP/2 request types for TCP connections. The listener and port are shared, but response objects remain specific to the negotiated HTTP version.
 
