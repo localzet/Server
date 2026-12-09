@@ -19,6 +19,7 @@ final class Http2Response
         public readonly int $status,
         public readonly array $headers = [],
         public readonly string $body = '',
+        public readonly array $trailers = [],
     ) {
     }
 }

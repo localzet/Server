@@ -69,8 +69,8 @@ final class Http2Request implements HttpRequestInterface
         return '2';
     }
 
-    public function respond(int $status, array $headers = [], string $body = ''): bool
+    public function respond(int $status, array $headers = [], string $body = '', array $trailers = []): bool
     {
-        return $this->connection->send(new Http2Response($this->streamId, $status, $headers, $body)) ?? false;
+        return $this->connection->send(new Http2Response($this->streamId, $status, $headers, $body, $trailers)) ?? false;
     }
 }

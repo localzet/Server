@@ -57,6 +57,9 @@ typedef struct _h2_stream {
     char *response_body;
     size_t response_len;
     size_t response_alloc_bytes;
+    nghttp2_nv *response_trailers;
+    size_t response_trailer_count;
+    size_t response_trailer_bytes;
     h2_header *headers;
     h2_header *headers_tail;
     h2_header *trailers;
@@ -217,6 +220,21 @@ static void h2_free_headers(h2_header *header)
     }
 }
 
+/* nghttp2 копирует trailer fields при submit; до этого владеет ими поток. */
+static void h2_free_response_trailers(h2_session *owner, h2_stream *stream)
+{
+    size_t i;
+    for (i = 0; i < stream->response_trailer_count; i++) {
+        efree(stream->response_trailers[i].name);
+        efree(stream->response_trailers[i].value);
+    }
+    if (stream->response_trailers != NULL) efree(stream->response_trailers);
+    stream->response_trailers = NULL;
+    stream->response_trailer_count = 0;
+    owner->buffered_bytes -= stream->response_trailer_bytes;
+    stream->response_trailer_bytes = 0;
+}
+
 static void h2_free_stream(h2_session *owner, h2_stream *stream)
 {
     h2_stream **cursor = &owner->streams;
@@ -247,6 +265,7 @@ static void h2_free_stream(h2_session *owner, h2_stream *stream)
     if (stream->response_body != NULL) efree(stream->response_body);
     h2_free_headers(stream->headers);
     h2_free_headers(stream->trailers);
+    h2_free_response_trailers(owner, stream);
     efree(stream);
 }
 
@@ -546,6 +565,15 @@ static ssize_t h2_read_response(nghttp2_session *session, int32_t stream_id, uin
     }
     if (stream->response_offset >= stream->response_len) {
         *data_flags |= NGHTTP2_DATA_FLAG_EOF;
+        if (stream->response_trailer_count != 0) {
+            /* END_STREAM принадлежит завершающему HEADERS, не DATA. */
+            if (nghttp2_submit_trailer(session, stream_id, stream->response_trailers,
+                                       stream->response_trailer_count) != 0) {
+                return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+            }
+            *data_flags |= NGHTTP2_DATA_FLAG_NO_END_STREAM;
+            // Удерживаем учтённый бюджет до stream close, пока nghttp2 хранит копию.
+        }
     }
     return (ssize_t)count;
 }
@@ -804,17 +832,63 @@ PHP_METHOD(Http2Session, receive)
     }
 }
 
+/* Проверяем весь блок до submit_response: ошибка не меняет состояние потока. */
+static int h2_validate_response_trailers(HashTable *trailers, h2_session *owner,
+                                         size_t *count, size_t *bytes)
+{
+    zend_string *key;
+    zval *value;
+    *count = 0;
+    *bytes = 0;
+    if (trailers == NULL) return 1;
+    ZEND_HASH_FOREACH_STR_KEY_VAL(trailers, key, value) {
+        if (key == NULL || !h2_valid_header_name(ZSTR_VAL(key), ZSTR_LEN(key))
+            || h2_forbidden_header(ZSTR_VAL(key), ZSTR_LEN(key))
+            || h2_is_te_header(ZSTR_VAL(key), ZSTR_LEN(key))
+            || zend_string_equals_literal(key, "content-length")
+            || zend_string_equals_literal(key, "host")
+            || zend_string_equals_literal(key, "trailer")) return 0;
+        if (Z_TYPE_P(value) == IS_ARRAY) {
+            zval *item;
+            if (zend_hash_num_elements(Z_ARRVAL_P(value)) == 0) return 0;
+            ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(value), item) {
+                if (Z_TYPE_P(item) != IS_STRING || !h2_valid_header_value(Z_STRVAL_P(item), Z_STRLEN_P(item))
+                    || *count >= H2_MAX_HEADER_FIELDS
+                    || !h2_add_header_size(bytes, ZSTR_LEN(key), Z_STRLEN_P(item), owner->max_header_bytes)) return 0;
+                ++*count;
+            } ZEND_HASH_FOREACH_END();
+        } else {
+            if (Z_TYPE_P(value) != IS_STRING || !h2_valid_header_value(Z_STRVAL_P(value), Z_STRLEN_P(value))
+                || *count >= H2_MAX_HEADER_FIELDS
+                || !h2_add_header_size(bytes, ZSTR_LEN(key), Z_STRLEN_P(value), owner->max_header_bytes)) return 0;
+            ++*count;
+        }
+    } ZEND_HASH_FOREACH_END();
+    return 1;
+}
+
+static void h2_copy_trailer(nghttp2_nv *nv, zend_string *key, zval *value)
+{
+    nv->name = (uint8_t *)h2_memdup(ZSTR_VAL(key), ZSTR_LEN(key));
+    nv->namelen = ZSTR_LEN(key);
+    nv->value = (uint8_t *)h2_memdup(Z_STRVAL_P(value), Z_STRLEN_P(value));
+    nv->valuelen = Z_STRLEN_P(value);
+    nv->flags = NGHTTP2_NV_FLAG_NO_INDEX;
+}
+
 ZEND_BEGIN_ARG_INFO_EX(arginfo_h2_response, 0, 0, 4)
     ZEND_ARG_TYPE_INFO(0, streamId, IS_LONG, 0)
     ZEND_ARG_TYPE_INFO(0, status, IS_LONG, 0)
     ZEND_ARG_TYPE_INFO(0, headers, IS_ARRAY, 0)
     ZEND_ARG_TYPE_INFO(0, body, IS_STRING, 0)
+    ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, trailers, IS_ARRAY, 0, "[]")
 ZEND_END_ARG_INFO()
 
 PHP_METHOD(Http2Session, submitResponse)
 {
     zend_long stream_id, status;
-    HashTable *headers;
+    HashTable *headers, *trailers = NULL;
+    size_t trailer_count = 0, trailer_bytes = 0;
     zend_string *body;
     h2_session *owner = Z_H2_SESSION_P(ZEND_THIS);
     h2_stream *stream;
@@ -830,11 +904,13 @@ PHP_METHOD(Http2Session, submitResponse)
     nghttp2_data_provider *provider_ptr = NULL;
     int result;
 
-    ZEND_PARSE_PARAMETERS_START(4, 4)
+    ZEND_PARSE_PARAMETERS_START(4, 5)
         Z_PARAM_LONG(stream_id)
         Z_PARAM_LONG(status)
         Z_PARAM_ARRAY_HT(headers)
         Z_PARAM_STR(body)
+        Z_PARAM_OPTIONAL
+        Z_PARAM_ARRAY_HT(trailers)
     ZEND_PARSE_PARAMETERS_END();
 
     if (owner->session == NULL || owner->closed) {
@@ -918,6 +994,20 @@ PHP_METHOD(Http2Session, submitResponse)
         zend_value_error("HTTP/2 response content-length does not match the body.");
         RETURN_THROWS();
     }
+    if (!h2_validate_response_trailers(trailers, owner, &trailer_count, &trailer_bytes)
+        || trailer_count > H2_MAX_HEADER_FIELDS - count - 1
+        || trailer_bytes > owner->max_header_bytes - response_header_bytes
+        || (trailer_count != 0 && (status == 204 || status == 205 || status == 304
+            || (stream->method_len == 4 && memcmp(stream->method, "HEAD", 4) == 0)))) {
+        zend_value_error("Invalid or oversized HTTP/2 response trailers.");
+        RETURN_THROWS();
+    }
+    // Учитываем собственные копии, nv-структуры и резерв копии nghttp2.
+    trailer_bytes = 2 * (trailer_bytes + trailer_count * sizeof(nghttp2_nv));
+    if (trailer_bytes > owner->max_buffered_bytes - owner->buffered_bytes - response_bytes - 1) {
+        zend_value_error("HTTP/2 response trailers exceed session memory limit.");
+        RETURN_THROWS();
+    }
     nva = count == 0 ? NULL : ecalloc(count, sizeof(*nva));
     ZEND_HASH_FOREACH_STR_KEY_VAL(headers, key, value) {
         zval *header_value;
@@ -955,7 +1045,24 @@ PHP_METHOD(Http2Session, submitResponse)
         }
     } ZEND_HASH_FOREACH_END();
 
-    if (response_bytes > 0) {
+    if (trailer_count != 0) {
+        size_t ti = 0;
+        stream->response_trailers = ecalloc(trailer_count, sizeof(nghttp2_nv));
+        ZEND_HASH_FOREACH_STR_KEY_VAL(trailers, key, value) {
+            if (Z_TYPE_P(value) == IS_ARRAY) {
+                zval *item;
+                ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(value), item) {
+                    h2_copy_trailer(&stream->response_trailers[ti++], key, item);
+                } ZEND_HASH_FOREACH_END();
+            } else {
+                h2_copy_trailer(&stream->response_trailers[ti++], key, value);
+            }
+        } ZEND_HASH_FOREACH_END();
+        stream->response_trailer_count = trailer_count;
+        stream->response_trailer_bytes = trailer_bytes;
+        owner->buffered_bytes += trailer_bytes;
+    }
+    if (response_bytes > 0 || trailer_count != 0) {
         stream->response_body = h2_memdup(ZSTR_VAL(body), response_bytes);
         stream->response_len = response_bytes;
         stream->response_alloc_bytes = response_bytes + 1;
@@ -984,6 +1091,7 @@ PHP_METHOD(Http2Session, submitResponse)
             if (owner->buffered_bytes >= stream->response_alloc_bytes) owner->buffered_bytes -= stream->response_alloc_bytes;
             stream->response_alloc_bytes = 0;
         }
+        h2_free_response_trailers(owner, stream);
         h2_throw("nghttp2 rejected the HTTP/2 response.");
         RETURN_THROWS();
     }

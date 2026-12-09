@@ -92,8 +92,15 @@ assertSameValue(['one', 'two'], $byPath['/first']['headers']['x-repeat'], 'repea
 assertSameValue('pong', $byPath['/second']['body'], 'second request body');
 assertSameValue(false, $session->hasPendingResponses(), 'no pending responses before submission');
 
-$session->submitResponse($byPath['/second']['stream_id'], 202, ['content-type' => 'text/plain'], 'yes');
-$session->submitResponse($byPath['/first']['stream_id'], 201, ['content-type' => 'text/plain', 'x-reply' => ['one', 'two']], 'ok');
+foreach ([['content-length' => '0'], [':status' => '200'], ['x-invalid' => "bad\r\n"], ['x-big' => str_repeat('x', 65536)]] as $invalidTrailers) {
+    try {
+        $session->submitResponse($byPath['/second']['stream_id'], 202, [], '', $invalidTrailers);
+        throw new RuntimeException('Invalid response trailers accepted.');
+    } catch (ValueError) {
+    }
+}
+$session->submitResponse($byPath['/second']['stream_id'], 202, ['content-type' => 'text/plain'], '', ['grpc-status' => '7']);
+$session->submitResponse($byPath['/first']['stream_id'], 201, ['content-type' => 'text/plain', 'x-reply' => ['one', 'two']], 'ok', ['grpc-status' => '0', 'x-final' => ['one', 'two']]);
 assertSameValue(true, $session->hasPendingResponses(), 'submitted responses remain pending until drained');
 $responseBytes = '';
 while (($chunk = $session->drain(13)) !== '') {
