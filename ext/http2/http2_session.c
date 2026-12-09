@@ -996,6 +996,7 @@ PHP_METHOD(Http2Session, submitResponse)
     }
     if (!h2_validate_response_trailers(trailers, owner, &trailer_count, &trailer_bytes)
         || trailer_count > H2_MAX_HEADER_FIELDS - count - 1
+        || response_header_bytes > owner->max_header_bytes
         || trailer_bytes > owner->max_header_bytes - response_header_bytes
         || (trailer_count != 0 && (status == 204 || status == 205 || status == 304
             || (stream->method_len == 4 && memcmp(stream->method, "HEAD", 4) == 0)))) {

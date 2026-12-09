@@ -83,5 +83,6 @@ for path in close end; do
     nghttp -y -nv -n "https://127.0.0.1:$PORT/$path" >"$TEST_DIR/$path-client.log" 2>&1
     php -r '$log = file_get_contents($argv[1]); preg_match_all("/recv DATA frame <length=(\\d+),.*stream_id=\\d+>/", $log, $matches); if (array_sum(array_map("intval", $matches[1])) !== 512 * 1024) { fwrite(STDERR, "Truncated HTTP/2 body after graceful close/end.\n"); exit(1); }' "$TEST_DIR/$path-client.log"
 done
+python3 tests/ext_http2/grpc-unary-client.py "$PORT" "$TEST_DIR/server.pem"
 echo 'HTTP2_TLS_SERVER_MULTIPLEXING=ok'
 echo 'HTTP2_TLS_DEFERRED_CLOSE_END=ok'

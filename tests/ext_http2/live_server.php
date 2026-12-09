@@ -25,6 +25,10 @@ require dirname(__DIR__, 2) . '/vendor/autoload.php';
 use localzet\Server;
 use localzet\Server\Connection\TcpConnection;
 use localzet\Server\Protocols\HttpRequestInterface;
+use localzet\Server\Protocols\Http2Request;
+use localzet\Server\Protocols\Grpc\UnaryServer;
+use localzet\Server\Protocols\Grpc\RpcException;
+use localzet\Server\Protocols\Grpc\Status;
 use localzet\Timer;
 
 Server::$pidFile = (string)getenv('LOCALZET_TEST_HTTP2_PID_FILE');
@@ -34,7 +38,18 @@ Server::$logFile = (string)getenv('LOCALZET_TEST_HTTP2_LOG_FILE');
 $server = new Server('https://127.0.0.1:' . (int)getenv('LOCALZET_TEST_HTTP2_PORT'));
 $server->name = 'integration-http2';
 $server->count = 1;
-$server->onHttpRequest = static function (HttpRequestInterface $request, TcpConnection $connection): void {
+$grpc = new UnaryServer(1024);
+$grpc->register('/localzet.test.Echo/Unary', static fn (string $message): string => $message);
+$grpc->register('/localzet.test.Echo/Denied', static function (): string {
+    throw new RpcException(Status::PERMISSION_DENIED, 'Access denied %');
+});
+$grpc->register('/localzet.test.Echo/Internal', static function (): string {
+    throw new RuntimeException('private implementation detail');
+});
+$server->onHttpRequest = static function (HttpRequestInterface $request, TcpConnection $connection) use ($grpc): void {
+    if ($request instanceof Http2Request && $grpc->handle($request) !== null) {
+        return;
+    }
     if ($request->getPath() === '/close' || $request->getPath() === '/end') {
         $request->respond(200, ['content-type' => 'application/octet-stream'], str_repeat('z', 512 * 1024));
         if ($request->getPath() === '/close') {
