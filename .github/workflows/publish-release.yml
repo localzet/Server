@@ -24,12 +24,12 @@ jobs:
       - name: Check out the exact CI-tested commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: \${{ github.event.workflow_run.head_sha }}
+          ref: ${{ github.event.workflow_run.head_sha }}
 
       - name: Require successful CodeQL analysis for this commit
         env:
-          GH_TOKEN: \${{ github.token }}
-          RELEASE_SHA: \${{ github.event.workflow_run.head_sha }}
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           set -euo pipefail
           for attempt in $(seq 1 40); do
@@ -51,8 +51,8 @@ jobs:
 
       - name: Publish v7.5.0 from the tested main commit
         env:
-          GH_TOKEN: \${{ github.token }}
-          RELEASE_SHA: \${{ github.event.workflow_run.head_sha }}
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           set -euo pipefail
           main_sha="$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq '.commit.sha')"
@@ -91,8 +91,8 @@ jobs:
     steps:
       - name: Delete only explicitly listed, merged feature branches
         env:
-          GH_TOKEN: \${{ github.token }}
-          REPO: \${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           candidates=(
@@ -115,7 +115,7 @@ jobs:
           open_heads="$(gh api --paginate "repos/$REPO/pulls?state=open&per_page=100" --jq '.[].head.ref')"
           deleted=()
           skipped=()
-          for branch in "\${candidates[@]}"; do
+          for branch in "${candidates[@]}"; do
             if grep -Fqx "$branch" <<< "$open_heads"; then
               skipped+=("$branch (open PR)")
               continue
@@ -140,10 +140,10 @@ jobs:
           {
             echo "## Merged branch cleanup"
             echo
-            if ((\${#deleted[@]})); then
-              printf '%s\n' "\${deleted[@]}" | sed 's/^/- deleted: /'
+            if ((${#deleted[@]})); then
+              printf '%s\n' "${deleted[@]}" | sed 's/^/- deleted: /'
             fi
-            if ((\${#skipped[@]})); then
-              printf '%s\n' "\${skipped[@]}" | sed 's/^/- retained: /'
+            if ((${#skipped[@]})); then
+              printf '%s\n' "${skipped[@]}" | sed 's/^/- retained: /'
             fi
           } >> "$GITHUB_STEP_SUMMARY"
