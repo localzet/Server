@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 
 from aioquic.asyncio import QuicConnectionProtocol, serve
+from aioquic.buffer import encode_uint_var
 from aioquic.h3.connection import FrameType, H3Connection, encode_frame
 from aioquic.h3.events import HeadersReceived, DataReceived
 from aioquic.quic.configuration import QuicConfiguration
@@ -77,6 +78,17 @@ async def run(certificate, key, ready, settings):
                 digest = hashlib.sha256(body).hexdigest().encode()
                 self.http.send_headers(stream_id, [(b":status", b"200"), (b"content-length", str(len(digest)).encode())])
                 self.http.send_data(stream_id, digest, end_stream=True)
+            elif path == b"/goaway":
+                # Двухфазный GOAWAY по RFC 9114: сначала shutdown notice,
+                # затем исключаем следующий request stream, оставляя текущий.
+                control = self.http._local_control_stream_id
+                self._quic.send_stream_data(control, encode_frame(FrameType.GOAWAY, encode_uint_var((1 << 62) - 4)))
+                self._quic.send_stream_data(control, encode_frame(FrameType.GOAWAY, encode_uint_var(stream_id + 4)))
+                # Ответ принятому запросу приходит после GOAWAY.
+                def finish():
+                    self.respond_ok(stream_id)
+                    self.transmit()
+                asyncio.get_running_loop().call_later(0.1, finish)
             elif path == b"/stall":
                 # Проверяем deadline приложения без искусственной задержки loop.
                 return

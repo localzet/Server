@@ -186,6 +186,8 @@ struct _h3_connection {
     h3_stream *streams;
     uint64_t created_at_ns;
     zend_bool initial_keys_installed;
+    zend_bool peer_goaway;
+    int64_t peer_goaway_id;
     zend_bool connected;
     zend_bool closing;
 };
@@ -1896,6 +1898,37 @@ static int h3_upload_acked(nghttp3_conn *http, int64_t stream_id, uint64_t len,
     return 0;
 }
 
+/* GOAWAY не закрывает принятые потоки. Новые запросы запрещаем сразу,
+ * ещё до выдачи события приложению; границу проверяет также nghttp3. */
+static int h3_peer_shutdown(nghttp3_conn *http, int64_t id, void *conn_user_data)
+{
+    h3_connection *connection = (h3_connection *)conn_user_data;
+    h3_endpoint *endpoint = connection->endpoint;
+    h3_event *event;
+    (void)http;
+    /* Клиентский GOAWAY на сервере относится к push, который не поддерживаем. */
+    if (endpoint->local_is_server) return 0;
+    if (id < 0 || (id & 3) != 0
+        || (connection->peer_goaway && id > connection->peer_goaway_id))
+        return NGHTTP3_ERR_CALLBACK_FAILURE;
+    if (connection->peer_goaway && id == connection->peer_goaway_id) return 0;
+    connection->peer_goaway = 1;
+    connection->peer_goaway_id = id;
+    if (256 > H3_MAX_TOTAL_BUFFER_BYTES - endpoint->total_buffered_bytes)
+        return NGHTTP3_ERR_CALLBACK_FAILURE;
+    event = ecalloc(1, sizeof(*event));
+    event->buffered_bytes = 256;
+    array_init(&event->value);
+    add_assoc_string(&event->value, "type", "goaway");
+    add_assoc_long(&event->value, "connection_id", (zend_long)connection->id);
+    add_assoc_str(&event->value, "first_rejected_stream_id", strpprintf(0, "%" PRIu64, (uint64_t)id));
+    if (endpoint->event_tail != NULL) endpoint->event_tail->next = event;
+    else endpoint->event_head = event;
+    endpoint->event_tail = event;
+    endpoint->total_buffered_bytes += 256;
+    return 0;
+}
+
 static int h3_setup_http(h3_connection *connection)
 {
     nghttp3_callbacks callbacks;
@@ -1903,6 +1936,7 @@ static int h3_setup_http(h3_connection *connection)
     int64_t ctrl, qenc, qdec;
     int rv;
     memset(&callbacks, 0, sizeof(callbacks));
+    callbacks.shutdown = h3_peer_shutdown;
     callbacks.acked_stream_data = h3_upload_acked;
     callbacks.stream_close = h3_http_stream_close;
     callbacks.stop_sending = h3_stop_sending;
@@ -2997,6 +3031,10 @@ PHP_METHOD(Http3Endpoint, submitRequest)
     if (endpoint->local_is_server || !connection || !connection->connected
         || !connection->http || connection->closing || endpoint->draining) {
         zend_throw_exception(spl_ce_LogicException, "HTTP/3 client connection is unavailable.", 0);
+        RETURN_THROWS();
+    }
+    if (connection->peer_goaway) {
+        zend_throw_exception(spl_ce_LogicException, "HTTP/3 peer is draining (GOAWAY).", 0);
         RETURN_THROWS();
     }
     if (connection->streams_seen >= endpoint->max_streams) {
