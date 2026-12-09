@@ -661,6 +661,17 @@ static int h3_parse_u64(const char *text, size_t len, uint64_t *value)
     return 0;
 }
 
+/* Для HTTP/3 единый per-connection бюджет учитывает входящие DATA,
+ * даже если они уже переданы PHP, но кредит ещё не возвращён. */
+static size_t h3_available_buffer(h3_connection *connection)
+{
+    size_t limit = connection->endpoint->max_buffer_bytes;
+    if (connection->buffered_bytes > limit
+        || connection->raw_pending_bytes > limit - connection->buffered_bytes)
+        return 0;
+    return limit - connection->buffered_bytes - connection->raw_pending_bytes;
+}
+
 static int h3_store_field(h3_connection *connection, h3_stream *stream,
                           nghttp3_rcbuf *name_buf, nghttp3_rcbuf *value_buf, zend_bool trailer)
 {
@@ -676,7 +687,7 @@ static int h3_store_field(h3_connection *connection, h3_stream *stream,
     bytes = name.len + value.len;
     if (stream->header_count >= endpoint->max_header_count
         || bytes > endpoint->max_header_bytes - stream->header_bytes
-        || bytes > endpoint->max_buffer_bytes - connection->buffered_bytes
+        || bytes > h3_available_buffer(connection)
         || bytes > H3_MAX_TOTAL_BUFFER_BYTES - endpoint->total_buffered_bytes) return -1;
     stream->header_count++;
     stream->header_bytes += bytes;
@@ -814,9 +825,7 @@ static int h3_enqueue_response_data(h3_connection *connection, h3_stream *stream
         || (stream->content_length_seen
             && (stream->download_received > stream->content_length
                 || len > stream->content_length - stream->download_received))
-        || connection->buffered_bytes > endpoint->max_buffer_bytes
-        || connection->raw_pending_bytes > endpoint->max_buffer_bytes - connection->buffered_bytes
-        || len > endpoint->max_buffer_bytes - connection->buffered_bytes - connection->raw_pending_bytes
+        || len > h3_available_buffer(connection)
         || len > SIZE_MAX - 256)
         return NGHTTP3_ERR_CALLBACK_FAILURE;
     charge = len + 256;
@@ -860,7 +869,7 @@ static int h3_recv_body(nghttp3_conn *http, int64_t stream_id, const uint8_t *da
     if (stream != NULL && stream->download_streaming)
         return h3_enqueue_response_data(connection, stream, data, len);
     if (stream == NULL || stream->body_len > cap || len > cap - stream->body_len
-        || len > endpoint->max_buffer_bytes - connection->buffered_bytes
+        || len > h3_available_buffer(connection)
         || len > H3_MAX_TOTAL_BUFFER_BYTES - endpoint->total_buffered_bytes
         || (stream->content_length_seen && (stream->body_len > stream->content_length
             || len > stream->content_length - stream->body_len))) return NGHTTP3_ERR_CALLBACK_FAILURE;
@@ -3056,7 +3065,7 @@ PHP_METHOD(Http3Endpoint, submitRequest)
     /* Бюджет удерживается до закрытия потока, включая копии полей в nghttp3
      * и резерв на terminal event. Не освобождаем body при получении FIN. */
     retained = bytes + count * 64 + ZSTR_LEN(body) + 256;
-    if (retained > endpoint->max_buffer_bytes - connection->buffered_bytes
+    if (retained > h3_available_buffer(connection)
         || retained > H3_MAX_TOTAL_BUFFER_BYTES - endpoint->total_buffered_bytes) {
         zend_value_error("HTTP/3 request exceeds the available buffer budget.");
         RETURN_THROWS();
@@ -3193,7 +3202,7 @@ PHP_METHOD(Http3Endpoint, writeRequestBody)
         RETURN_THROWS();
     }
     if (stream->response_body != NULL) RETURN_LONG(0);
-    available = endpoint->max_buffer_bytes - connection->buffered_bytes;
+    available = h3_available_buffer(connection);
     if (available > H3_MAX_TOTAL_BUFFER_BYTES - endpoint->total_buffered_bytes)
         available = H3_MAX_TOTAL_BUFFER_BYTES - endpoint->total_buffered_bytes;
     if (available > endpoint->max_body_bytes) available = endpoint->max_body_bytes;
@@ -3323,7 +3332,7 @@ PHP_METHOD(Http3Endpoint, submitResponse)
         RETURN_THROWS();
     }
     if (ZSTR_LEN(body) > endpoint->max_body_bytes
-        || ZSTR_LEN(body) > endpoint->max_buffer_bytes - connection->buffered_bytes
+        || ZSTR_LEN(body) > h3_available_buffer(connection)
         || ZSTR_LEN(body) > H3_MAX_TOTAL_BUFFER_BYTES - endpoint->total_buffered_bytes) {
         zend_value_error("HTTP/3 response body exceeds the configured buffer limit.");
         RETURN_THROWS();
@@ -4514,10 +4523,13 @@ PHP_METHOD(QuicEndpoint, consumeStream)
         Z_PARAM_LONG(bytes)
     ZEND_PARSE_PARAMETERS_END();
     if (!endpoint->manual_receive_credit) {
-        zend_throw_exception(spl_ce_LogicException, "Manual QUIC receive credit is disabled.", 0);
+        zend_throw_exception(spl_ce_LogicException, "Manual receive credit is disabled.", 0);
         RETURN_THROWS();
     }
-    if (connection_id <= 0 || !quic_stream_allows_receive(endpoint, stream_id) || bytes < 0) {
+    /* HTTP/3 DATA приходит только на локальных request bidi-потоках.
+     * Запись кредита может пережить stream_close, но не connection_close. */
+    if (connection_id <= 0 || !quic_stream_allows_receive(endpoint, stream_id) || bytes < 0
+        || (!endpoint->raw_mode && (endpoint->local_is_server || (stream_id & 3) != 0))) {
         zend_value_error("Invalid QUIC receive credit.");
         RETURN_THROWS();
     }
@@ -4830,6 +4842,14 @@ PHP_METHOD(Http3Endpoint, __construct)
         zend_value_error("HTTP/3 client ALPN is fixed to h3.");
         goto failed;
     }
+    if (!endpoint->raw_mode) {
+        if (!h3_read_limit(options, "manual_response_credit", sizeof("manual_response_credit") - 1,
+                           &endpoint->manual_receive_credit, 0, 0, 1)) goto failed;
+        if (endpoint->manual_receive_credit && !client_mode) {
+            zend_value_error("Manual HTTP/3 response credit requires client mode.");
+            goto failed;
+        }
+    }
     if (endpoint->raw_mode) {
         if (!h3_read_limit(options, "allow_rebinding", sizeof("allow_rebinding") - 1,
                            &endpoint->allow_rebinding, 0, 0, 1)) goto failed;
@@ -5033,6 +5053,7 @@ static const zend_function_entry h3_endpoint_methods[] = {
     PHP_ME(Http3Endpoint, cancelRequest, arginfo_h3_cancel_request, ZEND_ACC_PUBLIC)
     PHP_ME(Http3Endpoint, writeRequestBody, arginfo_h3_write_request, ZEND_ACC_PUBLIC)
     PHP_ME(Http3Endpoint, finishRequestBody, arginfo_h3_cancel_request, ZEND_ACC_PUBLIC)
+    PHP_MALIAS(QuicEndpoint, consumeResponseBody, consumeStream, arginfo_quic_consume, ZEND_ACC_PUBLIC)
     PHP_ME(Http3Endpoint, submitResponse, arginfo_h3_response, ZEND_ACC_PUBLIC)
     PHP_FE_END
 };
