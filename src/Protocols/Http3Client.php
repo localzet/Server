@@ -24,7 +24,7 @@ use RuntimeException;
 use Throwable;
 
 /**
- * Асинхронный буферизованный HTTP/3-клиент для одного проверенного TLS origin.
+ * Асинхронный HTTP/3-клиент для одного проверенного TLS origin.
  * Владеет UDP-сокетом, watchers и таймерами; пакетная очередь общая с сервером.
  * DNS разрешает вызывающая сторона. Экземпляр одноразовый, без retry.
  */
@@ -37,7 +37,7 @@ final class Http3Client
     private $socket = null;
     private ?int $connectionId = null;
     private ?int $handshakeTimer = null;
-    /** @var array<int,array{callback:Closure(?Http3ClientResponse,?Throwable):void,timer:int}> */
+    /** @var array<int,array{callback:Closure(?Http3ClientResponse,?Throwable):void,timer:int,headers:?Closure,data:?Closure,writable:?Closure,upload:bool}> */
     private array $pending = [];
     private bool $started = false;
     private bool $connected = false;
@@ -78,7 +78,10 @@ final class Http3Client
         }
         if (!class_exists(Http3Endpoint::class) || !method_exists(Http3Endpoint::class, 'connect')
             || !method_exists(Http3Endpoint::class, 'submitRequest')
-            || !method_exists(Http3Endpoint::class, 'cancelRequest')) {
+            || !method_exists(Http3Endpoint::class, 'cancelRequest')
+            || !method_exists(Http3Endpoint::class, 'consumeResponseBody')
+            || !method_exists(Http3Endpoint::class, 'writeRequestBody')
+            || !method_exists(Http3Endpoint::class, 'finishRequestBody')) {
             throw new LogicException('Native HTTP/3 client extension is unavailable or outdated.');
         }
         // Нельзя переключить роль, отключить проверку TLS или заменить ALPN.
@@ -86,6 +89,7 @@ final class Http3Client
             'client' => 1,
             'max_connections' => 1,
             'max_half_open_connections' => 1,
+            'manual_response_credit' => 1,
         ] + $options);
     }
 
@@ -146,6 +150,9 @@ final class Http3Client
      *
      * @param array<string,string|list<string>> $headers
      * @param Closure(?Http3ClientResponse,?Throwable):void $onComplete
+     * @param null|Closure(int,int,array<string,list<string>>):void $onHeaders
+     * @param null|Closure(int,string,string):void $onData Блок и десятичное смещение; credit после возврата callback.
+     * @param null|Closure(int):void $onWritable Уведомление об ACK предыдущего блока.
      */
     public function request(
         string $method,
@@ -155,6 +162,10 @@ final class Http3Client
         string $body,
         Closure $onComplete,
         float $timeout = 30.0,
+        ?Closure $onHeaders = null,
+        ?Closure $onData = null,
+        bool $streamUpload = false,
+        ?Closure $onWritable = null,
     ): ?int {
         if (!$this->isConnected() || $this->endpoint === null || $this->connectionId === null) {
             throw new LogicException('HTTP/3 client is not connected.');
@@ -162,8 +173,21 @@ final class Http3Client
         if (!is_finite($timeout) || $timeout <= 0) {
             throw new InvalidArgumentException('Invalid HTTP/3 request timeout.');
         }
+        if (($onHeaders !== null && $onData === null)
+            || ($onWritable !== null && !$streamUpload) || ($streamUpload && $body !== '')) {
+            throw new InvalidArgumentException('Invalid HTTP/3 streaming callbacks or initial body.');
+        }
         try {
-            $id = $this->endpoint->submitRequest($this->connectionId, $method, $authority, $path, $headers, $body);
+            $id = $this->endpoint->submitRequest(
+                $this->connectionId,
+                $method,
+                $authority,
+                $path,
+                $headers,
+                $body,
+                $streamUpload,
+                $onData !== null
+            );
         } catch (RuntimeException $error) {
             // Ошибка после открытия native stream может закрыть соединение.
             $this->fail($error);
@@ -178,7 +202,14 @@ final class Http3Client
                     $this->cancelPending($id, 'request_timeout');
                 }
             });
-            $this->pending[$id] = ['callback' => $onComplete, 'timer' => $timer];
+            $this->pending[$id] = [
+                'callback' => $onComplete,
+                'timer' => $timer,
+                'headers' => $onHeaders,
+                'data' => $onData,
+                'writable' => $onWritable,
+                'upload' => $streamUpload,
+            ];
             $this->progress();
         } catch (Throwable $error) {
             // Если регистрация таймера не удалась, принятый native запрос
@@ -187,6 +218,42 @@ final class Http3Client
             throw $error;
         }
         return $id;
+    }
+
+    /** Принимает префикс блока; непринятый хвост хранит приложение. */
+    public function writeRequestBody(int $streamId, string $data): int
+    {
+        $endpoint = $this->uploadEndpoint($streamId);
+        try {
+            $accepted = $endpoint->writeRequestBody($this->connectionId, $streamId, $data);
+            $this->progress();
+            return $accepted;
+        } catch (RuntimeException $error) {
+            $this->fail($error);
+            throw $error;
+        }
+    }
+
+    /** Запрашивает FIN после последнего принятого байта. */
+    public function finishRequestBody(int $streamId): void
+    {
+        $endpoint = $this->uploadEndpoint($streamId);
+        try {
+            $endpoint->finishRequestBody($this->connectionId, $streamId);
+            $this->progress();
+        } catch (RuntimeException $error) {
+            $this->fail($error);
+            throw $error;
+        }
+    }
+
+    private function uploadEndpoint(int $streamId): Http3Endpoint
+    {
+        if (!$this->isConnected() || $this->endpoint === null || $this->connectionId === null
+            || !($this->pending[$streamId]['upload'] ?? false)) {
+            throw new LogicException('HTTP/3 streaming upload is unavailable.');
+        }
+        return $this->endpoint;
     }
 
     /** Отмена локального запроса. true означает вызванный completion callback с ошибкой. */
@@ -284,6 +351,22 @@ final class Http3Client
                         ($this->onConnect)($this);
                     }
                     break;
+                case 'request_writable':
+                    // ACK может быть уже в извлечённом batch при локальной отмене.
+                    $callback = $this->pending[$event['stream_id']]['writable'] ?? null;
+                    if ($callback !== null) {
+                        $callback($event['stream_id']);
+                    }
+                    break;
+                case 'response_headers':
+                    $callback = $this->pending[$event['stream_id']]['headers'] ?? null;
+                    if ($callback !== null) {
+                        $callback($event['stream_id'], $event['status'], $event['headers']);
+                    }
+                    break;
+                case 'response_data':
+                    $this->dispatchResponseData($event['stream_id'], $event['data'], $event['offset']);
+                    break;
                 case 'response':
                     $this->complete($event['stream_id'], new Http3ClientResponse(
                         $event['stream_id'],
@@ -291,6 +374,7 @@ final class Http3Client
                         $event['headers'],
                         $event['trailers'],
                         $event['body'],
+                        $event['body_bytes'] ?? null,
                     ), null);
                     break;
                 case 'request_failed':
@@ -305,6 +389,20 @@ final class Http3Client
                 default:
                     throw new LogicException('Unknown HTTP/3 client event.');
             }
+        }
+    }
+
+    private function dispatchResponseData(int $id, string $data, string $offset): void
+    {
+        // При отмене из callback последующие DATA текущего batch отбрасываем,
+        // но возвращаем их кредит, пока соединение существует.
+        $callback = $this->pending[$id]['data'] ?? null;
+        if ($callback !== null) {
+            $callback($id, $data, $offset);
+        }
+        if (!$this->closed && !$this->closing && $this->endpoint !== null
+            && $this->connectionId !== null && $this->endpoint->getRoutingStats()['connections'] > 0) {
+            $this->endpoint->consumeResponseBody($this->connectionId, $id, strlen($data));
         }
     }
 
