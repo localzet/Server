@@ -35,7 +35,17 @@ final class Http3Endpoint
     }
 
     /** @param array<string, string|list<string>> $headers */
-    public function submitRequest(int $connectionId, string $method, string $authority, string $path, array $headers, string $body): ?int
+    public function submitRequest(int $connectionId, string $method, string $authority, string $path, array $headers, string $body, bool $streaming = false): ?int
+    {
+    }
+
+    /** Принимает не более одного ограниченного блока; 0 означает backpressure. */
+    public function writeRequestBody(int $connectionId, int $streamId, string $data): int
+    {
+    }
+
+    /** Запрашивает FIN после последнего принятого блока. */
+    public function finishRequestBody(int $connectionId, int $streamId): void
     {
     }
 
