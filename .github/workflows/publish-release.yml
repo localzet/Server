@@ -113,6 +113,8 @@ jobs:
             "feat/http3-streaming-download"
             "feat/http3-streaming-upload"
           )
+          owner="${REPO%%/*}"
+          repository="${REPO#*/}"
           open_heads="$(gh api --paginate "repos/$REPO/pulls?state=open&per_page=100" --jq '.[].head.ref')"
           deleted=()
           skipped=()
@@ -121,21 +123,20 @@ jobs:
               skipped+=("$branch (open PR)")
               continue
             fi
-            encoded="$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$branch")"
-            info="$(gh api "repos/$REPO/branches/$encoded")"
+            info="$(gh api "repos/{owner}/{repo}/branches/{branch}" -F "owner=$owner" -F "repo=$repository" -F "branch=$branch")"
             if [[ "$(jq -r '.protected' <<< "$info")" == "true" ]]; then
               skipped+=("$branch (protected)")
               continue
             fi
-            comparison="$(gh api "repos/$REPO/compare/main...$encoded")"
+            comparison="$(gh api "repos/{owner}/{repo}/compare/main...{head}" -F "owner=$owner" -F "repo=$repository" -F "head=$branch")"
             status="$(jq -r '.status' <<< "$comparison")"
             ahead="$(jq -r '.ahead_by' <<< "$comparison")"
             if [[ "$ahead" != "0" || ( "$status" != "behind" && "$status" != "identical" ) ]]; then
               skipped+=("$branch (not fully merged: $status, ahead=$ahead)")
               continue
             fi
-            ref="$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote("heads/" + sys.argv[1], safe=""))' "$branch")"
-            gh api --method DELETE "repos/$REPO/git/refs/$ref"
+            gh api --method DELETE "repos/{owner}/{repo}/git/refs/{ref}" \
+              -F "owner=$owner" -F "repo=$repository" -F "ref=heads/$branch"
             deleted+=("$branch")
           done
           {
