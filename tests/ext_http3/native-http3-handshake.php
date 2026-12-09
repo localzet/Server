@@ -14,7 +14,7 @@ use Localzet\Server\Native\Http3Endpoint;
 
 [$script, $remote, $certificate, $untrusted, $settings] = $argv;
 
-function verifyHttp3Handshake(string $remote, string $ca, string $name, bool $success, string $settings): void
+function verifyHttp3Handshake(string $remote, string $ca, string $name, bool $success, string $settings, bool $manualCredit = false): void
 {
     if (is_file($settings)) {
         unlink($settings);
@@ -27,6 +27,7 @@ function verifyHttp3Handshake(string $remote, string $ca, string $name, bool $su
         'idle_timeout_ms' => 3000,
         'max_streams' => 7,
         'max_body_bytes' => 16384,
+        'manual_response_credit' => $manualCredit ? 1 : 0,
     ]);
     $socket = stream_socket_client('udp://' . $remote, $errno, $error, 2);
     if (!is_resource($socket)) {
@@ -51,6 +52,9 @@ function verifyHttp3Handshake(string $remote, string $ca, string $name, bool $su
         $downloadBytes = 0;
         $downloadChunks = 0;
         $downloadHeaders = false;
+        $unconsumed = 0;
+        $creditPausedUntil = null;
+        $creditResumed = false;
         $downloadHash = hash_init('sha256');
         $uploadId = null;
         $upload = str_repeat("0123456789abcdef\x00", 4096);
@@ -103,6 +107,26 @@ function verifyHttp3Handshake(string $remote, string $ca, string $name, bool $su
                     $endpoint->finishRequestBody($id, $uploadId);
                     $uploadFinished = true;
                 }
+            }
+            if ($manualCredit && !$creditResumed && $creditPausedUntil !== null
+                && hrtime(true) >= $creditPausedUntil) {
+                // Без consume DATA не может превысить initial_max_stream_data.
+                if ($downloadBytes <= 0 || $downloadBytes > 16384 || $downloadBytes !== $unconsumed) {
+                    throw new RuntimeException('Manual receive window was not respected.');
+                }
+                $creditResumed = true;
+                // Ошибочное подтверждение не должно менять ledger или credit.
+                foreach ([[$downloadId, $unconsumed + 1], [$downloadId, -1],
+                    [$downloadId + 4, 1], [$downloadId + 2, 1]] as [$stream, $bytes]) {
+                    try {
+                        $endpoint->consumeResponseBody($id, $stream, $bytes);
+                        throw new RuntimeException('Invalid receive credit accepted.');
+                    } catch (ValueError) {
+                    }
+                }
+                $endpoint->consumeResponseBody($id, $downloadId, 0);
+                $endpoint->consumeResponseBody($id, $downloadId, $unconsumed - 1);
+                $unconsumed = 1;
             }
             foreach ($endpoint->pollEvents() as $event) {
                 if ($event['connection_id'] !== $id) {
@@ -185,6 +209,19 @@ function verifyHttp3Handshake(string $remote, string $ca, string $name, bool $su
                         throw new RuntimeException('Unable to open streaming download.');
                     }
                     $pending[$downloadId] = [200, '', '/download'];
+                    if ($manualCredit) {
+                        try {
+                            $endpoint->consumeResponseBody($id, $downloadId, 1);
+                            throw new RuntimeException('Receive credit accepted before delivery.');
+                        } catch (ValueError) {
+                        }
+                    } else {
+                        try {
+                            $endpoint->consumeResponseBody($id, $downloadId, 1);
+                            throw new RuntimeException('Disabled manual credit was accepted.');
+                        } catch (LogicException) {
+                        }
+                    }
                     try {
                         $endpoint->submitRequest($id, 'GET', 'localhost', '/get', [], '');
                         throw new RuntimeException('HTTP/3 lifetime request limit was not enforced.');
@@ -205,6 +242,16 @@ function verifyHttp3Handshake(string $remote, string $ca, string $name, bool $su
                     hash_update($downloadHash, $event['data']);
                     $downloadBytes += strlen($event['data']);
                     ++$downloadChunks;
+                    if ($manualCredit) {
+                        $unconsumed += strlen($event['data']);
+                        $creditPausedUntil ??= hrtime(true) + 250_000_000;
+                        if ($creditResumed) {
+                            // Оставляем один байт до terminal response: кредит
+                            // должен пережить закрытие нативного потока.
+                            $endpoint->consumeResponseBody($id, $downloadId, $unconsumed - 1);
+                            $unconsumed = 1;
+                        }
+                    }
                 } elseif ($event['type'] === 'request_writable') {
                     if ($event['stream_id'] !== $uploadId) {
                         throw new RuntimeException('Unexpected streaming upload writable event.');
@@ -227,6 +274,18 @@ function verifyHttp3Handshake(string $remote, string $ca, string $name, bool $su
                         || hash_final($downloadHash) !== hash('sha256', $upload)
                         || ($event['trailers']['x-trailer'] ?? []) !== ['done'])) {
                         throw new RuntimeException('Streaming download digest, byte count or trailers mismatch.');
+                    }
+                    if ($path === '/download' && $manualCredit) {
+                        if (!$creditResumed || $unconsumed !== 1) {
+                            throw new RuntimeException('Manual receive credit lifecycle mismatch.');
+                        }
+                        $endpoint->consumeResponseBody($id, $downloadId, $unconsumed);
+                        $unconsumed = 0;
+                        try {
+                            $endpoint->consumeResponseBody($id, $downloadId, 1);
+                            throw new RuntimeException('Duplicate receive credit accepted.');
+                        } catch (ValueError) {
+                        }
                     }
                     unset($pending[$event['stream_id']]);
                     ++$responses;
@@ -271,6 +330,8 @@ function verifyHttp3Handshake(string $remote, string $ca, string $name, bool $su
 
 foreach ([
     ['client' => 2],
+    ['manual_response_credit' => 1],
+    ['client' => 1, 'manual_response_credit' => 2],
     ['client' => 1, 'alpn' => 'raw'],
     ['client' => 1, 'certificate' => $certificate],
 ] as $options) {
@@ -287,6 +348,8 @@ echo "HTTP3_NATIVE_CLIENT_MULTIPLEXED_REQUEST_RESPONSE=ok\n";
 echo "HTTP3_NATIVE_CLIENT_REQUEST_VALIDATION_AND_LIMITS=ok\n";
 echo "HTTP3_NATIVE_CLIENT_STREAMING_UPLOAD=ok\n";
 echo "HTTP3_NATIVE_CLIENT_STREAMING_DOWNLOAD=ok\n";
+verifyHttp3Handshake($remote, $certificate, 'localhost', true, $settings, true);
+echo "HTTP3_NATIVE_CLIENT_MANUAL_RESPONSE_CREDIT=ok\n";
 verifyHttp3Handshake($remote, $certificate, 'wrong.example', false, $settings);
 echo "HTTP3_NATIVE_CLIENT_HOSTNAME_REJECTED=ok\n";
 verifyHttp3Handshake($remote, $untrusted, 'localhost', false, $settings);

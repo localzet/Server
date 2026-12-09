@@ -49,6 +49,11 @@ final class Http3Endpoint
     {
     }
 
+    /** Возвращает receive credit фактически обработанных response_data. */
+    public function consumeResponseBody(int $connectionId, int $streamId, int $bytes): void
+    {
+    }
+
     /** true означает отмену без последующего terminal event для этого запроса. */
     public function cancelRequest(int $connectionId, int $streamId): bool
     {
