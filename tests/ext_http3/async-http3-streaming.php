@@ -66,8 +66,10 @@ $client->onConnect = static function (Http3Client $client) use (
     &$headersSeen
 ): void {
     foreach ([
-        ['onHeaders' => static function (): void {}],
-        ['onWritable' => static function (): void {}],
+        ['onHeaders' => static function (): void {
+        }],
+        ['onWritable' => static function (): void {
+        }],
     ] as $invalid) {
         try {
             $client->request('GET', 'localhost', '/get', [], '', static function (): void {

@@ -113,8 +113,15 @@ try {
             switch ($event['type']) {
                 case 'connected':
                     if ($stage !== 'handshake'
-                        || ($stream = $endpoint->submitRequest($id, 'POST', 'localhost', '/migration',
-                            ['content-length' => '19'], '', true)) !== 0
+                        || ($stream = $endpoint->submitRequest(
+                            $id,
+                            'POST',
+                            'localhost',
+                            '/migration',
+                            ['content-length' => '19'],
+                            '',
+                            true
+                        )) !== 0
                         || $endpoint->writeRequestBody($id, $stream, 'before') !== 6) {
                         throw new RuntimeException('Initial HTTP/3 upload failed.');
                     }
