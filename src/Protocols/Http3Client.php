@@ -179,8 +179,14 @@ final class Http3Client
         }
         try {
             $id = $this->endpoint->submitRequest(
-                $this->connectionId, $method, $authority, $path, $headers, $body,
-                $streamUpload, $onData !== null
+                $this->connectionId,
+                $method,
+                $authority,
+                $path,
+                $headers,
+                $body,
+                $streamUpload,
+                $onData !== null
             );
         } catch (RuntimeException $error) {
             // Ошибка после открытия native stream может закрыть соединение.

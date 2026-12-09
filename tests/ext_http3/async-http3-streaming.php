@@ -54,10 +54,22 @@ $client->onError = static function (Throwable $error): void {
     throw $error;
 };
 $client->onConnect = static function (Http3Client $client) use (
-    $payload, $digest, $hash, $pump, $complete, &$received, &$chunks, &$writable, &$headersSeen
+    $payload,
+    $digest,
+    $hash,
+    $pump,
+    $complete,
+    &$received,
+    &$chunks,
+    &$writable,
+    &$headersSeen
 ): void {
     $upload = $client->request(
-        'POST', 'localhost', '/upload-digest', ['Content-Length' => (string)strlen($payload)], '',
+        'POST',
+        'localhost',
+        '/upload-digest',
+        ['Content-Length' => (string)strlen($payload)],
+        '',
         static function (?Http3ClientResponse $response, ?Throwable $error) use ($digest, $complete): void {
             if ($error !== null || $response === null || $response->status !== 200 || $response->body !== $digest) {
                 throw new RuntimeException('Asynchronous upload digest mismatch.');
@@ -76,9 +88,19 @@ $client->onConnect = static function (Http3Client $client) use (
     }
     $pump($upload);
     $download = $client->request(
-        'GET', 'localhost', '/download', [], '',
+        'GET',
+        'localhost',
+        '/download',
+        [],
+        '',
         static function (?Http3ClientResponse $response, ?Throwable $error) use (
-            $payload, $digest, $hash, $complete, &$received, &$chunks, &$headersSeen
+            $payload,
+            $digest,
+            $hash,
+            $complete,
+            &$received,
+            &$chunks,
+            &$headersSeen
         ): void {
             if ($error !== null || $response === null || $response->status !== 200
                 || $response->body !== '' || $response->bodyBytes !== (string)strlen($payload)
@@ -140,7 +162,11 @@ $client->onError = static function (Throwable $error): void {
 };
 $client->onConnect = static function (Http3Client $client) use (&$cancelled, &$survived, &$chunks): void {
     $id = $client->request(
-        'GET', 'localhost', '/download', [], '',
+        'GET',
+        'localhost',
+        '/download',
+        [],
+        '',
         static function (?Http3ClientResponse $response, ?Throwable $error) use ($client, &$cancelled): void {
             if ($response !== null || $error === null || !$client->isConnected() || ++$cancelled !== 1) {
                 throw new RuntimeException('Streaming cancellation failed.');
@@ -153,7 +179,11 @@ $client->onConnect = static function (Http3Client $client) use (&$cancelled, &$s
         }
     );
     $other = $client->request(
-        'GET', 'localhost', '/after-cancel', [], '',
+        'GET',
+        'localhost',
+        '/after-cancel',
+        [],
+        '',
         static function (?Http3ClientResponse $response, ?Throwable $error) use ($client, &$cancelled, &$survived): void {
             if ($error !== null || $response === null || $response->body !== 'ok' || $cancelled !== 1) {
                 throw new RuntimeException('Concurrent response failed after streaming cancellation.');
