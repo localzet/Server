@@ -30,6 +30,7 @@
 #endif
 #include <time.h>
 #include <stdint.h>
+#include <inttypes.h>
 #include <stdatomic.h>
 #include <errno.h>
 #include <limits.h>
@@ -104,6 +105,8 @@ struct _h3_stream {
     unsigned int response_status;
     zend_bool final_headers;
     zend_bool request_cancelled;
+    zend_bool download_streaming;
+    uint64_t download_received;
     zend_bool upload_streaming;
     zend_bool upload_finished;
     zend_bool upload_length_seen;
@@ -737,7 +740,8 @@ static int h3_store_field(h3_connection *connection, h3_stream *stream,
         uint64_t parsed;
         if (trailer || stream->content_length_seen
             || h3_parse_u64((const char *)value.base, value.len, &parsed) != 0
-            || (parsed > endpoint->max_body_bytes
+            || (stream->download_streaming && parsed > UINT64_C(0x3fffffffffffffff))
+            || (parsed > endpoint->max_body_bytes && !stream->download_streaming
                 && (endpoint->local_is_server
                     || (!zend_string_equals_literal(stream->method, "HEAD")
                         && stream->response_status != 304)))) {
@@ -797,6 +801,48 @@ static int h3_begin_trailers(nghttp3_conn *http, int64_t stream_id,
     return 0;
 }
 
+/* DATA не возвращает транспортный кредит до передачи события в PHP.
+ * Объём очереди ограничен; FIN и trailers остаются отдельным terminal event. */
+static int h3_enqueue_response_data(h3_connection *connection, h3_stream *stream,
+                                    const uint8_t *data, size_t len)
+{
+    h3_endpoint *endpoint = connection->endpoint;
+    h3_event *event;
+    size_t charge;
+    if (len == 0) return 0;
+    if (len > UINT64_C(0x3fffffffffffffff) - stream->download_received
+        || (stream->content_length_seen
+            && (stream->download_received > stream->content_length
+                || len > stream->content_length - stream->download_received))
+        || connection->buffered_bytes > endpoint->max_buffer_bytes
+        || connection->raw_pending_bytes > endpoint->max_buffer_bytes - connection->buffered_bytes
+        || len > endpoint->max_buffer_bytes - connection->buffered_bytes - connection->raw_pending_bytes
+        || len > SIZE_MAX - 256)
+        return NGHTTP3_ERR_CALLBACK_FAILURE;
+    charge = len + 256;
+    if (charge > H3_MAX_TOTAL_BUFFER_BYTES - endpoint->total_buffered_bytes)
+        return NGHTTP3_ERR_CALLBACK_FAILURE;
+    event = ecalloc(1, sizeof(*event));
+    event->buffered_bytes = charge;
+    event->credit_connection_id = connection->id;
+    event->credit_stream_id = stream->id;
+    event->credit_bytes = len;
+    array_init(&event->value);
+    add_assoc_string(&event->value, "type", "response_data");
+    add_assoc_long(&event->value, "connection_id", (zend_long)connection->id);
+    add_assoc_long(&event->value, "stream_id", (zend_long)stream->id);
+    /* QUIC varint может превышать zend_long на 32-bit PHP. */
+    add_assoc_str(&event->value, "offset", strpprintf(0, "%" PRIu64, stream->download_received));
+    add_assoc_stringl(&event->value, "data", (const char *)data, len);
+    if (endpoint->event_tail != NULL) endpoint->event_tail->next = event;
+    else endpoint->event_head = event;
+    endpoint->event_tail = event;
+    endpoint->total_buffered_bytes += charge;
+    connection->raw_pending_bytes += len;
+    stream->download_received += len;
+    return 0;
+}
+
 static int h3_recv_body(nghttp3_conn *http, int64_t stream_id, const uint8_t *data,
                         size_t len, void *conn_user_data, void *stream_user_data)
 {
@@ -811,6 +857,8 @@ static int h3_recv_body(nghttp3_conn *http, int64_t stream_id, const uint8_t *da
         || zend_string_equals_literal(stream->method, "HEAD")
         || stream->response_status == 204 || stream->response_status == 304))
         return NGHTTP3_ERR_CALLBACK_FAILURE;
+    if (stream != NULL && stream->download_streaming)
+        return h3_enqueue_response_data(connection, stream, data, len);
     if (stream == NULL || stream->body_len > cap || len > cap - stream->body_len
         || len > endpoint->max_buffer_bytes - connection->buffered_bytes
         || len > H3_MAX_TOTAL_BUFFER_BYTES - endpoint->total_buffered_bytes
@@ -938,7 +986,8 @@ static int h3_end_stream(nghttp3_conn *http, int64_t stream_id,
     if (!connection->endpoint->local_is_server) {
         if (stream != NULL && stream->request_cancelled) return 0;
         if (stream == NULL || !stream->final_headers || stream->complete
-            || (stream->content_length_seen && stream->content_length != stream->body_len
+            || (stream->content_length_seen && stream->content_length
+                    != (stream->download_streaming ? stream->download_received : stream->body_len)
                 && !zend_string_equals_literal(stream->method, "HEAD")
                 && stream->response_status != 304)) return NGHTTP3_ERR_CALLBACK_FAILURE;
     } else if (stream == NULL || stream->method == NULL || stream->scheme == NULL
@@ -980,6 +1029,8 @@ static int h3_end_stream(nghttp3_conn *http, int64_t stream_id,
     Z_TRY_ADDREF(stream->trailers);
     add_assoc_zval(&value, "trailers", &stream->trailers);
     add_assoc_stringl(&value, "body", stream->body != NULL ? stream->body : "", stream->body_len);
+    if (stream->download_streaming)
+        add_assoc_str(&value, "body_bytes", strpprintf(0, "%" PRIu64, stream->download_received));
     add_assoc_string(&value, "remote_address", connection->remote_text);
     event->value = value;
     event->next = NULL;
@@ -1377,6 +1428,28 @@ static int h3_end_headers(nghttp3_conn *http, int64_t stream_id, int fin,
     if (stream->response_status == 204 && stream->content_length_seen)
         return NGHTTP3_ERR_CALLBACK_FAILURE;
     stream->final_headers = 1;
+    if (stream->download_streaming) {
+        h3_endpoint *endpoint = connection->endpoint;
+        h3_event *event;
+        /* Ранние заголовки нужны приложению до DATA. Секция остаётся
+         * также в итоговом response; учитываем дополнительную очередь. */
+        size_t charge = stream->header_bytes + 256;
+        if (charge > H3_MAX_TOTAL_BUFFER_BYTES - endpoint->total_buffered_bytes)
+            return NGHTTP3_ERR_CALLBACK_FAILURE;
+        event = ecalloc(1, sizeof(*event));
+        event->buffered_bytes = charge;
+        array_init(&event->value);
+        add_assoc_string(&event->value, "type", "response_headers");
+        add_assoc_long(&event->value, "connection_id", (zend_long)connection->id);
+        add_assoc_long(&event->value, "stream_id", (zend_long)stream->id);
+        add_assoc_long(&event->value, "status", (zend_long)stream->response_status);
+        Z_TRY_ADDREF(stream->headers);
+        add_assoc_zval(&event->value, "headers", &stream->headers);
+        if (endpoint->event_tail != NULL) endpoint->event_tail->next = event;
+        else endpoint->event_head = event;
+        endpoint->event_tail = event;
+        endpoint->total_buffered_bytes += charge;
+    }
     return 0;
 }
 
@@ -2437,6 +2510,7 @@ ZEND_BEGIN_ARG_INFO_EX(arginfo_h3_request, 0, 0, 6)
     ZEND_ARG_TYPE_INFO(0, headers, IS_ARRAY, 0)
     ZEND_ARG_TYPE_INFO(0, body, IS_STRING, 0)
     ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, streaming, _IS_BOOL, 0, "false")
+    ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, streamResponse, _IS_BOOL, 0, "false")
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_h3_write_request, 0, 0, 3)
@@ -2665,7 +2739,7 @@ static void quic_return_receive_credit(h3_connection *connection, int64_t stream
     h3_stream *stream = h3_stream_find(connection, stream_id);
     connection->raw_pending_bytes -= bytes;
     ngtcp2_conn_extend_max_offset(connection->quic, bytes);
-    if (stream != NULL && !stream->raw_read_cancelled
+    if (stream != NULL && !stream->raw_read_cancelled && !stream->request_cancelled
         && ngtcp2_conn_extend_max_stream_offset(connection->quic, stream_id, bytes) != 0)
         connection->closing = 1;
     connection->raw_credit_changed = 1;
@@ -2711,7 +2785,7 @@ PHP_METHOD(Http3Endpoint, pollEvents)
         add_next_index_zval(return_value, &event->value);
         efree(event);
     }
-    if (endpoint->streaming_receive) {
+    if (endpoint->streaming_receive || !endpoint->local_is_server) {
         h3_connection *connection = endpoint->connections;
         while (connection != NULL) {
             h3_connection *next = connection->next;
@@ -2895,11 +2969,11 @@ PHP_METHOD(Http3Endpoint, submitRequest)
     size_t count = 4, bytes, retained, index = 4, name_offset = 0;
     uint8_t *names;
     uint64_t content_length = 0;
-    zend_bool cl_seen = 0, streaming = 0;
+    zend_bool cl_seen = 0, streaming = 0, stream_response = 0;
     int64_t stream_id;
     int rv;
 
-    ZEND_PARSE_PARAMETERS_START(6, 7)
+    ZEND_PARSE_PARAMETERS_START(6, 8)
         Z_PARAM_LONG(connection_id)
         Z_PARAM_STR(method)
         Z_PARAM_STR(authority)
@@ -2908,6 +2982,7 @@ PHP_METHOD(Http3Endpoint, submitRequest)
         Z_PARAM_STR(body)
         Z_PARAM_OPTIONAL
         Z_PARAM_BOOL(streaming)
+        Z_PARAM_BOOL(stream_response)
     ZEND_PARSE_PARAMETERS_END();
     connection = h3_find_id(endpoint, (uint64_t)connection_id);
     if (endpoint->local_is_server || !connection || !connection->connected
@@ -3001,6 +3076,7 @@ PHP_METHOD(Http3Endpoint, submitRequest)
     connection->streams = stream;
     ++connection->streams_seen;
     stream->request_retained_bytes = stream->buffered_bytes = retained;
+    stream->download_streaming = stream_response;
     stream->upload_streaming = streaming;
     stream->upload_length_seen = cl_seen;
     stream->upload_length = content_length;

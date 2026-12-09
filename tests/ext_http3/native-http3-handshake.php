@@ -25,7 +25,7 @@ function verifyHttp3Handshake(string $remote, string $ca, string $name, bool $su
         'max_connections' => 1,
         'max_half_open_connections' => 1,
         'idle_timeout_ms' => 3000,
-        'max_streams' => 6,
+        'max_streams' => 7,
         'max_body_bytes' => 16384,
     ]);
     $socket = stream_socket_client('udp://' . $remote, $errno, $error, 2);
@@ -47,6 +47,11 @@ function verifyHttp3Handshake(string $remote, string $ca, string $name, bool $su
         $connected = false;
         $pending = [];
         $responses = 0;
+        $downloadId = null;
+        $downloadBytes = 0;
+        $downloadChunks = 0;
+        $downloadHeaders = false;
+        $downloadHash = hash_init('sha256');
         $uploadId = null;
         $upload = str_repeat("0123456789abcdef\x00", 4096);
         $uploadOffset = 0;
@@ -166,11 +171,33 @@ function verifyHttp3Handshake(string $remote, string $ca, string $name, bool $su
                         throw new RuntimeException('Oversized upload accepted.');
                     } catch (ValueError) {
                     }
+                    $downloadId = $endpoint->submitRequest(
+                        $id, 'GET', 'localhost', '/download', [], '', false, true
+                    );
+                    if ($downloadId !== 24) {
+                        throw new RuntimeException('Unable to open streaming download.');
+                    }
+                    $pending[$downloadId] = [200, '', '/download'];
                     try {
                         $endpoint->submitRequest($id, 'GET', 'localhost', '/get', [], '');
                         throw new RuntimeException('HTTP/3 lifetime request limit was not enforced.');
                     } catch (LogicException) {
                     }
+                } elseif ($event['type'] === 'response_headers') {
+                    if ($event['stream_id'] !== $downloadId || $downloadHeaders
+                        || $event['status'] !== 200 || ($event['headers']['x-stream'] ?? []) !== ['yes']) {
+                        throw new RuntimeException('Invalid streaming response headers.');
+                    }
+                    $downloadHeaders = true;
+                } elseif ($event['type'] === 'response_data') {
+                    if ($event['stream_id'] !== $downloadId || !$downloadHeaders
+                        || !isset($pending[$downloadId]) || $event['offset'] !== (string)$downloadBytes
+                        || $event['data'] === '') {
+                        throw new RuntimeException('Invalid streaming response chunk/order.');
+                    }
+                    hash_update($downloadHash, $event['data']);
+                    $downloadBytes += strlen($event['data']);
+                    ++$downloadChunks;
                 } elseif ($event['type'] === 'request_writable') {
                     if ($event['stream_id'] !== $uploadId) {
                         throw new RuntimeException('Unexpected streaming upload writable event.');
@@ -187,6 +214,12 @@ function verifyHttp3Handshake(string $remote, string $ca, string $name, bool $su
                     if ($path === '/echo' && (($event['headers']['set-cookie'] ?? []) !== ['a=1', 'b=2']
                         || isset($event['headers']['link']) || ($event['trailers']['x-trailer'] ?? []) !== ['done'])) {
                         throw new RuntimeException('HTTP/3 informational/final headers or trailers mismatch.');
+                    }
+                    if ($path === '/download' && (!$downloadHeaders || $downloadChunks < 2
+                        || $downloadBytes !== strlen($upload) || $event['body_bytes'] !== (string)$downloadBytes
+                        || hash_final($downloadHash) !== hash('sha256', $upload)
+                        || ($event['trailers']['x-trailer'] ?? []) !== ['done'])) {
+                        throw new RuntimeException('Streaming download digest, byte count or trailers mismatch.');
                     }
                     unset($pending[$event['stream_id']]);
                     ++$responses;
@@ -206,7 +239,7 @@ function verifyHttp3Handshake(string $remote, string $ca, string $name, bool $su
             }
             // TLS success недостаточен: независимый peer должен разобрать SETTINGS.
             clearstatcache(true, $settings);
-            if ($connected && $responses === 6 && $pending === []
+            if ($connected && $responses === 7 && $pending === []
                 && is_file($settings) && file_get_contents($settings) === 'ok') {
                 if (!$uploadFinished || $uploadWritableEvents < 2) {
                     throw new RuntimeException('Streaming upload was not incrementally acknowledged.');
@@ -246,6 +279,7 @@ echo "HTTP3_NATIVE_CLIENT_RETRY_SETTINGS=ok\n";
 echo "HTTP3_NATIVE_CLIENT_MULTIPLEXED_REQUEST_RESPONSE=ok\n";
 echo "HTTP3_NATIVE_CLIENT_REQUEST_VALIDATION_AND_LIMITS=ok\n";
 echo "HTTP3_NATIVE_CLIENT_STREAMING_UPLOAD=ok\n";
+echo "HTTP3_NATIVE_CLIENT_STREAMING_DOWNLOAD=ok\n";
 verifyHttp3Handshake($remote, $certificate, 'wrong.example', false, $settings);
 echo "HTTP3_NATIVE_CLIENT_HOSTNAME_REJECTED=ok\n";
 verifyHttp3Handshake($remote, $untrusted, 'localhost', false, $settings);

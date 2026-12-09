@@ -68,6 +68,11 @@ async def run(certificate, key, ready, settings):
                 self.http.send_headers(stream_id, [(b":status", b"200"), (b"content-length", str(len(body)).encode()), (b"set-cookie", b"a=1"), (b"set-cookie", b"b=2")])
                 self.http.send_data(stream_id, bytes(body), end_stream=False)
                 self.http.send_headers(stream_id, [(b"x-trailer", b"done")], end_stream=True)
+            elif path == b"/download":
+                data = b"0123456789abcdef\x00" * 4096
+                self.http.send_headers(stream_id, [(b":status", b"200"), (b"content-length", str(len(data)).encode()), (b"x-stream", b"yes")])
+                self.http.send_data(stream_id, data, end_stream=False)
+                self.http.send_headers(stream_id, [(b"x-trailer", b"done")], end_stream=True)
             elif path == b"/upload-digest":
                 digest = hashlib.sha256(body).hexdigest().encode()
                 self.http.send_headers(stream_id, [(b":status", b"200"), (b"content-length", str(len(digest)).encode())])
