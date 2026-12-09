@@ -262,8 +262,15 @@ for _ in $(seq 1 160); do
     sleep 0.05
 done
 
-wait "$UPGRADE_LOAD_PID"
+# wait под set -e не должен скрывать причину сбоя load probe.
+UPGRADE_LOAD_RESULT=0
+wait "$UPGRADE_LOAD_PID" || UPGRADE_LOAD_RESULT=$?
 cat "${TMPDIR:-/tmp}/localzet-upgrade-load-$$.log"
+if [[ "$UPGRADE_LOAD_RESULT" != 0 ]]; then
+    cat "$HTTP_LOG" >&2 || true
+    printf 'Hot upgrade load probe failed (exit %s); last status:\n%s\n' "$UPGRADE_LOAD_RESULT" "$CURRENT_STATUS" >&2
+    exit "$UPGRADE_LOAD_RESULT"
+fi
 rm -f "${TMPDIR:-/tmp}/localzet-upgrade-load-$$.log"
 if [[ "$UPGRADE_DONE" != 1 ]]; then
     cat "$HTTP_LOG" >&2 || true
