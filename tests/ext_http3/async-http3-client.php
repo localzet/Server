@@ -33,7 +33,12 @@ function scenario(string $remote, string $caFile, string $mode): void
         if ($mode === 'success') {
             $payload = str_repeat("async\x00h3", 1024);
             foreach ([['POST', '/echo', $payload, $payload], ['GET', '/get', '', 'ok']] as [$method, $path, $body, $expected]) {
-                $id = $client->request($method, 'localhost', $path, [], $body,
+                $id = $client->request(
+                    $method,
+                    'localhost',
+                    $path,
+                    [],
+                    $body,
                     static function (?Http3ClientResponse $response, ?Throwable $error) use ($client, $expected, $path, &$completed): void {
                         if ($error !== null || $response === null || $response->status !== 200 || $response->body !== $expected) {
                             throw new RuntimeException('Asynchronous HTTP/3 response mismatch.');
@@ -44,14 +49,21 @@ function scenario(string $remote, string $caFile, string $mode): void
                         if (++$completed === 2) {
                             $client->close();
                         }
-                    }, 2.0);
+                    },
+                    2.0
+                );
                 if ($id === null) {
                     throw new RuntimeException('Unexpected HTTP/3 stream credit exhaustion.');
                 }
             }
         } else {
             for ($i = 0; $i < 2; ++$i) {
-                $id = $client->request('GET', 'localhost', '/stall', [], '',
+                $id = $client->request(
+                    'GET',
+                    'localhost',
+                    '/stall',
+                    [],
+                    '',
                     static function (?Http3ClientResponse $response, ?Throwable $error) use ($client, $mode, &$completed): void {
                         if ($response !== null || $error === null || !$client->isClosed()
                             || $client->getPendingRequestCount() !== 0
@@ -59,7 +71,9 @@ function scenario(string $remote, string $caFile, string $mode): void
                             throw new RuntimeException('Invalid terminal request notification.');
                         }
                         ++$completed;
-                    }, $i === 0 ? 0.2 : 2.0);
+                    },
+                    $i === 0 ? 0.2 : 2.0
+                );
                 if ($id === null) {
                     throw new RuntimeException('Unable to submit stalled request.');
                 }

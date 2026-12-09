@@ -259,7 +259,11 @@ final class Http3Client
                     break;
                 case 'response':
                     $this->complete($event['stream_id'], new Http3ClientResponse(
-                        $event['stream_id'], $event['status'], $event['headers'], $event['trailers'], $event['body'],
+                        $event['stream_id'],
+                        $event['status'],
+                        $event['headers'],
+                        $event['trailers'],
+                        $event['body'],
                     ), null);
                     break;
                 case 'request_failed':
