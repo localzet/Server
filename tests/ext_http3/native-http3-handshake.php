@@ -25,6 +25,7 @@ function verifyHttp3Handshake(string $remote, string $ca, string $name, bool $su
         'max_connections' => 1,
         'max_half_open_connections' => 1,
         'idle_timeout_ms' => 3000,
+        'max_streams' => 5,
     ]);
     $socket = stream_socket_client('udp://' . $remote, $errno, $error, 2);
     if (!is_resource($socket)) {
@@ -43,6 +44,9 @@ function verifyHttp3Handshake(string $remote, string $ca, string $name, bool $su
         }
         $id = $endpoint->connect($remote, $local, $name);
         $connected = false;
+        $pending = [];
+        $responses = 0;
+        $payload = str_repeat("h3\x00body", 2048);
         $firstOutput = true;
         $deadline = hrtime(true) + 8_000_000_000;
         while (hrtime(true) < $deadline) {
@@ -84,9 +88,60 @@ function verifyHttp3Handshake(string $remote, string $ca, string $name, bool $su
                         throw new RuntimeException('Client accepted server response submission.');
                     } catch (LogicException) {
                     }
+                    foreach ([
+                        ['GET', 'other.example', '/get', [], ''],
+                        ["G\x00ET", 'localhost', '/get', [], ''],
+                        ['CONNECT', 'localhost', '/get', [], ''],
+                        ['GET', 'localhost', '/bad#fragment', [], ''],
+                        ['POST', 'localhost', '/echo', ['Content-Length' => '1'], 'bad'],
+                        ['POST', 'localhost', '/echo', ['Content-Length' => ['3', '3']], 'bad'],
+                        ['GET', 'localhost', '/get', ['TE' => ['trailers', 'gzip']], ''],
+                        ['GET', 'localhost', '/get', ['Host' => 'other.example'], ''],
+                        ['GET', 'localhost', '/get', ['X-Test' => "bad\r\nvalue"], ''],
+                    ] as $invalid) {
+                        try {
+                            $endpoint->submitRequest($id, ...$invalid);
+                            throw new RuntimeException('Invalid HTTP/3 request was accepted.');
+                        } catch (ValueError) {
+                        }
+                    }
+                    foreach ([
+                        ['POST', '/echo', ['Content-Length' => (string)strlen($payload)], $payload, 200, $payload],
+                        ['GET', '/get', [], '', 200, 'ok'],
+                        ['HEAD', '/head', [], '', 200, ''],
+                        ['GET', '/empty', [], '', 204, ''],
+                        ['GET', '/cached', [], '', 304, ''],
+                    ] as [$method, $path, $headers, $body, $status, $expected]) {
+                        $streamId = $endpoint->submitRequest($id, $method, 'localhost', $path, $headers, $body);
+                        if ($streamId === null || isset($pending[$streamId]) || $streamId !== count($pending) * 4) {
+                            throw new RuntimeException('Unexpected HTTP/3 request stream ID.');
+                        }
+                        $pending[$streamId] = [$status, $expected, $path];
+                    }
+                    try {
+                        $endpoint->submitRequest($id, 'GET', 'localhost', '/get', [], '');
+                        throw new RuntimeException('HTTP/3 lifetime request limit was not enforced.');
+                    } catch (LogicException) {
+                    }
+                } elseif ($event['type'] === 'response') {
+                    if (!$connected || !isset($pending[$event['stream_id']])) {
+                        throw new RuntimeException('Unexpected HTTP/3 response.');
+                    }
+                    [$status, $expected, $path] = $pending[$event['stream_id']];
+                    if ($event['status'] !== $status || $event['body'] !== $expected) {
+                        throw new RuntimeException('HTTP/3 response status/body mismatch: ' . $path);
+                    }
+                    if ($path === '/echo' && (($event['headers']['set-cookie'] ?? []) !== ['a=1', 'b=2']
+                        || isset($event['headers']['link']) || ($event['trailers']['x-trailer'] ?? []) !== ['done'])) {
+                        throw new RuntimeException('HTTP/3 informational/final headers or trailers mismatch.');
+                    }
+                    unset($pending[$event['stream_id']]);
+                    ++$responses;
                 } elseif ($event['type'] === 'closed') {
                     if ($success || $connected) {
-                        throw new RuntimeException('Verified HTTP/3 client closed before SETTINGS: ' . json_encode($event));
+                        throw new RuntimeException('Verified HTTP/3 client closed before all responses: '
+                            . json_encode(['event' => $event, 'connected' => $connected,
+                                'responses' => $responses, 'pending_streams' => array_keys($pending)]));
                     }
                     if ($endpoint->getRoutingStats() !== ['connections' => 0, 'active_cids' => 0, 'initial_aliases' => 0]) {
                         throw new RuntimeException('Rejected HTTP/3 handshake leaked routing entries.');
@@ -98,7 +153,8 @@ function verifyHttp3Handshake(string $remote, string $ca, string $name, bool $su
             }
             // TLS success недостаточен: независимый peer должен разобрать SETTINGS.
             clearstatcache(true, $settings);
-            if ($connected && is_file($settings) && file_get_contents($settings) === 'ok') {
+            if ($connected && $responses === 5 && $pending === []
+                && is_file($settings) && file_get_contents($settings) === 'ok') {
                 $endpoint->closeConnection($id);
                 foreach ($endpoint->drainOutput() as $packet) {
                     fwrite($socket, $packet['datagram']);
@@ -109,7 +165,9 @@ function verifyHttp3Handshake(string $remote, string $ca, string $name, bool $su
                 return;
             }
         }
-        throw new RuntimeException('HTTP/3 client test exceeded deadline.');
+        throw new RuntimeException('HTTP/3 client test exceeded deadline: '
+            . json_encode(['connected' => $connected, 'responses' => $responses,
+                'pending_streams' => array_keys($pending)]));
     } finally {
         fclose($socket);
     }
@@ -129,6 +187,8 @@ foreach ([
 
 verifyHttp3Handshake($remote, $certificate, 'localhost', true, $settings);
 echo "HTTP3_NATIVE_CLIENT_RETRY_SETTINGS=ok\n";
+echo "HTTP3_NATIVE_CLIENT_MULTIPLEXED_REQUEST_RESPONSE=ok\n";
+echo "HTTP3_NATIVE_CLIENT_REQUEST_VALIDATION_AND_LIMITS=ok\n";
 verifyHttp3Handshake($remote, $certificate, 'wrong.example', false, $settings);
 echo "HTTP3_NATIVE_CLIENT_HOSTNAME_REJECTED=ok\n";
 verifyHttp3Handshake($remote, $untrusted, 'localhost', false, $settings);

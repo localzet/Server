@@ -99,6 +99,10 @@ struct _h3_stream {
     zend_bool complete;
     zend_bool response_submitted;
     zend_bool content_length_seen;
+    /* Клиентский исходящий буфер живёт отдельно от входящего ответа. */
+    size_t request_retained_bytes;
+    unsigned int response_status;
+    zend_bool final_headers;
     zend_bool raw_fin_sent;
     uint64_t raw_recv_offset;
     uint64_t raw_send_base;
@@ -230,6 +234,7 @@ static zend_class_entry *h3_endpoint_ce;
 static zend_class_entry *quic_endpoint_ce;
 static zend_object_handlers h3_endpoint_handlers;
 static void h3_connection_destroy(h3_connection *connection);
+static int quic_stream_lifecycle_event(h3_connection *, const char *, int64_t, uint64_t, zend_bool);
 static int h3_setup_http(h3_connection *connection);
 static void h3_stream_destroy(h3_stream *stream);
 static int h3_recv_body(nghttp3_conn *, int64_t, const uint8_t *, size_t, void *, void *);
@@ -614,6 +619,8 @@ static h3_stream *h3_stream_get(h3_connection *connection, nghttp3_conn *http,
 {
     h3_stream *stream = (h3_stream *)stream_user_data;
     if (stream != NULL) return stream;
+    /* На клиенте только submitRequest создаёт пользовательский stream. */
+    if (!connection->endpoint->local_is_server) return NULL;
     stream = ecalloc(1, sizeof(*stream));
     stream->id = stream_id;
     array_init(&stream->headers);
@@ -668,7 +675,7 @@ static int h3_store_field(h3_connection *connection, h3_stream *stream,
     stream->buffered_bytes += bytes;
     for (i = 0; i < name.len; i++) {
         unsigned char ch = name.base[i];
-        if (ch >= 'A' && ch <= 'Z') return -1;
+        if (ch == 0 || (ch >= 'A' && ch <= 'Z')) return -1;
         if (ch == ':' && i == 0) continue;
         if (!(ch >= 'a' && ch <= 'z') && !(ch >= '0' && ch <= '9')
             && strchr("!#$%&'*+-.^_`|~", ch) == NULL) return -1;
@@ -680,6 +687,15 @@ static int h3_store_field(h3_connection *connection, h3_stream *stream,
     if (name.len > 0 && name.base[0] == ':') {
         zend_string **slot = NULL;
         if (trailer) return -1;
+        if (!endpoint->local_is_server) {
+            uint64_t status;
+            if (stream->response_status != 0 || name.len != 7
+                || memcmp(name.base, ":status", 7) != 0 || value.len != 3
+                || h3_parse_u64((const char *)value.base, value.len, &status) != 0
+                || status < 100 || status > 599 || status == 101) return -1;
+            stream->response_status = (unsigned int)status;
+            return 0;
+        }
         if (name.len == 7 && memcmp(name.base, ":method", 7) == 0) slot = &stream->method;
         else if (name.len == 7 && memcmp(name.base, ":scheme", 7) == 0) slot = &stream->scheme;
         else if (name.len == 10 && memcmp(name.base, ":authority", 10) == 0) slot = &stream->authority;
@@ -714,7 +730,10 @@ static int h3_store_field(h3_connection *connection, h3_stream *stream,
         uint64_t parsed;
         if (trailer || stream->content_length_seen
             || h3_parse_u64((const char *)value.base, value.len, &parsed) != 0
-            || parsed > endpoint->max_body_bytes) {
+            || (parsed > endpoint->max_body_bytes
+                && (endpoint->local_is_server
+                    || (!zend_string_equals_literal(stream->method, "HEAD")
+                        && stream->response_status != 304)))) {
             zend_string_release(key);
             return -1;
         }
@@ -738,9 +757,11 @@ static int h3_begin_headers(nghttp3_conn *http, int64_t stream_id,
                             void *conn_user_data, void *stream_user_data)
 {
     h3_connection *connection = (h3_connection *)conn_user_data;
-    /* Клиентский handshake пока не открывает request streams; незапрошенные
-     * заголовки (включая push) не передаём приложению как серверные запросы. */
-    if (!connection->endpoint->local_is_server) return NGHTTP3_ERR_CALLBACK_FAILURE;
+    if (!connection->endpoint->local_is_server) {
+        h3_stream *stream = (h3_stream *)stream_user_data;
+        return stream != NULL && !stream->final_headers && !stream->complete
+            ? 0 : NGHTTP3_ERR_CALLBACK_FAILURE;
+    }
     return h3_stream_get(connection, http, stream_id, stream_user_data) != NULL ? 0 : NGHTTP3_ERR_CALLBACK_FAILURE;
 }
 
@@ -762,7 +783,9 @@ static int h3_begin_trailers(nghttp3_conn *http, int64_t stream_id,
 {
     h3_connection *connection = (h3_connection *)conn_user_data;
     h3_stream *stream = h3_stream_get(connection, http, stream_id, stream_user_data);
-    if (stream == NULL) return NGHTTP3_ERR_CALLBACK_FAILURE;
+    if (stream == NULL || (!connection->endpoint->local_is_server
+        && (!stream->final_headers || stream->trailers_started || stream->complete)))
+        return NGHTTP3_ERR_CALLBACK_FAILURE;
     stream->trailers_started = 1;
     return 0;
 }
@@ -776,6 +799,11 @@ static int h3_recv_body(nghttp3_conn *http, int64_t stream_id, const uint8_t *da
     size_t cap = endpoint->max_body_bytes < endpoint->max_buffer_bytes
         ? endpoint->max_body_bytes : endpoint->max_buffer_bytes;
     char *body;
+    if (!endpoint->local_is_server && (stream == NULL || !stream->final_headers
+        || stream->trailers_started || stream->complete
+        || zend_string_equals_literal(stream->method, "HEAD")
+        || stream->response_status == 204 || stream->response_status == 304))
+        return NGHTTP3_ERR_CALLBACK_FAILURE;
     if (stream == NULL || stream->body_len > cap || len > cap - stream->body_len
         || len > endpoint->max_buffer_bytes - connection->buffered_bytes
         || len > H3_MAX_TOTAL_BUFFER_BYTES - endpoint->total_buffered_bytes
@@ -808,7 +836,7 @@ static int h3_valid_method(const zend_string *method)
     if (ZSTR_LEN(method) == 0) return 0;
     for (i = 0; i < ZSTR_LEN(method); i++) {
         unsigned char ch = (unsigned char)ZSTR_VAL(method)[i];
-        if (!((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')
+        if (ch == 0 || !((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')
             || (ch >= '0' && ch <= '9') || strchr("!#$%&'*+-.^_`|~", ch) != NULL)) return 0;
     }
     return 1;
@@ -868,8 +896,8 @@ static int h3_valid_authority(const zend_string *authority)
         if (host_end == 0) return 0;
         for (i = host_start; i < host_end; i++) {
             unsigned char ch = (unsigned char)ZSTR_VAL(authority)[i];
-            if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')
-                || (ch >= '0' && ch <= '9') || strchr("-._~!$&'()*+,;=", ch) != NULL) continue;
+            if (ch != 0 && ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')
+                || (ch >= '0' && ch <= '9') || strchr("-._~!$&'()*+,;=", ch) != NULL)) continue;
             if (ch == '%' && i + 2 < host_end
                 && ((ZSTR_VAL(authority)[i + 1] >= '0' && ZSTR_VAL(authority)[i + 1] <= '9')
                     || (ZSTR_VAL(authority)[i + 1] >= 'a' && ZSTR_VAL(authority)[i + 1] <= 'f')
@@ -900,7 +928,12 @@ static int h3_end_stream(nghttp3_conn *http, int64_t stream_id,
     h3_stream *stream = h3_stream_get(connection, http, stream_id, stream_user_data);
     h3_event *event;
     zval value;
-    if (stream == NULL || stream->method == NULL || stream->scheme == NULL
+    if (!connection->endpoint->local_is_server) {
+        if (stream == NULL || !stream->final_headers || stream->complete
+            || (stream->content_length_seen && stream->content_length != stream->body_len
+                && !zend_string_equals_literal(stream->method, "HEAD")
+                && stream->response_status != 304)) return NGHTTP3_ERR_CALLBACK_FAILURE;
+    } else if (stream == NULL || stream->method == NULL || stream->scheme == NULL
         || stream->authority == NULL || stream->path == NULL || stream->complete
         || !h3_valid_method(stream->method)
         || zend_string_equals_literal(stream->method, "CONNECT")
@@ -915,15 +948,25 @@ static int h3_end_stream(nghttp3_conn *http, int64_t stream_id,
         return NGHTTP3_ERR_CALLBACK_FAILURE;
     stream->complete = 1;
     event = ecalloc(1, sizeof(*event));
+    /* Передаём входящий ответ в очередь, не снимая бюджет исходящего тела.
+     * Резерв метаданных события был учтён при submitRequest. */
     event->buffered_bytes = stream->buffered_bytes;
+    if (!connection->endpoint->local_is_server) {
+        event->buffered_bytes -= stream->request_retained_bytes - 256;
+        stream->request_retained_bytes -= 256;
+    }
     array_init(&value);
-    add_assoc_string(&value, "type", "request");
+    add_assoc_string(&value, "type", connection->endpoint->local_is_server ? "request" : "response");
     add_assoc_long(&value, "connection_id", (zend_long)connection->id);
     add_assoc_long(&value, "stream_id", (zend_long)stream_id);
-    add_assoc_str(&value, "method", zend_string_copy(stream->method));
-    add_assoc_str(&value, "scheme", zend_string_copy(stream->scheme));
-    add_assoc_str(&value, "authority", zend_string_copy(stream->authority));
-    add_assoc_str(&value, "path", zend_string_copy(stream->path));
+    if (connection->endpoint->local_is_server) {
+        add_assoc_str(&value, "method", zend_string_copy(stream->method));
+        add_assoc_str(&value, "scheme", zend_string_copy(stream->scheme));
+        add_assoc_str(&value, "authority", zend_string_copy(stream->authority));
+        add_assoc_str(&value, "path", zend_string_copy(stream->path));
+    } else {
+        add_assoc_long(&value, "status", (zend_long)stream->response_status);
+    }
     Z_TRY_ADDREF(stream->headers);
     add_assoc_zval(&value, "headers", &stream->headers);
     Z_TRY_ADDREF(stream->trailers);
@@ -935,8 +978,8 @@ static int h3_end_stream(nghttp3_conn *http, int64_t stream_id,
     if (connection->endpoint->event_tail != NULL) connection->endpoint->event_tail->next = event;
     else connection->endpoint->event_head = event;
     connection->endpoint->event_tail = event;
-    connection->buffered_bytes -= stream->buffered_bytes;
-    stream->buffered_bytes = 0;
+    connection->buffered_bytes -= event->buffered_bytes;
+    stream->buffered_bytes -= event->buffered_bytes;
     if (stream->body != NULL) { efree(stream->body); stream->body = NULL; stream->body_cap = 0; stream->body_len = 0; }
     return 0;
 }
@@ -1302,11 +1345,30 @@ static int h3_update_key(ngtcp2_conn *conn, uint8_t *rx_secret, uint8_t *tx_secr
 static int h3_end_headers(nghttp3_conn *http, int64_t stream_id, int fin,
                          void *conn_user_data, void *stream_user_data)
 {
+    h3_connection *connection = (h3_connection *)conn_user_data;
+    h3_stream *stream = (h3_stream *)stream_user_data;
     (void)http;
     (void)stream_id;
-    (void)fin;
-    (void)conn_user_data;
-    (void)stream_user_data;
+    if (connection->endpoint->local_is_server) return 0;
+    if (stream == NULL || stream->complete) return NGHTTP3_ERR_CALLBACK_FAILURE;
+    if (stream->trailers_started) return stream->final_headers ? 0 : NGHTTP3_ERR_CALLBACK_FAILURE;
+    if (stream->final_headers || stream->response_status == 0) return NGHTTP3_ERR_CALLBACK_FAILURE;
+    if (stream->response_status < 200) {
+        size_t bytes = stream->buffered_bytes - stream->request_retained_bytes;
+        if (fin || stream->content_length_seen) return NGHTTP3_ERR_CALLBACK_FAILURE;
+        /* 1xx не завершает запрос. Освобождаем поля секции, сохраняя
+         * накопленные header_count/header_bytes как lifetime лимит. */
+        zval_ptr_dtor(&stream->headers);
+        array_init(&stream->headers);
+        stream->buffered_bytes -= bytes;
+        connection->buffered_bytes -= bytes;
+        connection->endpoint->total_buffered_bytes -= bytes;
+        stream->response_status = 0;
+        return 0;
+    }
+    if (stream->response_status == 204 && stream->content_length_seen)
+        return NGHTTP3_ERR_CALLBACK_FAILURE;
+    stream->final_headers = 1;
     return 0;
 }
 
@@ -1336,6 +1398,14 @@ static int h3_http_stream_close(nghttp3_conn *http, int64_t stream_id, uint64_t 
             if (stream->buffered_bytes > 0) {
                 connection->buffered_bytes -= stream->buffered_bytes;
                 connection->endpoint->total_buffered_bytes -= stream->buffered_bytes;
+            }
+            if (!connection->endpoint->raw_mode && !connection->endpoint->local_is_server
+                && !stream->complete) {
+                /* Ответа не будет: освобождаем бюджет до постановки error event. */
+                int rv = quic_stream_lifecycle_event(connection, "request_failed", stream_id,
+                    app_error_code, app_error_code != NGHTTP3_H3_NO_ERROR);
+                h3_stream_destroy(stream);
+                return rv == 0 ? 0 : NGHTTP3_ERR_CALLBACK_FAILURE;
             }
             h3_stream_destroy(stream);
             return 0;
@@ -2312,6 +2382,15 @@ ZEND_BEGIN_ARG_INFO_EX(arginfo_quic_submit, 0, 0, 3)
     ZEND_ARG_TYPE_INFO(0, data, IS_STRING, 0)
 ZEND_END_ARG_INFO()
 
+ZEND_BEGIN_ARG_INFO_EX(arginfo_h3_request, 0, 0, 6)
+    ZEND_ARG_TYPE_INFO(0, connectionId, IS_LONG, 0)
+    ZEND_ARG_TYPE_INFO(0, method, IS_STRING, 0)
+    ZEND_ARG_TYPE_INFO(0, authority, IS_STRING, 0)
+    ZEND_ARG_TYPE_INFO(0, path, IS_STRING, 0)
+    ZEND_ARG_TYPE_INFO(0, headers, IS_ARRAY, 0)
+    ZEND_ARG_TYPE_INFO(0, body, IS_STRING, 0)
+ZEND_END_ARG_INFO()
+
 ZEND_BEGIN_ARG_INFO_EX(arginfo_h3_response, 0, 0, 5)
     ZEND_ARG_TYPE_INFO(0, connectionId, IS_LONG, 0)
     ZEND_ARG_TYPE_INFO(0, streamId, IS_LONG, 0)
@@ -2723,6 +2802,197 @@ PHP_METHOD(Http3Endpoint, closeConnection)
     }
     zend_value_error("Unknown HTTP/3 connection id.");
     RETURN_THROWS();
+}
+
+
+/* Authority привязана к проверенному TLS DNS-имени. Порт origin может
+ * отличаться от физического UDP endpoint (например, Alt-Svc). */
+static zend_bool h3_client_authority_matches(h3_connection *connection, zend_string *authority)
+{
+    const char *colon = memchr(ZSTR_VAL(authority), ':', ZSTR_LEN(authority));
+    size_t len = colon == NULL ? ZSTR_LEN(authority) : (size_t)(colon - ZSTR_VAL(authority));
+    return h3_valid_authority(authority) && connection->server_name != NULL
+        && zend_binary_strcasecmp(ZSTR_VAL(authority), len, ZSTR_VAL(connection->server_name),
+                                  ZSTR_LEN(connection->server_name)) == 0;
+}
+
+static void h3_client_nv(nghttp3_nv *nv, const char *name, size_t namelen,
+                         const char *value, size_t valuelen, uint8_t flags)
+{
+    nv->name = (uint8_t *)name;
+    nv->namelen = namelen;
+    nv->value = (uint8_t *)value;
+    nv->valuelen = valuelen;
+    nv->flags = flags;
+}
+
+PHP_METHOD(Http3Endpoint, submitRequest)
+{
+    h3_endpoint *endpoint = Z_H3_ENDPOINT_P(ZEND_THIS);
+    zend_long connection_id;
+    zend_string *method, *authority, *path, *body, *key;
+    HashTable *headers;
+    zval *value, *field;
+    h3_connection *connection;
+    h3_stream *stream;
+    nghttp3_nv *nva;
+    nghttp3_data_reader reader;
+    nghttp3_data_reader *reader_ptr = NULL;
+    size_t count = 4, bytes, retained, index = 4, name_offset = 0;
+    uint8_t *names;
+    uint64_t content_length = 0;
+    zend_bool cl_seen = 0;
+    int64_t stream_id;
+    int rv;
+
+    ZEND_PARSE_PARAMETERS_START(6, 6)
+        Z_PARAM_LONG(connection_id)
+        Z_PARAM_STR(method)
+        Z_PARAM_STR(authority)
+        Z_PARAM_STR(path)
+        Z_PARAM_ARRAY_HT(headers)
+        Z_PARAM_STR(body)
+    ZEND_PARSE_PARAMETERS_END();
+    connection = h3_find_id(endpoint, (uint64_t)connection_id);
+    if (endpoint->local_is_server || !connection || !connection->connected
+        || !connection->http || connection->closing || endpoint->draining) {
+        zend_throw_exception(spl_ce_LogicException, "HTTP/3 client connection is unavailable.", 0);
+        RETURN_THROWS();
+    }
+    if (connection->streams_seen >= endpoint->max_streams) {
+        zend_throw_exception(spl_ce_LogicException, "HTTP/3 client lifetime request limit exhausted.", 0);
+        RETURN_THROWS();
+    }
+    if (ZSTR_LEN(method) > 256 || !h3_valid_method(method)
+        || zend_string_equals_literal(method, "CONNECT")
+        || ZSTR_LEN(authority) > endpoint->max_header_bytes
+        || ZSTR_LEN(path) > endpoint->max_header_bytes || ZSTR_LEN(path) == 0
+        || !h3_client_authority_matches(connection, authority)
+        || (ZSTR_VAL(path)[0] != '/' && !(zend_string_equals_literal(path, "*")
+            && zend_string_equals_literal(method, "OPTIONS"))) || !h3_valid_path(path)) {
+        zend_value_error("HTTP/3 method, verified authority or request target is invalid.");
+        RETURN_THROWS();
+    }
+    bytes = 7 + ZSTR_LEN(method) + 7 + 5 + 10 + ZSTR_LEN(authority) + 5 + ZSTR_LEN(path);
+    if (count > endpoint->max_header_count || bytes > endpoint->max_header_bytes
+        || ZSTR_LEN(body) > endpoint->max_body_bytes) {
+        zend_value_error("HTTP/3 request exceeds configured header or body limits.");
+        RETURN_THROWS();
+    }
+    /* Валидация до открытия stream: ошибочный ввод не расходует peer credit. */
+    ZEND_HASH_FOREACH_STR_KEY_VAL(headers, key, value) {
+        if (!key || ZSTR_LEN(key) > 256 || !h3_header_name_valid(key)
+            || zend_string_equals_literal_ci(key, "connection")
+            || zend_string_equals_literal_ci(key, "proxy-connection")
+            || zend_string_equals_literal_ci(key, "keep-alive")
+            || zend_string_equals_literal_ci(key, "transfer-encoding")
+            || zend_string_equals_literal_ci(key, "upgrade")
+            || zend_string_equals_literal_ci(key, "host")
+            || (Z_TYPE_P(value) != IS_STRING && Z_TYPE_P(value) != IS_ARRAY)
+            || (Z_TYPE_P(value) == IS_ARRAY && !zend_array_is_list(Z_ARRVAL_P(value)))) {
+            zend_value_error("Invalid HTTP/3 request field name or value type.");
+            RETURN_THROWS();
+        }
+        /* Одинаковая проверка строк и элементов списка. */
+        size_t fields = Z_TYPE_P(value) == IS_STRING ? 1 : zend_hash_num_elements(Z_ARRVAL_P(value));
+        for (size_t i = 0; i < fields; ++i) {
+            field = Z_TYPE_P(value) == IS_STRING ? value : zend_hash_index_find(Z_ARRVAL_P(value), i);
+            if (!field || Z_TYPE_P(field) != IS_STRING || !h3_header_value_valid(Z_STR_P(field))
+                || count >= endpoint->max_header_count || ZSTR_LEN(key) > endpoint->max_header_bytes - bytes
+                || Z_STRLEN_P(field) > endpoint->max_header_bytes - bytes - ZSTR_LEN(key)) {
+                zend_value_error("Invalid HTTP/3 request field or header limit exceeded.");
+                RETURN_THROWS();
+            }
+            if (zend_string_equals_literal_ci(key, "content-length")) {
+                if (cl_seen || h3_parse_u64(Z_STRVAL_P(field), Z_STRLEN_P(field), &content_length) != 0
+                    || content_length != ZSTR_LEN(body)) {
+                    zend_value_error("HTTP/3 request Content-Length is invalid, duplicated or mismatched.");
+                    RETURN_THROWS();
+                }
+                cl_seen = 1;
+            }
+            if (zend_string_equals_literal_ci(key, "te")
+                && zend_binary_strcasecmp(Z_STRVAL_P(field), Z_STRLEN_P(field), "trailers", 8) != 0) {
+                zend_value_error("HTTP/3 request TE may only contain trailers.");
+                RETURN_THROWS();
+            }
+            bytes += ZSTR_LEN(key) + Z_STRLEN_P(field);
+            ++count;
+        }
+    } ZEND_HASH_FOREACH_END();
+    /* Бюджет удерживается до закрытия потока, включая копии полей в nghttp3
+     * и резерв на terminal event. Не освобождаем body при получении FIN. */
+    retained = bytes + count * 64 + ZSTR_LEN(body) + 256;
+    if (retained > endpoint->max_buffer_bytes - connection->buffered_bytes
+        || retained > H3_MAX_TOTAL_BUFFER_BYTES - endpoint->total_buffered_bytes) {
+        zend_value_error("HTTP/3 request exceeds the available buffer budget.");
+        RETURN_THROWS();
+    }
+    rv = ngtcp2_conn_open_bidi_stream(connection->quic, &stream_id, NULL);
+    if (rv == NGTCP2_ERR_STREAM_ID_BLOCKED) RETURN_NULL();
+    if (rv != 0) {
+        zend_throw_exception_ex(spl_ce_RuntimeException, 0, "Unable to open HTTP/3 request stream: %s.", ngtcp2_strerror(rv));
+        RETURN_THROWS();
+    }
+    stream = ecalloc(1, sizeof(*stream));
+    stream->id = stream_id;
+    stream->method = zend_string_copy(method);
+    array_init(&stream->headers);
+    array_init(&stream->trailers);
+    stream->next = connection->streams;
+    connection->streams = stream;
+    ++connection->streams_seen;
+    stream->request_retained_bytes = stream->buffered_bytes = retained;
+    connection->buffered_bytes += retained;
+    endpoint->total_buffered_bytes += retained;
+    nva = ecalloc(count, sizeof(*nva));
+    names = emalloc(bytes);
+    h3_client_nv(&nva[0], ":method", 7, ZSTR_VAL(method), ZSTR_LEN(method), NGHTTP3_NV_FLAG_NONE);
+    h3_client_nv(&nva[1], ":scheme", 7, "https", 5, NGHTTP3_NV_FLAG_NONE);
+    h3_client_nv(&nva[2], ":authority", 10, ZSTR_VAL(authority), ZSTR_LEN(authority), NGHTTP3_NV_FLAG_NONE);
+    h3_client_nv(&nva[3], ":path", 5, ZSTR_VAL(path), ZSTR_LEN(path), NGHTTP3_NV_FLAG_NONE);
+    ZEND_HASH_FOREACH_STR_KEY_VAL(headers, key, value) {
+        size_t fields = Z_TYPE_P(value) == IS_STRING ? 1 : zend_hash_num_elements(Z_ARRVAL_P(value));
+        if (fields == 0) continue;
+        char *lower = (char *)names + name_offset;
+        size_t len = ZSTR_LEN(key);
+        name_offset += len;
+        for (size_t i = 0; i < len; ++i) {
+            unsigned char ch = (unsigned char)ZSTR_VAL(key)[i];
+            lower[i] = ch >= 'A' && ch <= 'Z' ? (char)(ch + ('a' - 'A')) : (char)ch;
+        }
+        uint8_t flags = zend_string_equals_literal_ci(key, "authorization")
+            || zend_string_equals_literal_ci(key, "proxy-authorization")
+            || zend_string_equals_literal_ci(key, "cookie") ? NGHTTP3_NV_FLAG_NEVER_INDEX : NGHTTP3_NV_FLAG_NONE;
+        for (size_t i = 0; i < fields; ++i) {
+            field = Z_TYPE_P(value) == IS_STRING ? value : zend_hash_index_find(Z_ARRVAL_P(value), i);
+            h3_client_nv(&nva[index++], lower, len, Z_STRVAL_P(field), Z_STRLEN_P(field), flags);
+        }
+    } ZEND_HASH_FOREACH_END();
+    if (ZSTR_LEN(body) > 0) {
+        stream->response_len = ZSTR_LEN(body);
+        stream->response_body = emalloc(stream->response_len);
+        memcpy(stream->response_body, ZSTR_VAL(body), stream->response_len);
+        reader.read_data = h3_read_response_body;
+        reader_ptr = &reader;
+    }
+    rv = nghttp3_conn_submit_request(connection->http, stream_id, nva, count, reader_ptr, stream);
+    efree(names);
+    efree(nva);
+    if (rv != 0) {
+        /* После открытия QUIC stream ошибку submit нельзя безопасно откатить
+         * в общий пул ID. Закрываем соединение, исключая висячие буферы. */
+        h3_close_connection(endpoint, connection, "request_submit_error");
+        zend_throw_exception_ex(spl_ce_RuntimeException, 0, "Unable to submit HTTP/3 request: %s.", nghttp3_strerror(rv));
+        RETURN_THROWS();
+    }
+    h3_emit_packets(connection);
+    if (connection->closing) {
+        h3_close_connection(endpoint, connection, "output_limit");
+        zend_throw_exception(spl_ce_RuntimeException, "HTTP/3 output limit closed the connection.", 0);
+        RETURN_THROWS();
+    }
+    RETURN_LONG((zend_long)stream_id);
 }
 
 PHP_METHOD(Http3Endpoint, submitResponse)
@@ -4473,6 +4743,7 @@ static const zend_function_entry h3_endpoint_methods[] = {
     PHP_ME(Http3Endpoint, handleTimeout, arginfo_h3_none, ZEND_ACC_PUBLIC)
     PHP_ME(Http3Endpoint, closeConnection, arginfo_h3_close, ZEND_ACC_PUBLIC)
     PHP_ME(QuicEndpoint, connect, arginfo_quic_connect, ZEND_ACC_PUBLIC)
+    PHP_ME(Http3Endpoint, submitRequest, arginfo_h3_request, ZEND_ACC_PUBLIC)
     PHP_ME(Http3Endpoint, submitResponse, arginfo_h3_response, ZEND_ACC_PUBLIC)
     PHP_FE_END
 };

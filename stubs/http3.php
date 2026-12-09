@@ -35,6 +35,11 @@ final class Http3Endpoint
     }
 
     /** @param array<string, string|list<string>> $headers */
+    public function submitRequest(int $connectionId, string $method, string $authority, string $path, array $headers, string $body): ?int
+    {
+    }
+
+    /** @param array<string, string|list<string>> $headers */
     public function submitResponse(int $connectionId, int $streamId, int $status, array $headers, string $body): void
     {
     }
