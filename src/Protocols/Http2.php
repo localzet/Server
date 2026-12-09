@@ -84,7 +84,13 @@ final class Http2 implements ProtocolInterface
         if ($altSvc !== null && !self::hasHeader($headers, 'alt-svc')) {
             $headers['alt-svc'] = $altSvc;
         }
-        self::session($connection)->submitResponse($data->streamId, $data->status, $headers, $data->body);
+        $session = self::session($connection);
+        if ($data->trailers === []) {
+            // Старое расширение продолжает обслуживать обычные ответы.
+            $session->submitResponse($data->streamId, $data->status, $headers, $data->body);
+        } else {
+            $session->submitResponse($data->streamId, $data->status, $headers, $data->body, $data->trailers);
+        }
         return self::drainOne($connection);
     }
 

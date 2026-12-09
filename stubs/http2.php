@@ -26,7 +26,7 @@ final class Http2Session
     }
 
     /** @param array<string, string|list<string>> $headers */
-    public function submitResponse(int $streamId, int $status, array $headers = [], string $body = ''): void
+    public function submitResponse(int $streamId, int $status, array $headers = [], string $body = '', array $trailers = []): void
     {
     }
 

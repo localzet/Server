@@ -21,6 +21,8 @@ typedef struct {
     char body[4][32];
     size_t body_len[4];
     size_t repeated_reply_headers[4];
+    int grpc_status[4];
+    size_t trailer_count[4];
 } response_state;
 
 static ssize_t read_body(nghttp2_session *session, int32_t stream_id, uint8_t *buffer,
@@ -59,6 +61,14 @@ static int on_header(nghttp2_session *session, const nghttp2_frame *frame,
     if (frame->headers.cat == NGHTTP2_HCAT_RESPONSE && name_len == 7 && memcmp(name, "x-reply", 7) == 0) {
         int index = frame->hd.stream_id == 1 ? 1 : 2;
         state->repeated_reply_headers[index]++;
+    }
+    if (frame->headers.cat == NGHTTP2_HCAT_HEADERS
+        && (frame->hd.flags & NGHTTP2_FLAG_END_STREAM) != 0) {
+        int index = frame->hd.stream_id == 1 ? 1 : 2;
+        if (name_len == 11 && memcmp(name, "grpc-status", 11) == 0 && value_len == 1) {
+            state->grpc_status[index] = value[0] - '0' + 1;
+        }
+        if (name_len == 7 && memcmp(name, "x-final", 7) == 0) state->trailer_count[index]++;
     }
     return 0;
 }
@@ -186,8 +196,10 @@ static int verify_response(const char *path)
     if (consumed != file_size) return 5;
     int ok = state.status[1] == 201 && state.status[2] == 202 &&
         state.body_len[1] == 2 && memcmp(state.body[1], "ok", 2) == 0 &&
-        state.body_len[2] == 3 && memcmp(state.body[2], "yes", 3) == 0 &&
-        state.repeated_reply_headers[1] == 2;
+        state.body_len[2] == 0 &&
+        state.repeated_reply_headers[1] == 2 &&
+        state.grpc_status[1] == 1 && state.grpc_status[2] == 8 &&
+        state.trailer_count[1] == 2;
     if (!ok) {
         fprintf(stderr, "statuses=%d,%d bodies=%zu/%.*s,%zu/%.*s repeated=%zu\n",
                 state.status[1], state.status[2], state.body_len[1], (int)state.body_len[1], state.body[1],
