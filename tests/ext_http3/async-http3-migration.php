@@ -40,7 +40,11 @@ $client->onConnect = static function (Http3Client $client) use ($loop, &$stream,
         }
     }
     $stream = $client->request(
-        'POST', 'localhost', '/migration', ['Content-Length' => '11'], '',
+        'POST',
+        'localhost',
+        '/migration',
+        ['Content-Length' => '11'],
+        '',
         static function (?Http3ClientResponse $response, ?Throwable $error) use ($client, &$migrated, &$completed): void {
             if ($error !== null || $response === null || $response->streamId !== 0
                 || $response->body !== hash('sha256', 'beforeafter') || !$migrated
