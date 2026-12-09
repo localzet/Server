@@ -169,13 +169,15 @@ $migrationServer->onHttp3PathValidated = static function (Http3Connection $conne
 };
 $migrationServer->onHttpRequest = static function (HttpRequestInterface $request, $connection): void {
     if (!$connection instanceof Http3Connection || $request->getPath() !== '/migration'
-        || ($connection->context->validatedAddress ?? null) !== $connection->getRemoteAddress()
-        || $connection->context->initialId !== $connection->id) {
-        throw new RuntimeException('HTTP/3 application did not observe validated peer address.');
+        || $connection->context->initialId !== $connection->id
+        || ($connection->context->validatedAddress ?? $connection->context->initialAddress) !== $connection->getRemoteAddress()) {
+        throw new RuntimeException('HTTP/3 application observed an unvalidated peer address or changed identity.');
     }
+    // Клиентский PATH_RESPONSE не доказывает, что сервер уже проверил
+    // обратный путь. До своего path_validated сервер публикует старый адрес.
     $request->respond(200, [
         'x-peer-address' => $connection->getRemoteAddress(),
-        'x-validated-address' => $connection->context->validatedAddress,
+        'x-validated-address' => $connection->context->validatedAddress ?? 'none',
     ], hash('sha256', $request->getBody()));
 };
 

@@ -720,7 +720,7 @@ class Server
     {
         if ($this->http3Options !== []) {
             if ($this->protocol !== Http3::class && !$this->shouldBindHttp3Socket()) {
-                throw new InvalidArgumentException('http3Options requires an available HTTP/3 listener.');
+                throw new \InvalidArgumentException('http3Options requires an available HTTP/3 listener.');
             }
             Http3::migrationOptions($this);
         }
