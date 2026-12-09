@@ -99,14 +99,15 @@ jobs:
       contents: write
       pull-requests: read
     steps:
-      - name: Check out the exact CI-tested commit
+      - name: Check out main so GitHub CLI can resolve the repository context
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
+          ref: main
 
       - name: Delete only explicitly listed, merged feature branches
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
@@ -114,6 +115,7 @@ jobs:
             "ci/native-codeql"
             "chore/publish-v7.5.0"
             "chore/fix-merged-branch-cleanup"
+            "chore/fix-cleanup-branch-context"
             "docs/prepare-7.5.0"
             "feat/http3-async-client"
             "feat/http3-async-migration"
