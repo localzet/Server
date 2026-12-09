@@ -27,7 +27,12 @@ $client->onConnect = static function (Http3Client $client) use ($finish, &$accep
     if (!$client->isAcceptingRequests() || $client->getGoawayBoundary() !== null) {
         throw new RuntimeException('Client did not accept requests after handshake.');
     }
-    $first = $client->request('GET', 'localhost', '/goaway', [], '',
+    $first = $client->request(
+        'GET',
+        'localhost',
+        '/goaway',
+        [],
+        '',
         static function (?Http3ClientResponse $response, ?Throwable $error) use ($client, $finish, &$accepted, &$boundaries): void {
             if ($error !== null || $response === null || $response->body !== 'ok'
                 || !$client->isConnected() || $client->isAcceptingRequests()
@@ -35,15 +40,24 @@ $client->onConnect = static function (Http3Client $client) use ($finish, &$accep
                 throw new RuntimeException('Accepted request was interrupted by GOAWAY.');
             }
             $finish();
-        }, 5.0);
-    $second = $client->request('GET', 'localhost', '/stall', [], '',
+        },
+        5.0
+    );
+    $second = $client->request(
+        'GET',
+        'localhost',
+        '/stall',
+        [],
+        '',
         static function (?Http3ClientResponse $response, ?Throwable $error) use ($client, $finish, &$rejected): void {
             if ($response !== null || $error === null || !str_contains($error->getMessage(), 'request_rejected_goaway')
                 || !$client->isConnected() || ++$rejected !== 1) {
                 throw new RuntimeException('Request above GOAWAY boundary was not rejected.');
             }
             $finish();
-        }, 5.0);
+        },
+        5.0
+    );
     if ($first !== 0 || $second !== 4) {
         throw new RuntimeException('Unexpected stream IDs.');
     }
