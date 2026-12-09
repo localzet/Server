@@ -79,6 +79,12 @@ if ($ready !== 2 || $completed !== 3 || !$pool->isClosed() || $pool->getConnecti
     || $loop->getTimerCount() !== 0) {
     throw new RuntimeException('Pool cleanup mismatch.');
 }
+try {
+    $pool->acquire();
+    throw new RuntimeException('Closed pool accepted acquisition.');
+} catch (LogicException) {
+}
+$pool->close();
 echo "ASYNC_HTTP3_POOL_REUSE_ROTATE=ok\n";
 
 // При GOAWAY новый handshake не прерывает принятый старый запрос.
