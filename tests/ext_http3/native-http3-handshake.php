@@ -172,7 +172,14 @@ function verifyHttp3Handshake(string $remote, string $ca, string $name, bool $su
                     } catch (ValueError) {
                     }
                     $downloadId = $endpoint->submitRequest(
-                        $id, 'GET', 'localhost', '/download', [], '', false, true
+                        $id,
+                        'GET',
+                        'localhost',
+                        '/download',
+                        [],
+                        '',
+                        false,
+                        true
                     );
                     if ($downloadId !== 24) {
                         throw new RuntimeException('Unable to open streaming download.');
