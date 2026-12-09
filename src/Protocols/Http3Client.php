@@ -1,0 +1,393 @@
+<?php
+
+declare(strict_types=1);
+
+/**
+ * @package     Localzet Server
+ * @link        https://github.com/localzet/Server
+ * @author      Ivan Zorin <creator@localzet.com>
+ * @copyright   Copyright © 2016-2026 Localzet Group. All rights reserved.
+ * @license     https://www.gnu.org/licenses/agpl-3.0 GNU Affero General Public License v3.0
+ */
+
+namespace localzet\Server\Protocols;
+
+use Closure;
+use InvalidArgumentException;
+use localzet\Server\Events\EventInterface;
+use localzet\Server\Transport\DatagramSocketIo;
+use localzet\Server\Transport\DatagramTransportRuntime;
+use localzet\Server\Transport\Quic\QuicAddress;
+use Localzet\Server\Native\Http3Endpoint;
+use LogicException;
+use RuntimeException;
+use Throwable;
+
+/**
+ * Асинхронный буферизованный HTTP/3-клиент для одного проверенного TLS origin.
+ * Владеет UDP-сокетом, watchers и таймерами; пакетная очередь общая с сервером.
+ * DNS разрешает вызывающая сторона. Экземпляр одноразовый, без retry.
+ */
+final class Http3Client
+{
+    private readonly string $remoteAddress;
+    private ?Http3Endpoint $endpoint;
+    private ?DatagramTransportRuntime $runtime = null;
+    /** @var resource|null */
+    private $socket = null;
+    private ?int $connectionId = null;
+    private ?int $handshakeTimer = null;
+    /** @var array<int,array{callback:Closure(?Http3ClientResponse,?Throwable):void,timer:int}> */
+    private array $pending = [];
+    private bool $started = false;
+    private bool $connected = false;
+    private bool $closing = false;
+    private bool $closed = false;
+    private bool $errorReported = false;
+    public int $bytesRead = 0;
+    public int $bytesWritten = 0;
+
+    /** @var (Closure(Http3Client):void)|null */
+    public ?Closure $onConnect = null;
+    /** @var (Closure(Http3Client,string):void)|null */
+    public ?Closure $onClose = null;
+    /** @var (Closure(Throwable):void)|null */
+    public ?Closure $onError = null;
+
+    /** @param array<string,int|string> $options */
+    public function __construct(
+        string $remoteAddress,
+        private readonly string $serverName,
+        array $options,
+        private readonly EventInterface $loop,
+        private readonly float $handshakeTimeout = 10.0,
+    ) {
+        $remote = QuicAddress::parse($remoteAddress);
+        if ($remote->scopeId !== 0 || $remote->packed === str_repeat("\0", strlen($remote->packed))
+            || $remote->packed === inet_pton('::ffff:0.0.0.0')
+            || !is_finite($handshakeTimeout) || $handshakeTimeout <= 0) {
+            throw new InvalidArgumentException('Invalid HTTP/3 client address or handshake timeout.');
+        }
+        $this->remoteAddress = (string)$remote;
+        $allowed = ['ca_file', 'max_streams', 'max_header_bytes', 'max_header_count',
+            'max_body_bytes', 'max_buffer_bytes', 'idle_timeout_ms', 'max_output_bytes'];
+        foreach (array_keys($options) as $key) {
+            if (!in_array($key, $allowed, true)) {
+                throw new InvalidArgumentException("Unknown HTTP/3 client option {$key}.");
+            }
+        }
+        if (!class_exists(Http3Endpoint::class) || !method_exists(Http3Endpoint::class, 'connect')
+            || !method_exists(Http3Endpoint::class, 'submitRequest')) {
+            throw new LogicException('Native HTTP/3 client extension is unavailable or outdated.');
+        }
+        // Нельзя переключить роль, отключить проверку TLS или заменить ALPN.
+        $this->endpoint = new Http3Endpoint([
+            'client' => 1,
+            'max_connections' => 1,
+            'max_half_open_connections' => 1,
+        ] + $options);
+    }
+
+    /** Запускает handshake, не дожидаясь ответа peer-а. */
+    public function connect(): void
+    {
+        if ($this->started || $this->closed || $this->endpoint === null) {
+            throw new LogicException('HTTP/3 client is single-use.');
+        }
+        $this->started = true;
+        try {
+            $socket = @stream_socket_client('udp://' . $this->remoteAddress, $errno, $error, 0, STREAM_CLIENT_CONNECT);
+            if (!is_resource($socket)) {
+                throw new RuntimeException('Unable to open HTTP/3 UDP socket: ' . $error, $errno);
+            }
+            $this->socket = $socket;
+            if (!stream_set_blocking($socket, false)) {
+                throw new RuntimeException('Unable to configure nonblocking HTTP/3 UDP socket.');
+            }
+            $local = stream_socket_get_name($socket, false);
+            if (!is_string($local) || $local === '') {
+                throw new RuntimeException('Unable to determine local HTTP/3 address.');
+            }
+            $this->runtime = new DatagramTransportRuntime(
+                new Http3PacketEngine($this->endpoint),
+                $this->loop,
+                $socket,
+                $local,
+                $this->dispatchEvents(...),
+                function (int $bytes): void {
+                    $this->bytesRead += $bytes;
+                },
+                function (int $bytes): void {
+                    $this->bytesWritten += $bytes;
+                },
+                $this->fail(...),
+            );
+            $this->connectionId = $this->endpoint->connect($this->remoteAddress, $local, $this->serverName);
+            $this->loop->onReadable($socket, $this->readDatagrams(...));
+            $this->handshakeTimer = $this->loop->delay($this->handshakeTimeout, function (): void {
+                $this->handshakeTimer = null;
+                if (!$this->connected && !$this->closed) {
+                    $this->shutdown('handshake_timeout');
+                }
+            });
+            $this->progress();
+        } catch (Throwable $error) {
+            // До первого события connect ошибки запуска синхронны.
+            $this->release();
+            throw $error;
+        }
+    }
+
+    /**
+     * Возвращает stream ID либо null при исчерпании кредита peer-а.
+     * При null запрос не принят, callback не регистрируется.
+     * Таймаут любого принятого запроса закрывает всё соединение, пока
+     * native API не предоставляет безопасную отмену отдельного HTTP-потока.
+     *
+     * @param array<string,string|list<string>> $headers
+     * @param Closure(?Http3ClientResponse,?Throwable):void $onComplete
+     */
+    public function request(
+        string $method,
+        string $authority,
+        string $path,
+        array $headers,
+        string $body,
+        Closure $onComplete,
+        float $timeout = 30.0,
+    ): ?int {
+        if (!$this->isConnected() || $this->endpoint === null || $this->connectionId === null) {
+            throw new LogicException('HTTP/3 client is not connected.');
+        }
+        if (!is_finite($timeout) || $timeout <= 0) {
+            throw new InvalidArgumentException('Invalid HTTP/3 request timeout.');
+        }
+        try {
+            $id = $this->endpoint->submitRequest($this->connectionId, $method, $authority, $path, $headers, $body);
+        } catch (RuntimeException $error) {
+            // Ошибка после открытия native stream может закрыть соединение.
+            $this->fail($error);
+            throw $error;
+        }
+        if ($id === null) {
+            return null;
+        }
+        try {
+            $timer = $this->loop->delay($timeout, function () use ($id): void {
+                if (isset($this->pending[$id])) {
+                    $this->shutdown('request_timeout');
+                }
+            });
+            $this->pending[$id] = ['callback' => $onComplete, 'timer' => $timer];
+            $this->progress();
+        } catch (Throwable $error) {
+            // Если регистрация таймера не удалась, принятый native запрос
+            // не должен остаться без владельца: закрываем соединение.
+            $this->fail($error);
+            throw $error;
+        }
+        return $id;
+    }
+
+    public function isConnected(): bool
+    {
+        return $this->connected && !$this->closing && !$this->closed;
+    }
+
+    public function isClosed(): bool
+    {
+        return $this->closed;
+    }
+
+    public function getPendingRequestCount(): int
+    {
+        return count($this->pending);
+    }
+
+    public function close(): void
+    {
+        $this->shutdown('local_close');
+    }
+
+    private function progress(): void
+    {
+        $this->runtime?->flushOutput();
+        $this->runtime?->refreshTimeout();
+    }
+
+    private function readDatagrams(): void
+    {
+        try {
+            // Ограничиваем обработку за tick, чтобы не монополизировать loop.
+            for ($i = 0; $i < 32 && !$this->closed && is_resource($this->socket); ++$i) {
+                $packet = DatagramSocketIo::receive($this->socket);
+                if ($packet === null) {
+                    break;
+                }
+                if ($packet['datagram'] !== '') {
+                    // Сокет connected: ядро ОС фильтрует чужие UDP tuple.
+                    $this->runtime?->receive($packet['datagram'], $this->remoteAddress);
+                }
+            }
+        } catch (Throwable $error) {
+            $this->fail($error);
+        }
+    }
+
+    private function dispatchEvents(): void
+    {
+        if ($this->endpoint === null) {
+            return;
+        }
+        foreach ($this->endpoint->pollEvents() as $event) {
+            if ($this->closed || $this->closing) {
+                break;
+            }
+            if ($event['connection_id'] !== $this->connectionId) {
+                throw new LogicException('Unexpected HTTP/3 client connection ID.');
+            }
+            switch ($event['type']) {
+                case 'connected':
+                    if ($this->connected) {
+                        throw new LogicException('Duplicate HTTP/3 client handshake.');
+                    }
+                    $this->connected = true;
+                    $this->cancelHandshakeTimer();
+                    if ($this->onConnect !== null) {
+                        ($this->onConnect)($this);
+                    }
+                    break;
+                case 'response':
+                    $this->complete($event['stream_id'], new Http3ClientResponse(
+                        $event['stream_id'],
+                        $event['status'],
+                        $event['headers'],
+                        $event['trailers'],
+                        $event['body'],
+                    ), null);
+                    break;
+                case 'request_failed':
+                    $this->complete($event['stream_id'], null, new RuntimeException(
+                        'HTTP/3 request stream closed without a response: ' . $event['error_code'],
+                    ));
+                    break;
+                case 'closed':
+                    $this->closing = true;
+                    $this->finish($event['reason']);
+                    return;
+                default:
+                    throw new LogicException('Unknown HTTP/3 client event.');
+            }
+        }
+    }
+
+    private function complete(int $id, ?Http3ClientResponse $response, ?Throwable $error): void
+    {
+        if (!isset($this->pending[$id])) {
+            throw new LogicException('Unexpected terminal HTTP/3 request event.');
+        }
+        $request = $this->pending[$id];
+        // Удаляем до callback: приложение вправе вызвать request() или close().
+        unset($this->pending[$id]);
+        $this->loop->offDelay($request['timer']);
+        ($request['callback'])($response, $error);
+    }
+
+    private function shutdown(string $reason): void
+    {
+        if ($this->closed || $this->closing) {
+            return;
+        }
+        $this->closing = true;
+        try {
+            if ($this->endpoint !== null && $this->connectionId !== null
+                && $this->endpoint->getRoutingStats()['connections'] > 0) {
+                $this->endpoint->closeConnection($this->connectionId);
+            }
+        } finally {
+            $this->finish($reason);
+        }
+    }
+
+    private function finish(string $reason): void
+    {
+        if ($this->closed) {
+            return;
+        }
+        $pending = $this->pending;
+        $firstError = null;
+        try {
+            // CONNECTION_CLOSE — best effort, не удерживаем loop ради отправки.
+            $this->runtime?->flushOutput();
+        } catch (Throwable $error) {
+            $firstError = $error;
+        } finally {
+            $this->release();
+        }
+        // Даже исключение одного callback не должно лишить остальные
+        // принятые запросы терминального уведомления.
+        foreach ($pending as $request) {
+            try {
+                ($request['callback'])(null, new RuntimeException('HTTP/3 connection closed: ' . $reason));
+            } catch (Throwable $error) {
+                $firstError ??= $error;
+            }
+        }
+        try {
+            if ($this->onClose !== null) {
+                ($this->onClose)($this, $reason);
+            }
+        } catch (Throwable $error) {
+            $firstError ??= $error;
+        }
+        if ($firstError !== null) {
+            throw $firstError;
+        }
+    }
+
+    private function fail(Throwable $error): void
+    {
+        if ($this->errorReported) {
+            throw $error;
+        }
+        $this->errorReported = true;
+        try {
+            $this->shutdown('runtime_error');
+        } finally {
+            if ($this->onError !== null) {
+                ($this->onError)($error);
+            } else {
+                throw $error;
+            }
+        }
+    }
+
+    private function cancelHandshakeTimer(): void
+    {
+        if ($this->handshakeTimer !== null) {
+            $timer = $this->handshakeTimer;
+            $this->handshakeTimer = null;
+            $this->loop->offDelay($timer);
+        }
+    }
+
+    private function release(): void
+    {
+        $this->closed = true;
+        $this->connected = false;
+        $this->connectionId = null;
+        $this->cancelHandshakeTimer();
+        foreach ($this->pending as $request) {
+            $this->loop->offDelay($request['timer']);
+        }
+        $this->pending = [];
+        $this->runtime?->close();
+        $this->runtime = null;
+        if (is_resource($this->socket)) {
+            $this->loop->offReadable($this->socket);
+            fclose($this->socket);
+        }
+        $this->socket = null;
+        $this->endpoint = null;
+    }
+}

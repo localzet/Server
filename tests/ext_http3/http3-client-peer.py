@@ -54,6 +54,9 @@ async def run(certificate, key, ready, settings):
                 self.http.send_headers(stream_id, [(b":status", b"200"), (b"content-length", str(len(body)).encode()), (b"set-cookie", b"a=1"), (b"set-cookie", b"b=2")])
                 self.http.send_data(stream_id, bytes(body), end_stream=False)
                 self.http.send_headers(stream_id, [(b"x-trailer", b"done")], end_stream=True)
+            elif path == b"/stall":
+                # Проверяем deadline приложения без искусственной задержки loop.
+                return
             elif path == b"/get":
                 self.http.send_headers(stream_id, [(b":status", b"200"), (b"content-length", b"2")])
                 self.http.send_data(stream_id, b"ok", end_stream=True)

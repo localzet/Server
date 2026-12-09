@@ -220,4 +220,36 @@ On Linux `quic://[::]:4433` with `quic.udp_pktinfo=1` and `quic.udp_ipv6_scope=1
 
 ### Buffered native HTTP/3 requests
 
-After `connected`, call `submitRequest($connectionId, $method, $authority, $path, $headers, $body): ?int`. The authority must match the verified TLS DNS name (an optional origin port is allowed); CONNECT and caller-supplied Host are not supported. Regular headers are strings or lists of strings, Content-Length must match the body, and connection-specific fields are rejected. The return value is the request stream ID, or null when the peer has no stream credit. The local lifetime limit is `max_streams` requests per connection. Multiple requests may be outstanding. `response` events contain connection_id, stream_id, final status, headers, trailers, body and remote_address; informational 1xx sections are validated and discarded. A stream closed without a complete response emits `request_failed` with error_code and error_set; connection closure fails all outstanding requests. Submission failure after opening a stream closes the connection. Request storage remains charged until stream closure, including when a response arrives early. Bodies remain buffered and bounded; no automatic retries, request streaming, connection pooling or PHP async facade yet.
+After `connected`, call `submitRequest($connectionId, $method, $authority, $path, $headers, $body): ?int`. The authority must match the verified TLS DNS name (an optional origin port is allowed); CONNECT and caller-supplied Host are not supported. Regular headers are strings or lists of strings, Content-Length must match the body, and connection-specific fields are rejected. The return value is the request stream ID, or null when the peer has no stream credit. The local lifetime limit is `max_streams` requests per connection. Multiple requests may be outstanding. `response` events contain connection_id, stream_id, final status, headers, trailers, body and remote_address; informational 1xx sections are validated and discarded. A stream closed without a complete response emits `request_failed` with error_code and error_set; connection closure fails all outstanding requests. Submission failure after opening a stream closes the connection. Request storage remains charged until stream closure, including when a response arrives early. Bodies remain buffered and bounded; no automatic retries, request streaming or connection pooling yet.
+
+
+### Asynchronous PHP client
+
+```php
+use localzet\Server\Events\Select;
+use localzet\Server\Protocols\Http3Client;
+use localzet\Server\Protocols\Http3ClientResponse;
+
+$loop = new Select();
+$client = new Http3Client('127.0.0.1:4433', 'example.com', [], $loop);
+$client->onConnect = static function (Http3Client $client): void {
+    $streamId = $client->request('GET', 'example.com', '/', [], '',
+        static function (?Http3ClientResponse $response, ?Throwable $error) use ($client): void {
+            if ($error !== null) {
+                throw $error;
+            }
+            echo $response->body;
+            $client->close();
+        });
+    if ($streamId === null) {
+        $client->close();
+    }
+};
+$client->onClose = static function () use ($loop): void {
+    $loop->stop();
+};
+$client->connect();
+$loop->run();
+```
+
+The client owns one connected UDP socket, uses the common DatagramTransportRuntime and verifies TLS before onConnect. Use numeric addresses and pass the DNS identity separately. Each accepted request registers a completion callback (response or error); null means no peer stream credit and no callback. The request deadline defaults to 30 seconds; **a request timeout closes the entire connection and fails all pending requests** until native stream cancellation is implemented. Handshake timeout defaults to 10 seconds. close() is idempotent and releases watchers, timers and pending requests before onClose. Startup failures are synchronous; onError receives asynchronous runtime/callback failures or they propagate to the loop. No DNS resolver, automatic retry, streaming, pooling, or migration. A synchronous exception from request submission means the caller must handle the error; a transport failure during output can also terminate previously accepted callbacks.
