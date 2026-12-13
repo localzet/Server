@@ -53,7 +53,32 @@ final class Http2 implements ProtocolInterface
         $session = self::session($connection);
         $requests = [];
         foreach (str_split($buffer, self::MAX_INPUT_CHUNK) as $chunk) {
-            foreach ($session->receive($chunk) as $request) {
+            $streaming = $connection->server?->onHttpStreamRequest !== null;
+            foreach ($streaming ? $session->receiveStreaming($chunk) : $session->receive($chunk) as $request) {
+                if ($streaming) {
+                    $streamId = (int)$request['stream_id'];
+                    $streamKey = (string)$streamId;
+                    $body = Http2Request::createBodyStream(
+                        static fn (int $maxBytes): ?string => self::readRequestBody($connection, $streamId, $maxBytes),
+                        (bool)($request['body_complete'] ?? false),
+                        static fn (): mixed => self::session($connection)->cancelRequestBody($streamId),
+                    );
+                    $streamRequest = new Http2Request(
+                        $connection,
+                        $streamId,
+                        (string)$request['method'],
+                        (string)$request['scheme'],
+                        (string)$request['authority'],
+                        (string)$request['path'],
+                        (array)$request['headers'],
+                        [],
+                        '',
+                        $body,
+                    );
+                    $connection->context->localzetHttp2Requests[$streamKey] = $streamRequest;
+                    $requests[] = $streamRequest;
+                    continue;
+                }
                 $requests[] = new Http2Request(
                     $connection,
                     (int)$request['stream_id'],
@@ -68,7 +93,29 @@ final class Http2 implements ProtocolInterface
             }
         }
 
+        // Reset/close events must become visible before readable callbacks can touch native state.
+        self::collectClosedStreams($connection, $session);
+        if ($requests !== []) {
+            $requests = array_values(array_filter(
+                $requests,
+                static fn (Http2Request $request): bool => !$request->getBodyStream()->isCancelled(),
+            ));
+        }
+        if (($connection->context->localzetHttp2Requests ?? []) !== []) {
+            foreach ($connection->context->localzetHttp2Requests as $streamRequest) {
+                $streamRequest->nativeReadable();
+            }
+        }
+        self::collectClosedStreams($connection, $session);
+
+        self::advanceDrain($connection, $session);
+
         self::flushOne($connection);
+        foreach ($connection->context->localzetHttp2Responses ?? [] as $response) {
+            $response->nativeWritable();
+        }
+        self::collectClosedStreams($connection, $session);
+        self::finishDrainIfReady($connection, $session);
         $connection->completeDeferredProtocolCloseIfDrained();
         return $requests === [] ? null : new ProtocolMessageBatch($requests);
     }
@@ -94,20 +141,91 @@ final class Http2 implements ProtocolInterface
         return self::drainOne($connection);
     }
 
+    /** @internal */
+    public static function respondStream(TcpConnection $connection, int $streamId, int $status, array $headers): Http2ResponseStream
+    {
+        $session = self::session($connection);
+        $session->submitResponseStream($streamId, $status, $headers);
+        $response = new Http2ResponseStream(
+            static function (string $data) use ($connection, $session, $streamId): int {
+                $accepted = $session->writeResponseChunk($streamId, $data);
+                self::flushOne($connection);
+                return $accepted;
+            },
+            static function (array $trailers) use ($connection, $session, $streamId): bool {
+                $session->finishResponseStream($streamId, $trailers);
+                self::flushOne($connection);
+                return true;
+            },
+            static function () use ($connection, $session, $streamId): void {
+                $session->cancelResponseStream($streamId);
+                self::flushOne($connection);
+            },
+        );
+        $connection->context->localzetHttp2Responses[(string)$streamId] = $response;
+        self::flushOne($connection);
+        return $response;
+    }
+
+    /** @internal */
+    public static function requestTrailers(TcpConnection $connection, int $streamId): array
+    {
+        return self::session($connection)->requestTrailers($streamId);
+    }
+
+    /** @internal */
+    public static function isRequestBodyComplete(TcpConnection $connection, int $streamId): bool
+    {
+        return self::session($connection)->isRequestBodyComplete($streamId);
+    }
+
+    /** @internal */
+    public static function cancelRequestBody(TcpConnection $connection, int $streamId): void
+    {
+        self::session($connection)->cancelRequestBody($streamId);
+    }
+
     public static function onWritable(TcpConnection $connection): void
     {
         if (($connection->context->localzetHttp2OutputPending ?? false) === true) {
             self::flushOne($connection);
         }
+        self::finishDrainIfReady($connection, self::session($connection));
+        foreach ($connection->context->localzetHttp2Responses ?? [] as $response) {
+            $response->nativeWritable();
+        }
+        self::collectClosedStreams($connection, self::session($connection));
+    }
+
+    /** Starts a two-stage GOAWAY drain and keeps the connection readable until completion. */
+    public static function gracefulClose(TcpConnection $connection): void
+    {
+        $session = self::session($connection);
+        if (($connection->context->localzetHttp2Draining ?? false) !== true) {
+            $connection->context->localzetHttp2Draining = true;
+            $session->beginDrain();
+            self::attachDrainCallback($connection);
+        }
+
+        self::advanceDrain($connection, $session);
+        self::flushOne($connection);
+        self::finishDrainIfReady($connection, $session);
     }
 
     public static function onClose(TcpConnection $connection): void
     {
+        self::detachDrainCallback($connection);
         unset(
             $connection->context->localzetHttp2Session,
             $connection->context->localzetHttp2OutputPending,
             $connection->context->localzetHttp2ResponsePending,
             $connection->context->localzetHttp2DeferredClose,
+            $connection->context->localzetHttp2Draining,
+            $connection->context->localzetHttp2DrainFinalized,
+            $connection->context->localzetHttp2DrainPreviousBufferDrain,
+            $connection->context->localzetHttp2DrainBufferDrain,
+            $connection->context->localzetHttp2Requests,
+            $connection->context->localzetHttp2Responses,
         );
     }
 
@@ -117,6 +235,33 @@ final class Http2 implements ProtocolInterface
             $connection->context->localzetHttp2Session = new Http2Session([]);
         }
         return $connection->context->localzetHttp2Session;
+    }
+
+    private static function readRequestBody(TcpConnection $connection, int $streamId, int $maxBytes): ?string
+    {
+        $session = self::session($connection);
+        $data = $session->readRequestBody($streamId, min($maxBytes, self::MAX_INPUT_CHUNK));
+        self::flushOne($connection);
+        return $data;
+    }
+
+    private static function collectClosedStreams(TcpConnection $connection, Http2Session $session): void
+    {
+        if ($session->hasClosedStreamOverflow()) {
+            $connection->destroy();
+            return;
+        }
+        foreach ($session->takeClosedStreams() as $closed) {
+            $streamId = (int)$closed['stream_id'];
+            $key = (string)$streamId;
+            $request = $connection->context->localzetHttp2Requests[$key] ?? null;
+            $response = $connection->context->localzetHttp2Responses[$key] ?? null;
+            if ($response !== null) $response->nativeClosed((int)$closed['error_code']);
+            // Mark the response terminal before notifying the request reader; its cancellation hook may finish the RPC.
+            if ($request !== null) $request->nativeClosed((int)$closed['error_code']);
+            unset($connection->context->localzetHttp2Requests[$key], $connection->context->localzetHttp2Responses[$key]);
+            $session->releaseRequestStream($streamId);
+        }
     }
 
     private static function hasHeader(array $headers, string $name): bool
@@ -156,6 +301,64 @@ final class Http2 implements ProtocolInterface
         $bytes = self::drainOne($connection);
         if ($bytes !== '' && $connection->send($bytes, true) === false) {
             throw new RuntimeException('Unable to queue HTTP/2 protocol output.');
+        }
+    }
+
+    private static function advanceDrain(TcpConnection $connection, Http2Session $session): void
+    {
+        if (($connection->context->localzetHttp2Draining ?? false) !== true
+            || ($connection->context->localzetHttp2DrainFinalized ?? false) === true
+            || !$session->isDrainGracePeriodElapsed()) {
+            return;
+        }
+
+        $session->finishDrain();
+        $connection->context->localzetHttp2DrainFinalized = true;
+    }
+
+    private static function finishDrainIfReady(TcpConnection $connection, Http2Session $session): void
+    {
+        if (($connection->context->localzetHttp2Draining ?? false) !== true) {
+            return;
+        }
+
+        self::advanceDrain($connection, $session);
+        if (($connection->context->localzetHttp2DrainFinalized ?? false) !== true
+            || !$session->isDrainComplete()
+            || ($connection->context->localzetHttp2OutputPending ?? false) === true
+            || ($connection->context->localzetHttp2ResponsePending ?? false) === true
+            || $connection->getSendBufferQueueSize() > 0) {
+            return;
+        }
+
+        self::detachDrainCallback($connection);
+        unset($connection->context->localzetHttp2Draining);
+        $connection->end();
+    }
+
+    private static function attachDrainCallback(TcpConnection $connection): void
+    {
+        if (($connection->context->localzetHttp2DrainBufferDrain ?? null) !== null) {
+            return;
+        }
+
+        $previous = $connection->onBufferDrain;
+        $wrapper = static function (TcpConnection $connection) use ($previous): void {
+            if ($previous !== null) {
+                $previous($connection);
+            }
+            self::finishDrainIfReady($connection, self::session($connection));
+        };
+        $connection->context->localzetHttp2DrainPreviousBufferDrain = $previous;
+        $connection->context->localzetHttp2DrainBufferDrain = $wrapper;
+        $connection->onBufferDrain = $wrapper;
+    }
+
+    private static function detachDrainCallback(TcpConnection $connection): void
+    {
+        $wrapper = $connection->context->localzetHttp2DrainBufferDrain ?? null;
+        if ($wrapper !== null && $connection->onBufferDrain === $wrapper) {
+            $connection->onBufferDrain = $connection->context->localzetHttp2DrainPreviousBufferDrain ?? null;
         }
     }
 }

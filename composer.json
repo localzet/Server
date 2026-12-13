@@ -32,6 +32,7 @@
     "ext-ctype": "*"
   },
   "suggest": {
+    "localzet/console": "Optional Symfony CLI commands and an interactive status dashboard (PHP 8.4.1+).",
     "revolt/event-loop": "Fiber-based event loop backend and non-blocking Timer::sleep().",
     "localzet/events": "Optional Localzet lifecycle event bus integration.",
     "ext-event": "Native libevent backend.",
@@ -66,8 +67,10 @@
     "lint": "find . -name '*.php' -not -path './vendor/*' -print0 | xargs -0 -n1 php -l",
     "test": [
       "php tests/smoke.php",
+      "php tests/http_streaming_smoke.php",
       "php tests/runtime_capabilities.php",
-      "php tests/transport_smoke.php"
+      "php tests/transport_smoke.php",
+      "php tests/grpc_framing.php"
     ],
     "test:integration": "bash tests/integration.sh",
     "analyze": "php vendor/bin/phpstan analyse --memory-limit=1G",

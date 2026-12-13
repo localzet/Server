@@ -19,7 +19,7 @@ docker run --rm \
     trap cleanup EXIT
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq
-    apt-get install -y --no-install-recommends $PHPIZE_DEPS libnghttp2-dev nghttp2-client
+    apt-get install -y --no-install-recommends $PHPIZE_DEPS libnghttp2-dev nghttp2-client python3 python3-grpcio
     cd ext/http2
     phpize
     ./configure --enable-localzet-http2

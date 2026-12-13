@@ -64,6 +64,8 @@ when this extension is loaded; HTTP/1.1 remains available on the same plain list
 supported for compatibility. Each HTTP/2 callback receives an `Http2Request`; call `respond($status, $headers, $body)`
 to reply on that request's stream, including when a response is delayed. HTTPS can negotiate HTTP/1.1 as a fallback.
 
-The binding buffers a complete request and response body. It does not expose streaming bodies, CONNECT tunneling, gRPC,
-HTTP/2 WebSocket, server push, or graceful GOAWAY orchestration. Review deployment limits and run the live integration
-script against the same PHP ABI and nghttp2 version used in production.
+The legacy `receive()`/`submitResponse()` API remains buffered. The Server adapter also uses the native streaming APIs
+for bounded request and response bodies, flow-control credit, trailers, resets, and graceful GOAWAY. The gRPC server
+is implemented in PHP over this adapter; it supports identity-encoded protobuf payloads and does not provide a gRPC
+client, code generation, reflection, health checks, gRPC-Web, or gRPC over HTTP/3. Review deployment limits and run the
+live integration script against the same PHP ABI and nghttp2 version used in production. See [gRPC scope](GRPC.md).

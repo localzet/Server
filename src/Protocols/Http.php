@@ -33,6 +33,8 @@ use localzet\Server\Connection\TcpConnection;
 use localzet\Server\Protocols\Http\Request;
 use localzet\Server\Protocols\Http\Response;
 use localzet\Server\Protocols\Http\Chunk;
+use localzet\Server\Protocols\Http\Http1BodyStream;
+use localzet\Server\Protocols\Http\Http1StreamRequest;
 
 /**
  * HTTP/1.0 + HTTP/1.1 protocol codec.
@@ -101,6 +103,10 @@ class Http implements ProtocolInterface
     {
         if (!$connection instanceof TcpConnection) {
             throw new \InvalidArgumentException('HTTP requires TcpConnection.');
+        }
+
+        if (isset($connection->context->http1StreamState)) {
+            return static::inputStreamBody($buffer, $connection);
         }
 
         if ($connection->transport === 'tcp'
@@ -174,17 +180,52 @@ class Http implements ProtocolInterface
 
         $transferEncoding = $headers['transfer-encoding'] ?? [];
         $contentLength = $headers['content-length'] ?? [];
-
         $expect = $headers['expect'] ?? [];
-        if ($expect) {
-            // Expect semantics were introduced for HTTP/1.1. Не пытаемся делать
-            // ambiguous downgrade behavior для HTTP/1.0 peers.
-            if ((int)$matches['minor'] !== 1
-                || count($expect) !== 1
-                || strtolower(trim($expect[0])) !== '100-continue') {
-                static::reject($connection, static::HTTP_417);
+        if ($expect && ((int)$matches['minor'] !== 1 || count($expect) !== 1
+            || strtolower(trim($expect[0])) !== '100-continue')) {
+            static::reject($connection, static::HTTP_417);
+            return 0;
+        }
+
+        if ($connection->server?->onHttpStreamRequest !== null) {
+            if ($headerLength > $connection->maxPackageSize) {
+                static::reject($connection, static::HTTP_413);
                 return 0;
             }
+            if ($transferEncoding && ($contentLength || count($transferEncoding) !== 1
+                || array_map('trim', explode(',', strtolower($transferEncoding[0]))) !== ['chunked'])) {
+                static::reject($connection, static::HTTP_400);
+                return 0;
+            }
+            $length = null;
+            if ($contentLength) {
+                if (count($contentLength) !== 1 || !ctype_digit($contentLength[0])) {
+                    static::reject($connection, static::HTTP_400);
+                    return 0;
+                }
+                $length = (int)$contentLength[0];
+                if ($length > $connection->maxPackageSize - $headerLength) {
+                    static::reject($connection, static::HTTP_413);
+                    return 0;
+                }
+            }
+            if ($expect && ($transferEncoding || ($length ?? 0) > 0)) {
+                static::sendContinueOnce($connection);
+            }
+            $connection->context->http1StreamState = [
+                'phase' => 'headers',
+                'mode' => $transferEncoding ? 'chunked' : 'length',
+                'remaining' => $length ?? 0,
+                'chunkMode' => 'size',
+                'chunkRemaining' => 0,
+                'wireBytes' => $headerLength,
+                'trailers' => [],
+                'trailerCount' => 0,
+                'trailerBytes' => 0,
+                'discard' => false,
+                'bodyDone' => false,
+            ];
+            return $headerLength;
         }
 
         // RFC 9112: request с TE и CL одновременно считается подозрительным и отклоняется.
@@ -230,6 +271,79 @@ class Http implements ProtocolInterface
             throw new \InvalidArgumentException('HTTP requires TcpConnection.');
         }
 
+        if (isset($connection->context->http1StreamState)) {
+            $state = &$connection->context->http1StreamState;
+            if (($state['phase'] ?? '') === 'headers') {
+                unset($connection->context->httpContinueSent);
+                $class = static::$requestClass;
+                /** @var Request $request */
+                $request = new $class($buffer);
+                $request->connection = $connection;
+                $tokens = array_filter(array_map('trim', explode(',', strtolower((string)$request->header('connection', '')))));
+                $version = $request->protocolVersion();
+                $connection->context->httpRequestVersion = $version;
+                $connection->context->httpShouldCloseAfterResponse = $version === '1.1'
+                    ? in_array('close', $tokens, true)
+                    : !in_array('keep-alive', $tokens, true);
+                $bodyStream = new Http1BodyStream(
+                    static function () use ($connection): void {
+                        if (($connection->context->http1StreamState['paused'] ?? false) === true) {
+                            $connection->context->http1StreamState['paused'] = false;
+                            $connection->resumeRecv();
+                        }
+                    },
+                    static function () use ($connection): void {
+                        $connection->context->http1StreamState['discard'] = true;
+                        if (($connection->context->http1StreamState['mode'] ?? '') === 'length'
+                            && ($connection->context->http1StreamState['remaining'] ?? 0) === 0) {
+                            $connection->context->http1StreamState['bodyDone'] = true;
+                        }
+                        if (($connection->context->http1StreamState['bodyDone'] ?? false) === true) {
+                            $connection->pauseRecv();
+                        } else {
+                            $connection->resumeRecv();
+                        }
+                    },
+                );
+                $state['phase'] = 'body';
+                $state['request'] = $request;
+                $state['bodyStream'] = $bodyStream;
+                $state['bodyDone'] = $state['mode'] === 'length' && $state['remaining'] === 0;
+                $state['paused'] = false;
+                $connection->context->http1ActiveStream = true;
+                if ($state['bodyDone']) {
+                    $bodyStream->finish();
+                    $connection->pauseRecv();
+                    $state['paused'] = true;
+                }
+                return new Http1StreamRequest($connection, $request, $bodyStream);
+            }
+
+            if (($state['phase'] ?? '') === 'body') {
+                if (($state['deliver'] ?? false) === true && !($state['discard'] ?? false)) {
+                    $state['bodyStream']->append($buffer);
+                }
+                if (($state['bodyDone'] ?? false) === true) {
+                    $bodyStream = $state['bodyStream'];
+                    $trailers = $state['trailers'] ?? [];
+                    unset($state['deliver']);
+                    $connection->pauseRecv();
+                    $state['paused'] = true;
+                    $bodyStream->finish($trailers);
+                    if (!isset($connection->context->http1StreamState)) {
+                        return null;
+                    }
+                    if (($state['responseDone'] ?? false) === true) {
+                        unset($connection->context->http1StreamState, $connection->context->http1ActiveStream);
+                        unset($connection->context->httpRequestVersion, $connection->context->httpShouldCloseAfterResponse);
+                        $connection->resumeRecv();
+                        return null;
+                    }
+                }
+                return null;
+            }
+        }
+
         unset($connection->context->httpContinueSent);
         $trailers = [];
         if (($connection->context->httpChunked ?? false) === true) {
@@ -260,6 +374,197 @@ class Http implements ProtocolInterface
             : !in_array('keep-alive', $connectionTokens, true);
 
         return $request;
+    }
+
+    /** Completes the HTTP/1 streaming request/response pair and resumes pipelining. */
+    public static function streamResponseFinished(TcpConnection $connection, bool $closeAfterResponse = false): void
+    {
+        if (!isset($connection->context->http1StreamState)) {
+            return;
+        }
+        if ($closeAfterResponse) {
+            return;
+        }
+        if (($connection->context->http1StreamState['bodyDone'] ?? false) !== true) {
+            $connection->context->http1StreamState['discard'] = true;
+            $connection->context->http1StreamState['responseDone'] = true;
+            $connection->context->http1StreamState['bodyStream']->cancel();
+            if (($connection->context->http1StreamState['mode'] ?? '') === 'length'
+                && ($connection->context->http1StreamState['remaining'] ?? 0) === 0) {
+                $connection->context->http1StreamState['bodyDone'] = true;
+            }
+            if (($connection->context->http1StreamState['bodyDone'] ?? false) !== true) {
+                return;
+            }
+        }
+        unset($connection->context->http1StreamState, $connection->context->http1ActiveStream);
+        unset($connection->context->httpRequestVersion, $connection->context->httpShouldCloseAfterResponse);
+        $connection->resumeRecv();
+    }
+
+    public static function onClose(TcpConnection $connection): void
+    {
+        $state = $connection->context->http1StreamState ?? null;
+        if (!is_array($state)) {
+            return;
+        }
+        if (($state['response'] ?? null) instanceof \localzet\Server\Protocols\HttpResponseStreamInterface
+            && !$state['response']->isComplete()) {
+            $state['response']->cancel();
+        }
+        if (($state['bodyStream'] ?? null) instanceof Http1BodyStream
+            && !$state['bodyStream']->isComplete()) {
+            $state['bodyStream']->fail(new \RuntimeException('HTTP connection closed before request body completed.'));
+        }
+        unset($connection->context->http1StreamState, $connection->context->http1ActiveStream);
+    }
+
+    private static function inputStreamBody(string $buffer, TcpConnection $connection): int
+    {
+        $state = &$connection->context->http1StreamState;
+        if (($state['phase'] ?? '') !== 'body') {
+            return 0;
+        }
+        if (($state['bodyDone'] ?? false) === true) {
+            $connection->pauseRecv();
+            $state['paused'] = true;
+            return 0;
+        }
+        $discard = ($state['discard'] ?? false) === true;
+        if ($state['mode'] === 'length') {
+            $remaining = (int)$state['remaining'];
+            if ($remaining === 0) {
+                $state['bodyDone'] = true;
+                $state['deliver'] = false;
+                return 0;
+            }
+            $available = $discard ? strlen($buffer) : $state['bodyStream']->getAvailableBytes();
+            if ($available === 0) {
+                $connection->pauseRecv();
+                $state['paused'] = true;
+                return 0;
+            }
+            $take = min($remaining, $available, 65_536, strlen($buffer));
+            $state['remaining'] -= $take;
+            $state['deliver'] = !$discard;
+            if ($state['remaining'] === 0) {
+                $state['bodyDone'] = true;
+            }
+            return $take;
+        }
+
+        $mode = $state['chunkMode'];
+        $maxTotal = $connection->maxPackageSize;
+        if ($state['wireBytes'] >= $maxTotal) {
+            static::rejectStreamBody($connection, static::HTTP_413);
+            return 0;
+        }
+        if ($mode === 'size' || $mode === 'trailers') {
+            $end = strpos($buffer, "\r\n");
+            if ($end === false) {
+                if (strlen($buffer) + $state['wireBytes'] >= $maxTotal) {
+                    static::rejectStreamBody($connection, static::HTTP_413);
+                }
+                return 0;
+            }
+            $line = substr($buffer, 0, $end);
+            $frame = $end + 2;
+            $state['wireBytes'] += $frame;
+            $state['deliver'] = false;
+            if ($mode === 'size') {
+                $semi = strpos($line, ';');
+                $hex = $semi === false ? $line : substr($line, 0, $semi);
+                if ($hex === '' || strlen($hex) > 16 || !ctype_xdigit($hex)) {
+                    static::rejectStreamBody($connection, static::HTTP_400);
+                    return 0;
+                }
+                $size = hexdec($hex);
+                if (!is_int($size) || $size > $maxTotal - $state['wireBytes']) {
+                    static::rejectStreamBody($connection, static::HTTP_413);
+                    return 0;
+                }
+                if ($size === 0) {
+                    $state['chunkMode'] = 'trailers';
+                    $state['trailers'] = [];
+                    $state['trailerCount'] = 0;
+                    $state['trailerBytes'] = 0;
+                } else {
+                    $state['chunkRemaining'] = $size;
+                    $state['chunkMode'] = 'data';
+                }
+                return $frame;
+            }
+            if ($line === '') {
+                $state['bodyDone'] = true;
+                $state['chunkMode'] = 'done';
+                return $frame;
+            }
+            $state['trailerCount']++;
+            $state['trailerBytes'] += $frame;
+            if ($state['trailerCount'] > static::$maxHeaderCount || $state['trailerBytes'] > static::$maxHeaderLength
+                || !preg_match("/^[!#$%&'*+.^_`|~0-9A-Za-z-]+:[^\\r\\n]*$/D", $line)) {
+                static::rejectStreamBody($connection, static::HTTP_400);
+                return 0;
+            }
+            [$name, $value] = explode(':', $line, 2);
+            if (!static::validFieldValue($value)) {
+                static::rejectStreamBody($connection, static::HTTP_400);
+                return 0;
+            }
+            $lower = strtolower($name);
+            if (static::forbiddenTrailerField($lower)) {
+                static::rejectStreamBody($connection, static::HTTP_400);
+                return 0;
+            }
+            $state['trailers'][$lower] = isset($state['trailers'][$lower])
+                ? $state['trailers'][$lower] . ', ' . trim($value)
+                : trim($value);
+            return $frame;
+        }
+        if ($mode === 'data') {
+            $room = $discard ? strlen($buffer) : $state['bodyStream']->getAvailableBytes();
+            if ($room === 0) {
+                $connection->pauseRecv();
+                $state['paused'] = true;
+                return 0;
+            }
+            $take = min((int)$state['chunkRemaining'], $room, 65_536, strlen($buffer));
+            $state['chunkRemaining'] -= $take;
+            $state['wireBytes'] += $take;
+            $state['deliver'] = !$discard;
+            if ($state['chunkRemaining'] === 0) {
+                $state['chunkMode'] = 'data-crlf';
+            }
+            return $take;
+        }
+        if ($mode === 'data-crlf') {
+            if (strlen($buffer) < 2) {
+                return 0;
+            }
+            if (substr($buffer, 0, 2) !== "\r\n") {
+                static::rejectStreamBody($connection, static::HTTP_400);
+                return 0;
+            }
+            $state['wireBytes'] += 2;
+            $state['chunkMode'] = 'size';
+            $state['deliver'] = false;
+            return 2;
+        }
+        return 0;
+    }
+
+    private static function rejectStreamBody(TcpConnection $connection, string $badRequest): void
+    {
+        $response = $connection->context->http1StreamState['response'] ?? null;
+        if ($response instanceof \localzet\Server\Protocols\HttpResponseStreamInterface) {
+            if (!$response->isComplete()) {
+                $response->cancel();
+            } else {
+                $connection->destroy();
+            }
+            return;
+        }
+        static::reject($connection, $badRequest);
     }
 
     public static function encode(mixed $data, ConnectionInterface $connection): string
@@ -388,7 +693,7 @@ class Http implements ProtocolInterface
                 return null;
             }
             $value = trim($parts[1], " \t");
-            if (str_contains($value, "\0")) {
+            if (!static::validFieldValue($value)) {
                 return null;
             }
             $headers[strtolower($name)][] = $value;
@@ -579,7 +884,11 @@ class Http implements ProtocolInterface
             return false;
         }
 
-        [$trailerName] = explode(':', $trailerLine, 2);
+        [$trailerName, $trailerValue] = explode(':', $trailerLine, 2);
+        if (!static::validFieldValue($trailerValue)) {
+            static::reject($connection, static::HTTP_400);
+            return false;
+        }
         if (static::forbiddenTrailerField(strtolower($trailerName))) {
             static::reject($connection, static::HTTP_400);
             return false;
@@ -605,6 +914,12 @@ class Http implements ProtocolInterface
             'te',
             'expect',
         ], true);
+    }
+
+    /** Field values permit HTAB, visible ASCII and obs-text, but no other CTLs. */
+    protected static function validFieldValue(string $value): bool
+    {
+        return preg_match('/^[\x09\x20-\x7e\x80-\xff]*$/D', $value) === 1;
     }
 
     /** @return array{0:string,1:array<string,string>} */
@@ -638,7 +953,11 @@ class Http implements ProtocolInterface
             if ($size === 0) {
                 while (($trailerEnd = strpos($buffer, "\r\n", $pos)) !== false && $trailerEnd !== $pos) {
                     $line = substr($buffer, $pos, $trailerEnd - $pos);
-                    [$name, $value] = explode(':', $line, 2);
+                    $parts = explode(':', $line, 2);
+                    if (count($parts) !== 2 || !static::validFieldValue($parts[1])) {
+                        throw new \RuntimeException('Chunked request has an invalid trailer field value.');
+                    }
+                    [$name, $value] = $parts;
                     $trailers[strtolower($name)] = trim($value, " \t");
                     $pos = $trailerEnd + 2;
                 }
