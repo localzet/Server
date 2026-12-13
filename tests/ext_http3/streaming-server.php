@@ -47,6 +47,33 @@ $server->onHttpStreamRequest = static function (HttpStreamRequestInterface $requ
         return;
     }
 
+    if ($path === '/body-limit') {
+        file_put_contents($key, "body-limit-started\n", FILE_APPEND | LOCK_EX);
+        $consumed = 0;
+        $recordedRead = false;
+        $read = static function () use ($body, $key, &$consumed, &$recordedRead): void {
+            while (true) {
+                $chunk = $body->read(4096);
+                if ($chunk === '') {
+                    return;
+                }
+                if ($chunk === null) {
+                    $state = $body->isCancelled() ? 'cancelled' : 'finished';
+                    file_put_contents($key, "body-limit:$state:$consumed\n", FILE_APPEND | LOCK_EX);
+                    $body->onReadable(null);
+                    return;
+                }
+                $consumed += strlen($chunk);
+                if (!$recordedRead) {
+                    file_put_contents($key, "body-limit-reading\n", FILE_APPEND | LOCK_EX);
+                    $recordedRead = true;
+                }
+            }
+        };
+        $body->onReadable($read);
+        return;
+    }
+
     if ($path === '/drain') {
         file_put_contents($key, "drain\n", FILE_APPEND | LOCK_EX);
         Timer::delay(0.7, static function () use ($request): void {

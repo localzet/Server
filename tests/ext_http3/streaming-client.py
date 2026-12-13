@@ -9,7 +9,7 @@ from aioquic.asyncio.client import connect
 from aioquic.asyncio.protocol import QuicConnectionProtocol
 from aioquic.h3.connection import H3_ALPN, H3Connection
 from aioquic.quic.configuration import QuicConfiguration
-from aioquic.quic.events import ProtocolNegotiated, StreamDataReceived, StreamReset, StopSendingReceived
+from aioquic.quic.events import ConnectionTerminated, ProtocolNegotiated, StreamDataReceived, StreamReset, StopSendingReceived
 
 
 class Client(QuicConnectionProtocol):
@@ -21,11 +21,14 @@ class Client(QuicConnectionProtocol):
         self.body = {}
         self.goaways = []
         self.resets = set()
+        self.terminated = None
         self.stop_sending = []
         self.control_buffer = bytearray()
         self.control_stream_type_seen = False
 
     def quic_event_received(self, event):
+        if isinstance(event, ConnectionTerminated):
+            self.terminated = event
         if isinstance(event, ProtocolNegotiated) and event.alpn_protocol == "h3":
             self.http = H3Connection(self._quic)
         if isinstance(event, StopSendingReceived):
@@ -117,9 +120,53 @@ def client_configuration():
     return config
 
 
+def read_markers(path):
+    try:
+        with open(path, "rb") as marker_file:
+            return marker_file.read()
+    except FileNotFoundError:
+        return b""
+
+
 async def run(host, port, marker):
     payload = (b"upload-data-0123456789" * 30_000)[:700_000]
     expected = __import__("hashlib").sha256(payload).hexdigest().encode()
+
+    async with connect(host, port, configuration=client_configuration(), create_protocol=Client) as client:
+        await client.wait_connected()
+        stream = client.request("/body-limit", end_stream=False)
+        for _ in range(250):
+            if b"body-limit-started\n" in read_markers(marker):
+                break
+            await asyncio.sleep(0.02)
+        assert b"body-limit-started\n" in read_markers(marker), "server did not dispatch the body-limit request"
+        first = b"a" * (768 * 1024)
+        overflow = b"b" * (512 * 1024)
+        client.http.send_data(stream, first, end_stream=False)
+        client.transmit()
+        for _ in range(250):
+            if b"body-limit-reading\n" in read_markers(marker):
+                break
+            await asyncio.sleep(0.02)
+        assert b"body-limit-reading\n" in read_markers(marker), "application did not consume the request before it exceeded the body limit"
+
+        client.http.send_data(stream, overflow, end_stream=True)
+        client.transmit()
+        for _ in range(250):
+            if stream in client.resets or client.terminated is not None:
+                break
+            await asyncio.sleep(0.02)
+        assert stream in client.resets or client.terminated is not None, "HTTP/3 accepted a request larger than max_body_bytes while the application was reading it"
+        for _ in range(100):
+            if b"body-limit:cancelled:" in read_markers(marker):
+                break
+            await asyncio.sleep(0.02)
+        markers = read_markers(marker).splitlines()
+        consumed = next((int(line.rsplit(b":", 1)[1]) for line in markers
+                         if line.startswith(b"body-limit:cancelled:")), None)
+        assert consumed is not None and 0 < consumed <= 1024 * 1024, f"unexpected consumed body size at rejection: {consumed}"
+        assert not client.responses[stream].done(), "oversized request unexpectedly received a successful response"
+        print("HTTP3_STREAMING_REQUEST_BODY_LIMIT=ok")
 
     async with connect(host, port, configuration=client_configuration(), create_protocol=Client) as client:
         await client.wait_connected()
