@@ -2,25 +2,20 @@
 
 [Русская документация](README.ru.md)
 
-High-performance event-driven server runtime for PHP with TCP, UDP, HTTP/1.1, WebSocket, timers, long-lived connections
-and multi-process workers.
+Event-driven PHP server runtime for long-lived TCP, UDP, WebSocket and HTTP services. It combines HTTP/1.1, HTTP/2 and HTTP/3 on the same HTTPS address, with plain HTTP available for internal backends.
 
-Version 7.3.0 introduced the opt-in `h2://` TLS listener backed by the optional native nghttp2 extension.
-See [GitHub Releases](https://github.com/localzet/Server/releases) for published versions. The incremental HTTP parser bounds
-memory use, and multipart requests are limited to 1,024 parts. Packages from version 4.x have a different public API;
-see the [compatibility guide](https://server.localzet.com/current/compatibility) for the changes and migration notes.
+## What it provides
 
-Since version 7.4.0, Localzet Server can serve HTTP/1.1, HTTP/2, and HTTP/3 from one `https://` listener. With the optional
-`localzet_http2` and `localzet_http3` native extensions installed, TLS negotiates HTTP/2 or HTTP/1.1 and QUIC serves
-HTTP/3 on UDP at the same port; responses advertise HTTP/3 with `Alt-Svc`. `http://` remains available without TLS
-for private backends such as Traefik, serving HTTP/1.1 and optionally h2c prior knowledge when `localzet_http2` is
-loaded. HTTP/3 is available only through HTTPS/QUIC. The unified listener is available in the published 7.4.0 release,
-not the 7.3.0 package. See the [protocol guide](https://server.localzet.com/current/protocols) for setup and boundaries.
+- One `https://` listener for HTTP/1.1 and HTTP/2 over TCP and HTTP/3 over QUIC/UDP. HTTP/2 and HTTP/3 are optional native extensions; clients negotiate the best transport they support. HTTP/3 discovery uses `Alt-Svc` when the listener's TLS policy supports QUIC.
+- Plain `http://` without TLS, including HTTP/1.1 and optional h2c prior knowledge. A reverse proxy such as Traefik is optional; it can forward cleartext HTTP to a private backend listener.
+- An opt-in non-blocking request/response body streaming API with bounded queues, backpressure, trailers and cancellation across HTTP/1.1, HTTP/2 and HTTP/3. Existing complete-body callbacks remain available.
+- Graceful HTTP/2 and HTTP/3 connection draining, plus TCP, UDP, timers, multi-process workers, lifecycle hooks and runtime controls.
+- A gRPC server for unary, client-streaming, server-streaming and bidirectional streaming RPCs over HTTP/2. It passes serialized protobuf bytes to application handlers and does not generate service code.
+- Raw QUIC and asynchronous HTTP/3 client APIs, documented separately from the HTTP server listener.
 
-The 7.4 line also provides experimental raw QUIC v1 listeners and asynchronous clients with explicit ALPN,
-stream I/O, opt-in DATAGRAM, path diagnostics and Linux-specific multi-worker UDP routing. Raw QUIC is separate
-from HTTP/3; its capabilities and limitations are documented in [the native extension guide](ext/http3/README.md).
-See the [changelog](CHANGELOG.md) for the release scope.
+HTTP/3 requires TLS 1.3 and a compatible QUIC TLS policy. Native protocol extensions must be built for the PHP ABI in use. The core runtime has no mandatory third-party PHP package dependency.
+
+See the [protocol guide](https://server.localzet.com/current/protocols), [installation guide](https://server.localzet.com/current/installation), [gRPC guide](ext/http2/GRPC.md), and native [HTTP/2](ext/http2/README.md) and [HTTP/3/QUIC](ext/http3/README.md) notes. The [changelog](CHANGELOG.md) describes the current release contents.
 
 ## Requirements
 
@@ -41,15 +36,18 @@ Revolt.
 composer require localzet/server
 ```
 
-For development of this branch:
+For local development and release validation:
 
 ```bash
 composer install
 composer check
+composer test:all
 composer test:integration
 composer release:audit
 composer analyze
 composer benchmark -- --smoke
+sh tests/ext_http2/build-and-test.sh
+sh tests/ext_http3/build-and-test.sh
 ```
 
 `composer analyze` performs basic PHPStan level-0 analysis of the core. Optional Swow and MongoDB adapters are excluded
@@ -64,38 +62,17 @@ script-based PHP smoke/integration tests; PHPUnit is not installed because the c
 
 ## Support and operations
 
-- The declared runtime floor is PHP 8.1. CI exercises PHP 8.1–8.5 on Linux; Windows is documented for single-process
-  use, but is not part of this CI matrix. Optional extension/backend combinations require separate validation.
-- On Unix, multi-process supervision depends on `pcntl` and `posix`. Hot upgrade requires PHP 8.4+ with `ext-sockets`
-  close-on-exec socket flags and descriptor passing support. PHP 8.1–8.3 can run the server without hot upgrade;
-  check `php server.php capabilities --json` on the target host before relying on it.
-- Keep HTTP header/frame/connection limits and timeouts appropriate to the deployment. Configure trusted proxies
-  explicitly before consuming forwarded client-IP headers. For a private Traefik backend, use `http://` without TLS;
-  for direct client traffic, configure the HTTPS listener and allow both TCP and UDP on its port for HTTP/3. Use
-  graceful `SIGTERM` shutdown in orchestrators.
-- For mutual TLS, set `LOCALZET_SSL_VERIFY_PEER=true` and point `LOCALZET_SSL_CAFILE` at the CA that issued client
-  certificates. The listener also needs its server certificate and private key; keep the key readable only by the
-  service account. Client-certificate validation gates the TLS connection and does not replace application-level
-  identity mapping or authorization. The built-in HTTP and WebSocket codecs close a TLS connection when ALPN selects a
-  protocol other than `http/1.1`; they never parse another protocol as HTTP/1.x.
-- Optional HTTP/2 is negotiated on the unified `https://` listener when the native nghttp2 extension is installed.
-  Plain `http://` can also accept h2c prior knowledge. The source branch adds `Server::$onHttpRequest`, a shared
-  complete-request callback for HTTP/1.1, HTTP/2 and HTTP/3; it receives an `HttpRequestInterface` and its connection,
-  and exposes common request metadata and `respond()`. Existing `onMessage` callbacks remain available when the new callback is unset. Request bodies are
-  still buffered, so this API does not provide streaming.
-  Build and test with `sh tests/ext_http2/build-and-test.sh`; see [HTTP/2 extension setup](ext/http2/README.md).
-- Optional HTTP/3 uses QUIC on the same port as the HTTPS TCP listener and is discovered through `Alt-Svc`. One
-  worker owns QUIC connection state while the configured workers continue handling TCP-based HTTP. Server request and
-  response bodies remain buffered. The 7.5 release adds an experimental asynchronous HTTP/3 client with
-  incremental upload/download, cancellation, GOAWAY and a bounded single-origin pool, plus opt-in same-family path
-  migration on concrete listener addresses. 0-RTT, gRPC, WebTransport, and WebSocket over HTTP/3 remain unsupported. Build and test
-  with `sh tests/ext_http3/build-and-test.sh`; see [HTTP/3 extension setup](ext/http3/README.md).
-  HTTP/3 is enabled automatically only when the native endpoint supports the listener's TLS policy. Listeners requiring
-  client certificates or unsupported TLS options continue to serve TCP HTTPS without a QUIC socket or automatic `Alt-Svc`.
-- The gateway is an HTTP/1.x and raw TCP proxy, not a general-purpose API gateway. Route only to trusted upstreams,
-  review forwarded-header policy, and size connection/time limits for expected traffic.
-- Pin and test the exact package version used by applications. Do not assume code written for version 4.x works with
-  version 7.x; the [compatibility guide](https://server.localzet.com/current/compatibility) describes the differences.
+- PHP 8.1+ is required. Linux CI covers PHP 8.1–8.5; Windows supports single-process operation and is outside that CI matrix. Optional extension and event-loop combinations require validation on the target environment.
+- Unix multi-process supervision uses `pcntl` and `posix`. Hot upgrade requires PHP 8.4+, `ext-sockets`, close-on-exec socket flags and descriptor passing; check `php server.php capabilities --json` before relying on it.
+- Tune header, frame, connection and stream queue limits for the application. Configure trusted proxies explicitly before using forwarded client-IP headers. For a private Traefik backend, use `http://`; for direct HTTPS/HTTP/3, allow TCP and UDP on the listener port. Send `SIGTERM` for graceful shutdown.
+- Mutual TLS uses PHP's TLS stream context. Set `LOCALZET_SSL_VERIFY_PEER=true` and `LOCALZET_SSL_CAFILE` to require client certificates. Certificate validation does not replace mapping a certificate identity to an application account or authorizing its actions.
+- HTTP/2 needs nghttp2 1.41+ and HTTP/3 needs ngtcp2 1.11+, nghttp3 1.8+ and GnuTLS 3.8+. HTTP/3 listener support is disabled when its QUIC endpoint cannot honor the configured TLS policy; HTTPS over TCP remains available.
+- The built-in gateway handles HTTP/1.x and raw TCP proxying. It is not a general-purpose API gateway. Route only to trusted upstreams and set connection and time limits.
+- Worker state is process-local unless the application uses shared storage or IPC. A worker crash cannot restore in-memory connection state; graceful drain is bounded by the configured shutdown timeout.
+
+The `onHttpStreamRequest` callback receives a request after headers are parsed. `read($maxBytes)` returns available bytes, an empty string when data is not available yet, and `null` at EOF. `write($bytes)` reports how many bytes the transport accepted; when it returns zero, wait for `onWritable()` and retry the remaining data. HTTP/2 and HTTP/3 return receive credit as the application consumes body bytes. HTTP/1 pauses socket reads when its bounded body queue fills.
+
+For HTTP/2 gRPC, `localzet\Server\Protocols\Grpc\Server` supports all four RPC shapes with identity message encoding and serialized protobuf payloads. Application code supplies authentication, authorization, protobuf serialization and handler policy. See [gRPC scope and examples](ext/http2/GRPC.md).
 
 ## Development setup
 
@@ -110,8 +87,7 @@ For security reports, follow the [security policy](.github/SECURITY.md). Do not 
 
 Run the repeatable parser microbenchmark with `composer benchmark`. It prints JSON including PHP version, OS,
 architecture, warm-up, iteration count, elapsed time, throughput and peak memory. For a quick harness check use
-`composer benchmark -- --smoke`; smoke numbers are not performance results. Use the same host, PHP build, extensions,
-and configuration when comparing revisions. This microbenchmark measures HTTP request parsing only; it does not
+`composer benchmark -- --smoke`; smoke numbers are not performance results. Keep the host, PHP build, extensions, and configuration fixed for repeatable measurements. This microbenchmark measures HTTP request parsing only; it does not
 represent end-to-end throughput, latency under load, or multi-worker capacity.
 
 ## HTTP example
@@ -193,22 +169,53 @@ Use the same entry file to control the master process:
 ```bash
 php server.php start
 php server.php start -d
+php server.php start --daemon
 php server.php status
 php server.php status --json
 php server.php connections
 php server.php connections --json
 php server.php reload
 php server.php reload -g
+php server.php reload --graceful
 php server.php upgrade
 php server.php capabilities
 php server.php capabilities --json
 php server.php restart
 php server.php restart -g
+php server.php restart --graceful
 php server.php stop
 php server.php stop -g
+php server.php stop --graceful
 php server.php version
 php server.php help
 ```
+
+The short flags `-d` and `-g` are also available as `--daemon` and `--graceful`.
+To open the interactive status dashboard, install the optional `localzet/console` package (PHP 8.4.1+) and add this
+dispatch to the same entrypoint, after configuring the servers and before `Server::runAll()`:
+
+```php
+$arguments = $_SERVER['argv'] ?? ($argv ?? []);
+$watchStatus = ($arguments[1] ?? null) === 'status'
+    && (in_array('--watch', $arguments, true) || in_array('--live', $arguments, true));
+
+if ($watchStatus) {
+    if (!class_exists(\localzet\Console::class)) {
+        fwrite(STDERR, "Install localzet/console on PHP 8.4.1+ to use status --watch.\n");
+        exit(2);
+    }
+
+    $console = new \localzet\Console(['name' => 'Localzet Server'], false);
+    $console->add(new \localzet\Console\Commands\StatusCommand());
+    exit($console->run());
+}
+
+Server::runAll();
+```
+
+The Console dashboard is opt-in through `status --watch` (`status --live` remains compatible); all other commands and
+the regular `status` output stay with the Server CLI. Use the same entrypoint that started the master so the dashboard
+reads the correct runtime snapshot. Monitoring with `status --json` does not require Console.
 
 `reload` performs a rolling worker replacement: one worker is replaced and restored before the next one is touched.
 `reload -g` drains connections through the graceful path. Because reload forks from the already loaded master image,

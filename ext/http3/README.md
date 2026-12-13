@@ -73,6 +73,8 @@ All limits are finite and can be overridden using positive integer options (exce
 | `idle_timeout_ms` | 30,000 | 24 hours |
 | `max_output_bytes` | 1 MiB | 1 MiB aggregate pending endpoint output |
 
+For streamed request bodies, `max_body_bytes` limits the cumulative bytes received for that request, even as the application consumes chunks. The receive queue remains separately bounded by `max_buffer_bytes` and transport flow control. Streamed response bodies have the same cumulative per-response limit.
+
 The QUIC library enforces packet anti-amplification before address validation. If ngtcp2 requests address validation, the endpoint sends a stateless Retry with a token bound to the peer address and valid for 10 minutes. A fresh random endpoint secret signs these tokens and is cleared when the endpoint is destroyed. Incoming packets are associated with a connection by destination Connection ID and peer address. Half-open and total connection counts cap endpoint state. HTTP/3 QPACK dynamic table capacity and blocked streams are set to zero. Invalid or oversized protocol input is rejected without letting a parse error escape as a PHP exception from the native callback.
 
 ## Supported scope and limits
@@ -80,8 +82,8 @@ The QUIC library enforces packet anti-amplification before address validation. I
 - Graceful process shutdown stops new QUIC connections, sends HTTP/3 GOAWAY, and keeps the UDP socket active for accepted streams. Transport acknowledgments do not imply that the application has consumed the response; connections remain active until peer closure or the bounded shutdown deadline (`Server::$stopTimeout`). Rebuild the extension to enable this behavior.
 - One worker handles HTTP/3 on each `https://` listener because QUIC connection state belongs to one process. Other configured workers continue handling TCP-based HTTP on that listener.
 - TLS is restricted to TLS 1.3 with ALPN `h3`; session resumption and 0-RTT are not supported.
-- Request and response bodies are buffered. Streaming bodies are not implemented.
-- By default, unknown peer paths are dropped. Explicit same-IP rebinding or same-family migration is available in the 7.5 release; see the opt-in migration section below.
+- The direct native endpoint API buffers complete request bodies and response strings. The Server adapter also supports bounded HTTP request/response body streaming through `onHttpStreamRequest`; see the root protocol guide.
+- By default, unknown peer paths are dropped. Explicit same-IP rebinding or same-family migration is available as an opt-in; see the migration section below.
 - HTTP/3 does not provide 0-RTT, gRPC, WebTransport, or WebSocket-over-HTTP/3. HTTPS responses advertise `Alt-Svc` automatically when this extension is active, provided the listener has a compatible TLS policy.
 - Application callbacks receive `Http3Request`/`Http3Connection` for HTTP/3 and the existing HTTP/1.1 or HTTP/2 request types for TCP connections. The listener and port are shared, but response objects remain specific to the negotiated HTTP version.
 
@@ -214,7 +216,7 @@ On Linux `quic://[::]:4433` with `quic.udp_pktinfo=1` and `quic.udp_ipv6_scope=1
 
 `new QuicClient('[fe80::1%3]:4433', 'localhost', ['client_ipv6_scope' => 1, 'alpn' => 'my-protocol/1', 'ca_file' => $ca], $loop)` uses a numeric link-local destination and explicit scope with mandatory TLS DNS hostname/CA verification. Native `connectScopedUdpSocket($socket, $address)` connects a borrowed IPv6-only wildcard UDP descriptor, obtains the actual local tuple via getsockname and checks the same scope. PHP owns the resource and closes it on failure. No DNS lookup or interface-name parsing. Native client_ipv6_scope=1 requires scoped local/remote link-local addresses in the same zone and is incompatible with client_migration. Native UDP recv/send preserves scope; PMTU and ICMP queues remain optional. Tests cover a native PHP client with mandatory TLS verification, two concurrent streams on two link-local destinations via single/multiworker Server, hostname rejection, invalid configuration and connect failure cleanup. Scoped migration, choosing a different local IP within a zone, and cross-family migration remain separate steps.
 
-## Experimental native HTTP/3 client handshake (development after 7.4.0)
+## Experimental native HTTP/3 client handshake
 
 `new Http3Endpoint(['client' => 1, 'ca_file' => $ca])` selects the outgoing role. Without `ca_file` the system trust store is used. `connect($remoteAddress, $localAddress, $serverName)` starts QUIC v1 with mandatory certificate-chain and DNS-name verification and fixed ALPN `h3`. Drive UDP output, input and timers using the existing endpoint methods. A `connected` event means TLS was verified and the local HTTP/3 control and QPACK streams were initialized. The caller still owns the UDP socket and event loop. Buffered request/response exchange is described below. Server push, migration, client certificates and 0-RTT remain unsupported. `submitResponse()` is server-only. The independent aioquic integration test checks peer receipt of SETTINGS and rejects invalid TLS identity and trust.
 

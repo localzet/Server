@@ -27,7 +27,7 @@ final class Http3
 {
     private const MAX_OUTPUT_QUEUE_BYTES = 1024 * 1024;
 
-    /** @var array<int,array{endpoint:Http3Endpoint,socket:resource,local_address:string,connections:array<int,Http3Connection>,runtime:DatagramTransportRuntime}> */
+    /** @var array<int,array{endpoint:Http3Endpoint,socket:resource,local_address:string,connections:array<int,Http3Connection>,requests:array<string,Http3Request>,responses:array<string,Http3ResponseStream>,runtime:DatagramTransportRuntime}> */
     private static array $states = [];
 
     /**
@@ -161,6 +161,7 @@ final class Http3
             'max_buffer_bytes' => 8 * 1024 * 1024,
             'idle_timeout_ms' => $server->idleTimeout > 0 ? (int)($server->idleTimeout * 1000) : 30000,
             'max_output_bytes' => 1024 * 1024,
+            'streaming_requests' => $server->onHttpStreamRequest !== null ? 1 : 0,
         ];
         if (isset($sslOptions['passphrase']) && $sslOptions['passphrase'] !== '') {
             if (!is_string($sslOptions['passphrase'])) {
@@ -192,6 +193,8 @@ final class Http3
             'local_address' => $localAddress,
             // Сопоставление нативных идентификаторов с объектами только этого endpoint-а.
             'connections' => [],
+            'requests' => [],
+            'responses' => [],
             'runtime' => $runtime,
         ];
         try {
@@ -306,6 +309,95 @@ final class Http3
         );
         self::flushOutput($server);
         self::scheduleTimeout($server);
+    }
+
+    /** @internal Start one native HTTP/3 streaming response. */
+    public static function respondStream(Http3Connection $connection, int $streamId, int $status, array $headers): HttpResponseStreamInterface
+    {
+        $server = $connection->server;
+        $id = $server !== null ? spl_object_id($server) : 0;
+        if ($server === null || !isset(self::$states[$id])) {
+            throw new RuntimeException('The HTTP/3 endpoint is closed.');
+        }
+        $key = $connection->getNativeConnectionId() . ':' . $streamId;
+        if (isset(self::$states[$id]['responses'][$key])) {
+            throw new RuntimeException('A streaming response already exists.');
+        }
+        $stoppedRequestBody = self::$states[$id]['endpoint']->submitResponse(
+            $connection->getNativeConnectionId(),
+            $streamId,
+            $status,
+            $headers,
+            '',
+            true,
+        ) === true;
+        if ($stoppedRequestBody) {
+            (self::$states[$id]['requests'][$key] ?? null)?->getBodyStream()->cancel();
+        }
+        $stream = new Http3ResponseStream(
+            fn (string $data): int => self::writeResponseBody($server, $connection->getNativeConnectionId(), $streamId, $data),
+            fn (array $trailers): bool => self::finishResponse($server, $connection->getNativeConnectionId(), $streamId, $trailers),
+            static function () use ($server, $connection, $streamId): void {
+                self::cancelResponse($server, $connection->getNativeConnectionId(), $streamId);
+            },
+        );
+        self::$states[$id]['responses'][$key] = $stream;
+        self::flushOutput($server);
+        self::scheduleTimeout($server);
+        return $stream;
+    }
+
+    private static function consumeRequestBody(Server $server, int $connectionId, int $streamId, int $bytes): void
+    {
+        $id = spl_object_id($server);
+        if (!isset(self::$states[$id])) {
+            return;
+        }
+        $state = &self::$states[$id];
+        try {
+            $state['endpoint']->consumeRequestBody($connectionId, $streamId, $bytes);
+            self::flushOutput($server);
+            self::scheduleTimeout($server);
+        } catch (Throwable $e) {
+            if (isset($state['connections'][$connectionId])
+                && !($e instanceof \LogicException && $e->getMessage() === 'HTTP/3 connection is unavailable.')) {
+                throw $e;
+            }
+        }
+    }
+
+    private static function writeResponseBody(Server $server, int $connectionId, int $streamId, string $data): int
+    {
+        $id = spl_object_id($server);
+        if (!isset(self::$states[$id])) {
+            return 0;
+        }
+        $accepted = self::$states[$id]['endpoint']->writeResponseBody($connectionId, $streamId, $data);
+        self::flushOutput($server);
+        self::scheduleTimeout($server);
+        return $accepted;
+    }
+
+    private static function finishResponse(Server $server, int $connectionId, int $streamId, array $trailers): bool
+    {
+        $id = spl_object_id($server);
+        if (!isset(self::$states[$id])) {
+            return false;
+        }
+        $finished = self::$states[$id]['endpoint']->finishResponse($connectionId, $streamId, $trailers);
+        self::flushOutput($server);
+        self::scheduleTimeout($server);
+        return $finished;
+    }
+
+    private static function cancelResponse(Server $server, int $connectionId, int $streamId): void
+    {
+        $id = spl_object_id($server);
+        if (!isset(self::$states[$id])) {
+            return;
+        }
+        self::$states[$id]['endpoint']->cancelResponse($connectionId, $streamId);
+        self::flushOutput($server);
     }
 
     /**
@@ -424,6 +516,15 @@ final class Http3
             if ($type === 'closed') {
                 $connection = $state['connections'][$connectionId] ?? null;
                 unset($state['connections'][$connectionId]);
+                foreach ($state['requests'] as $key => $request) {
+                    if (str_starts_with($key, $connectionId . ':')) {
+                        if ($request->getBodyStream() instanceof Http3BodyStream) {
+                            $request->getBodyStream()->nativeClosed();
+                        }
+                        ($state['responses'][$key] ?? null)?->nativeClosed();
+                        unset($state['requests'][$key], $state['responses'][$key]);
+                    }
+                }
                 if ($connection instanceof Http3Connection) {
                     $connection->nativeClosed();
                 }
@@ -447,7 +548,7 @@ final class Http3
                 continue;
             }
 
-            if ($type !== 'request') {
+            if (!in_array($type, ['request', 'request_headers', 'request_data', 'request_end', 'request_reset', 'request_closed', 'response_writable'], true)) {
                 continue;
             }
 
@@ -456,6 +557,68 @@ final class Http3
             $connection = $state['connections'][$connectionId] ?? null;
             if ($connection === null) {
                 continue;
+            }
+            $streamId = (int)($event['stream_id'] ?? 0);
+            $streamKey = $connectionId . ':' . $streamId;
+            if ($type === 'request_headers') {
+                if ($server->onHttpStreamRequest === null) {
+                    continue;
+                }
+                $bodyStream = Http3Request::createBodyStream(static function (int $bytes) use ($server, $connectionId, $streamId): void {
+                    self::consumeRequestBody($server, $connectionId, $streamId, $bytes);
+                });
+                $request = new Http3Request(
+                    $connection,
+                    $streamId,
+                    (string)($event['method'] ?? ''),
+                    (string)($event['scheme'] ?? 'https'),
+                    (string)($event['authority'] ?? ''),
+                    (string)($event['path'] ?? ''),
+                    (array)($event['headers'] ?? []),
+                    [],
+                    '',
+                    $bodyStream,
+                );
+                $state['requests'][$streamKey] = $request;
+                ConnectionInterface::$statistics['total_request']++;
+                $server->dispatchMessage($connection, $request);
+                continue;
+            }
+            if ($type === 'request_data') {
+                ($state['requests'][$streamKey] ?? null)?->getBodyStream()->append((string)($event['data'] ?? ''));
+                continue;
+            }
+            if ($type === 'request_end') {
+                if (isset($state['requests'][$streamKey])) {
+                    $state['requests'][$streamKey]->nativeTrailers((array)($event['trailers'] ?? []));
+                    $state['requests'][$streamKey]->getBodyStream()->finish();
+                }
+                continue;
+            }
+            if ($type === 'request_reset') {
+                $request = $state['requests'][$streamKey] ?? null;
+                if ($request !== null) {
+                    $request->getBodyStream()->cancel();
+                }
+                ($state['responses'][$streamKey] ?? null)?->cancel();
+                unset($state['requests'][$streamKey], $state['responses'][$streamKey]);
+                continue;
+            }
+            if ($type === 'request_closed') {
+                $request = $state['requests'][$streamKey] ?? null;
+                if ($request !== null) {
+                    $request->getBodyStream()->cancel();
+                }
+                ($state['responses'][$streamKey] ?? null)?->nativeClosed();
+                unset($state['requests'][$streamKey], $state['responses'][$streamKey]);
+                continue;
+            }
+            if ($type === 'response_writable') {
+                ($state['responses'][$streamKey] ?? null)?->nativeWritable();
+                continue;
+            }
+            if ($type === 'request') {
+                // Legacy buffered dispatch remains available when streaming is not enabled.
             }
             ConnectionInterface::$statistics['total_request']++;
             $server->dispatchMessage($connection, new Http3Request(

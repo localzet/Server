@@ -150,6 +150,61 @@ function connectionPair(): array
     return $pair;
 }
 
+$serverReflection = new ReflectionClass(Server::class);
+$serverRegistry = new ReflectionProperty(Server::class, 'servers');
+$registeredServers = $serverRegistry->getValue();
+$makeStartInfoServer = static function (string $name, string $address, int $count) use ($serverReflection): Server {
+    $server = new Server();
+    $server->name = $name;
+    $server->count = $count;
+    $serverReflection->getProperty('socketName')->setValue($server, $address);
+    return $server;
+};
+$startInfoServers = [
+    $makeStartInfoServer('api', 'http://0.0.0.0:8080', 4),
+    $makeStartInfoServer('metrics', 'http://127.0.0.1:9090', 1),
+];
+$serverRegistry->setValue(null, $registeredServers);
+$startInfo = (new ReflectionMethod(Server::class, 'formatStartInfo'))->invoke(null, [
+    ...$startInfoServers,
+]);
+ok(
+    str_contains($startInfo, 'Localzet Server')
+    && str_contains($startInfo, Server::VERSION)
+    && str_contains($startInfo, 'PHP version:')
+    && str_contains($startInfo, 'Event-loop:')
+    && str_contains($startInfo, 'PROTO')
+    && str_contains($startInfo, 'USER')
+    && str_contains($startInfo, 'SERVER')
+    && str_contains($startInfo, 'LISTEN')
+    && str_contains($startInfo, 'PROCESSES')
+    && str_contains($startInfo, 'STATE')
+    && str_contains($startInfo, 'api')
+    && str_contains($startInfo, 'http://0.0.0.0:8080')
+    && str_contains($startInfo, 'metrics')
+    && str_contains($startInfo, '4')
+    && str_contains($startInfo, '[OK]'),
+    'server startup information restores the legacy table layout'
+);
+
+$parseCliArguments = new ReflectionMethod(Server::class, 'parseCommand');
+$commandArgumentsProperty = new ReflectionProperty(Server::class, 'commandArguments');
+$setCommandArguments = static function (array $arguments) use ($commandArgumentsProperty, $parseCliArguments): void {
+    $commandArgumentsProperty->setValue(null, $arguments);
+    $parseCliArguments->invoke(null);
+};
+$setCommandArguments(['server.php', 'reload', '--graceful']);
+ok(Server::getGracefulStop(), 'CLI parser accepts the long graceful option');
+$setCommandArguments(['server.php', 'start', '--daemon']);
+$daemonizeProperty = new ReflectionProperty(Server::class, 'daemonize');
+ok($daemonizeProperty->getValue(), 'CLI parser accepts the long daemon option');
+$daemonizeProperty->setValue(false);
+$setCommandArguments(['server.php', 'status', '--json']);
+$controlJsonProperty = new ReflectionProperty(Server::class, 'controlJson');
+ok($controlJsonProperty->getValue(), 'CLI parser retains machine-readable JSON mode');
+$controlJsonProperty->setValue(false);
+$setCommandArguments(['server.php', 'start']);
+
 // Политика перезапуска тестируется с фиксированными часами, без sleep и fork.
 $restartPolicy = \localzet\Server\Runtime\WorkerRestartPolicy::class;
 $previousCrash = null;
@@ -735,6 +790,7 @@ foreach ([
              "POST / HTTP/1.1\r\nHost: example.test\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n0\r\n\r\n" => 'TE + Content-Length rejected',
              "GET / HTTP/1.1\r\nHost: one.test\r\nHost: two.test\r\n\r\n" => 'duplicate Host rejected',
              "GET / HTTP/1.1\r\nHost: example.test:99999\r\n\r\n" => 'invalid Host port rejected',
+             "GET / HTTP/1.1\r\nHost: example.test\r\nX-Test: safe\x01value\r\n\r\n" => 'HTTP control bytes in header values rejected',
              "POST / HTTP/1.0\r\nExpect: 100-continue\r\nContent-Length: 1\r\n\r\na" => 'HTTP/1.0 Expect rejected',
              "POST / HTTP/1.1\r\nHost: example.test\r\nTransfer-Encoding: chunked\r\nTrailer: Content-Length\r\n\r\n0\r\nContent-Length: 10\r\n\r\n" => 'forbidden framing trailer rejected',
          ] as $invalid => $label) {

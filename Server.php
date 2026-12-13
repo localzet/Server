@@ -80,7 +80,7 @@ class Server
      *
      * @var string
      */
-    final public const VERSION = '700_26.09.11';
+    final public const VERSION = '7.6.0';
 
     /** Начальное состояние процесса. */
     public const STATUS_INITIAL = 0;
@@ -299,6 +299,9 @@ class Server
     /** Handles complete HTTP requests from HTTP/1.1, HTTP/2 and HTTP/3. @var ?callable */
     public $onHttpRequest = null;
 
+    /** Получает потоковый HTTP-запрос сразу после разбора заголовков. @var ?callable */
+    public $onHttpStreamRequest = null;
+
     /** Выполняется, когда соединение закрывается/другой конец присылает FIN. @var ?callable */
     public $onClose = null;
 
@@ -384,6 +387,9 @@ class Server
 
     /** Аргументы исходного запуска, которые нужно сохранить при pcntl_exec(). */
     protected static array $startArguments = [];
+
+    /** Аргументы команды, которые будут повторно использованы при restart/upgrade. */
+    protected static array $commandArguments = [];
 
     /** @var array<int,self> */
     protected static array $servers = [];
@@ -513,6 +519,17 @@ class Server
     /** Запускает все зарегистрированные Server instances. */
     public static function runAll(): void
     {
+        $arguments =
+            is_array($_SERVER['argv'] ?? null)
+                ? $_SERVER['argv']
+                : [$_SERVER['SCRIPT_FILENAME'] ?? 'server.php'];
+        self::runCli(array_values($arguments));
+    }
+
+    /** @param list<string> $arguments */
+    private static function runCli(array $arguments): void
+    {
+        self::$commandArguments = $arguments;
         self::checkEnvironment();
         self::initializeRuntime();
         self::parseCommand();
@@ -1046,7 +1063,10 @@ class Server
         $this->activeDispatches[$connectionId] = $connection;
 
         try {
-            if ($message instanceof \localzet\Server\Protocols\HttpRequestInterface && $this->onHttpRequest !== null) {
+            if ($message instanceof \localzet\Server\Protocols\HttpStreamRequestInterface
+                && $this->onHttpStreamRequest !== null) {
+                ($this->onHttpStreamRequest)($message, $connection);
+            } elseif ($message instanceof \localzet\Server\Protocols\HttpRequestInterface && $this->onHttpRequest !== null) {
                 ($this->onHttpRequest)($message, $connection);
             } elseif ($this->onMessage !== null) {
                 ($this->onMessage)($connection, $message);
@@ -1624,8 +1644,8 @@ class Server
     {
         $trace = debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS);
         self::$startFile = $trace[array_key_last($trace)]['file'] ?? ($_SERVER['SCRIPT_FILENAME'] ?? 'server.php');
-        self::$startArguments = is_array($_SERVER['argv'] ?? null)
-            ? array_values($_SERVER['argv'])
+        self::$startArguments = self::$commandArguments !== []
+            ? self::$commandArguments
             : [self::$startFile, 'start'];
         self::$hotUpgradeBootstrap = (string)getenv(HotUpgradeBroker::ENV_PATH) !== ''
             && (string)getenv(HotUpgradeBroker::ENV_TOKEN) !== '';
@@ -1817,11 +1837,11 @@ class Server
 
     protected static function parseCommand(): void
     {
-        global $argv;
-        $command = $argv[1] ?? 'start';
-        self::$gracefulStop = in_array('-g', $argv ?? [], true);
-        self::$daemonize = self::$daemonize || in_array('-d', $argv ?? [], true);
-        self::$controlJson = in_array('--json', $argv ?? [], true);
+        $arguments = self::$commandArguments;
+        $command = $arguments[1] ?? 'start';
+        self::$gracefulStop = self::hasCliOption($arguments, '-g', '--graceful');
+        self::$daemonize = self::$daemonize || self::hasCliOption($arguments, '-d', '--daemon');
+        self::$controlJson = in_array('--json', $arguments, true);
 
         if (in_array($command, ['-h', '--help'], true)) {
             $command = 'help';
@@ -1834,6 +1854,12 @@ class Server
             throw new RuntimeException("Unknown Localzet command '{$command}'. Run 'php " . basename(self::$startFile) . " help'.");
         }
         self::$command = $command;
+    }
+
+    /** Сводит короткий и длинный флаги к одному значению для CLI-адаптеров. */
+    private static function hasCliOption(array $arguments, string $short, string $long): bool
+    {
+        return in_array($short, $arguments, true) || in_array($long, $arguments, true);
     }
 
     protected static function executeControlCommand(): void
@@ -1884,7 +1910,7 @@ class Server
                     || !(bool)($status['capabilities']['hot_upgrade'] ?? false)) {
                     throw new RuntimeException(
                         'The running Localzet master does not advertise hot-upgrade support. '
-                        . 'Use `restart -g` once when upgrading from an older Server version.'
+                        . 'Run `restart -g` once to initialize hot-upgrade state on the running master.'
                     );
                 }
                 if (!defined('SIGHUP')) {
@@ -1899,10 +1925,12 @@ class Server
                     self::waitForProcessExit($pid, self::$stopTimeout + 1.0);
                 }
                 self::$command = 'start';
-                if (isset($GLOBALS['argv'][1])) {
-                    $GLOBALS['argv'][1] = 'start';
+                if (isset(self::$commandArguments[1])) {
+                    self::$commandArguments[1] = 'start';
+                } else {
+                    self::$commandArguments[] = 'start';
                 }
-                self::runAll();
+                self::runCli(self::$commandArguments);
                 return;
         }
     }
@@ -1912,10 +1940,10 @@ class Server
         $script = basename(self::$startFile ?: 'server.php');
         echo 'Localzet Server ' . self::VERSION . PHP_EOL . PHP_EOL;
         echo "Usage:\n"
-            . "  php {$script} start [-d]\n"
-            . "  php {$script} stop [-g]\n"
-            . "  php {$script} restart [-g] [-d]\n"
-            . "  php {$script} reload [-g]\n"
+            . "  php {$script} start [-d|--daemon]\n"
+            . "  php {$script} stop [-g|--graceful]\n"
+            . "  php {$script} restart [-g|--graceful] [-d|--daemon]\n"
+            . "  php {$script} reload [-g|--graceful]\n"
             . "  php {$script} upgrade\n"
             . "  php {$script} status [--json]\n"
             . "  php {$script} connections [--json]\n"
@@ -1923,8 +1951,8 @@ class Server
             . "  php {$script} version\n"
             . "  php {$script} help\n\n"
             . "Options:\n"
-            . "  -d       daemonize on Unix-like systems\n"
-            . "  -g       graceful stop/restart/reload\n"
+            . "  -d, --daemon     daemonize on Unix-like systems\n"
+            . "  -g, --graceful   graceful stop/restart/reload\n"
             . "  --json   machine-readable status/connections/capabilities output\n\n"
             . "Notes:\n"
             . "  reload replaces workers from the already-running master image. Use restart\n"
@@ -2124,7 +2152,8 @@ class Server
         }
         $arguments = array_values(array_filter(
             $arguments,
-            static fn (string $argument, int $index): bool => $index < 2 || !in_array($argument, ['-d', '-g', '--json'], true),
+            static fn (string $argument, int $index): bool => $index < 2
+                || !in_array($argument, ['-d', '--daemon', '-g', '--graceful', '--json'], true),
             ARRAY_FILTER_USE_BOTH
         ));
 
@@ -3449,10 +3478,81 @@ class Server
         if (self::$daemonize) {
             return;
         }
-        fwrite(STDOUT, "Localzet Server " . self::VERSION . " started\n");
-        foreach (self::$servers as $server) {
-            fwrite(STDOUT, sprintf("  %-16s %-30s processes=%d\n", $server->name, $server->socketName ?: '-', max(1, $server->count)));
+
+        self::safeEcho(self::formatStartInfo(self::$servers));
+    }
+
+    /** @param list<self> $servers */
+    protected static function formatStartInfo(array $servers): string
+    {
+        $columns = [
+            'PROTO' => static fn (self $server): string => strtoupper($server->transport),
+            'USER' => static fn (self $server): string => $server->user !== '' ? $server->user : '-',
+            'SERVER' => static fn (self $server): string => $server->name,
+            'LISTEN' => static fn (self $server): string => $server->socketName !== '' ? $server->socketName : '-',
+            'PROCESSES' => static fn (self $server): string => (string)max(1, $server->count),
+            'STATE' => static fn (self $server): string => '<green>[OK]</green>',
+        ];
+        $rows = [];
+        foreach ($servers as $server) {
+            $rows[] = array_map(static fn (callable $value): string => $value($server), array_values($columns));
         }
+
+        $widths = [];
+        foreach (array_keys($columns) as $index => $header) {
+            $widths[$index] = self::terminalWidth($header);
+            foreach ($rows as $row) {
+                $widths[$index] = max($widths[$index], self::terminalWidth($row[$index]));
+            }
+        }
+
+        $versionLine = sprintf(
+            "Server version: <cyan>%s</cyan>          PHP version: <cyan>%s</cyan>          Event-loop: <cyan>%s</cyan>\n",
+            self::VERSION,
+            PHP_VERSION,
+            get_event_loop_name(),
+        );
+        $totalWidth = max(self::terminalWidth($versionLine) - 1, array_sum($widths) + self::UI_SAFE_LENGTH * count($widths));
+        $rule = static fn (string $label): string => str_pad(
+            '<magenta> ' . $label . ' </magenta>',
+            $totalWidth + strlen('<magenta></magenta>'),
+            '-',
+            STR_PAD_BOTH,
+        ) . "\n";
+        $output = $rule('Localzet Server') . $versionLine . $rule('SERVERS');
+
+        foreach (array_keys($columns) as $index => $header) {
+            $output .= '<blue>' . $header . '</blue>'
+                . str_repeat(' ', $widths[$index] + self::UI_SAFE_LENGTH - self::terminalWidth($header));
+        }
+        $output .= "\n";
+
+        foreach ($rows as $row) {
+            foreach ($row as $index => $value) {
+                $output .= $value . str_repeat(' ', $widths[$index] + self::UI_SAFE_LENGTH - self::terminalWidth($value));
+            }
+            $output .= "\n";
+        }
+
+        if ($rows !== []) {
+            $output .= str_repeat('-', max(self::terminalWidth($versionLine) - 1, array_sum($widths) + self::UI_SAFE_LENGTH * count($widths))) . "\n";
+        }
+
+        return $output . (self::$daemonize
+            ? 'Run "php ' . basename(self::$startFile) . ' stop" to stop the server. Server started.' . "\n\n"
+            : "Press Ctrl+C to stop. Localzet Server started.\n");
+    }
+
+    private static function terminalWidth(string $value): int
+    {
+        $value = preg_replace('/<\/?(?:red|green|yellow|blue|magenta|cyan|white|bold)>/', '', $value) ?? $value;
+        $value = rtrim($value, "\r\n");
+        if (function_exists('mb_strwidth')) {
+            return mb_strwidth($value, 'UTF-8');
+        }
+
+        $characters = preg_match_all('/./us', $value);
+        return $characters === false ? strlen($value) : $characters;
     }
 
     /**

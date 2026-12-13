@@ -8,12 +8,17 @@ cd "$ROOT"
 EXTENSION="${1:?Pass the built extension path}"
 TEST_DIR="$(mktemp -d "${TMPDIR:-/tmp}/localzet-http2.XXXXXX")"
 SERVER_PID=''
+STREAM_SERVER_PID=''
 cleanup() {
     local result=$?
     php -d"extension=$EXTENSION" tests/ext_http2/live_server.php stop >/dev/null 2>&1 || true
     if [[ -n "$SERVER_PID" ]] && kill -0 "$SERVER_PID" >/dev/null 2>&1; then
         kill "$SERVER_PID" >/dev/null 2>&1 || true
         wait "$SERVER_PID" >/dev/null 2>&1 || true
+    fi
+    if [[ -n "$STREAM_SERVER_PID" ]] && kill -0 "$STREAM_SERVER_PID" >/dev/null 2>&1; then
+        kill "$STREAM_SERVER_PID" >/dev/null 2>&1 || true
+        wait "$STREAM_SERVER_PID" >/dev/null 2>&1 || true
     fi
     if [[ "$result" -ne 0 ]]; then
         [[ ! -f "$TEST_DIR/server-output.log" ]] || cat "$TEST_DIR/server-output.log" >&2
@@ -83,5 +88,44 @@ for path in close end; do
     nghttp -y -nv -n "https://127.0.0.1:$PORT/$path" >"$TEST_DIR/$path-client.log" 2>&1
     php -r '$log = file_get_contents($argv[1]); preg_match_all("/recv DATA frame <length=(\\d+),.*stream_id=\\d+>/", $log, $matches); if (array_sum(array_map("intval", $matches[1])) !== 512 * 1024) { fwrite(STDERR, "Truncated HTTP/2 body after graceful close/end.\n"); exit(1); }' "$TEST_DIR/$path-client.log"
 done
+python3 tests/ext_http2/grpc-unary-client.py "$PORT" "$TEST_DIR/server.pem"
+nghttp -y -nv -n "https://127.0.0.1:$PORT/shutdown" "https://127.0.0.1:$PORT/hold" >"$TEST_DIR/shutdown-client.log" 2>&1
+if [[ "$(grep -c 'recv GOAWAY frame' "$TEST_DIR/shutdown-client.log")" -lt 2 ]]; then
+    echo 'HTTP/2 graceful stop did not deliver both GOAWAY stages while an accepted stream was active.' >&2
+    exit 1
+fi
+
+export LOCALZET_TEST_HTTP2_STREAMING=1
+PORT="$(php -r '$s=stream_socket_server("tcp://127.0.0.1:0",$e,$m); if(!$s) exit(1); echo substr(strrchr(stream_socket_get_name($s,false),":"),1); fclose($s);')"
+export LOCALZET_TEST_HTTP2_PORT="$PORT"
+rm -f "$LOCALZET_TEST_HTTP2_STATUS_FILE" "$LOCALZET_TEST_HTTP2_PID_FILE"
+php -d"extension=$EXTENSION" tests/ext_http2/live_server.php start >"$TEST_DIR/stream-server-output.log" 2>&1 &
+STREAM_SERVER_PID=$!
+READY=0
+for _ in $(seq 1 100); do
+    if [[ -s "$LOCALZET_TEST_HTTP2_STATUS_FILE" ]] \
+        && php -r '$s=@stream_socket_client("tls://127.0.0.1:".(int)$argv[1],$e,$m,0.2,STREAM_CLIENT_CONNECT,stream_context_create(["ssl"=>["verify_peer"=>false,"verify_peer_name"=>false,"alpn_protocols"=>"h2"]])); if($s){$p=stream_get_meta_data($s)["crypto"]["alpn_protocol"]??""; fclose($s); exit($p==="h2"?0:1);} exit(1);' "$PORT"; then
+        READY=1
+        break
+    fi
+    if ! kill -0 "$STREAM_SERVER_PID" >/dev/null 2>&1; then
+        cat "$TEST_DIR/stream-server-output.log" >&2
+        exit 1
+    fi
+    sleep 0.05
+done
+if [[ "$READY" -ne 1 ]]; then
+    cat "$TEST_DIR/stream-server-output.log" >&2
+    echo 'The HTTP/2 streaming listener did not become ready.' >&2
+    exit 1
+fi
+dd if=/dev/zero of="$TEST_DIR/stream-input" bs=1024 count=512 status=none
+sha256sum "$TEST_DIR/stream-input" | cut -d' ' -f1 | tr -d '\n' >"$TEST_DIR/stream-expected"
+nghttp -y -d "$TEST_DIR/stream-input" "https://127.0.0.1:$PORT/stream" >"$TEST_DIR/stream-response"
+cmp "$TEST_DIR/stream-expected" "$TEST_DIR/stream-response"
+python3 tests/ext_http2/grpc-streaming-client.py "$PORT" "$TEST_DIR/server.pem"
+php tests/ext_http2/live_server.php stop >/dev/null 2>&1 || true
 echo 'HTTP2_TLS_SERVER_MULTIPLEXING=ok'
 echo 'HTTP2_TLS_DEFERRED_CLOSE_END=ok'
+echo 'HTTP2_TLS_GRACEFUL_GOAWAY=ok'
+echo 'HTTP2_TLS_STREAMING_ADAPTER=ok'
