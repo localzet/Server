@@ -142,7 +142,9 @@ final class Http3BodyStream implements HttpBodyStreamInterface
     public static function completed(string $body): self
     {
         $stream = new self();
-        if ($body !== '') $stream->chunks[] = $body;
+        if ($body !== '') {
+            $stream->chunks[] = $body;
+        }
         $stream->queuedBytes = strlen($body);
         $stream->complete = true;
         return $stream;
@@ -150,7 +152,9 @@ final class Http3BodyStream implements HttpBodyStreamInterface
 
     public function append(string $data): void
     {
-        if ($this->complete || $this->cancelled || $data === '') return;
+        if ($this->complete || $this->cancelled || $data === '') {
+            return;
+        }
         $this->chunks[] = $data;
         $this->queuedBytes += strlen($data);
         $this->notify();
@@ -158,15 +162,21 @@ final class Http3BodyStream implements HttpBodyStreamInterface
 
     public function finish(): void
     {
-        if ($this->complete || $this->cancelled) return;
+        if ($this->complete || $this->cancelled) {
+            return;
+        }
         $this->complete = true;
         $this->notify();
     }
 
     public function read(int $maxBytes): ?string
     {
-        if ($maxBytes <= 0) throw new InvalidArgumentException('maxBytes must be positive.');
-        if ($this->queuedBytes === 0) return $this->complete ? null : '';
+        if ($maxBytes <= 0) {
+            throw new InvalidArgumentException('maxBytes must be positive.');
+        }
+        if ($this->queuedBytes === 0) {
+            return $this->complete ? null : '';
+        }
         $first = $this->chunks[0];
         $take = min($maxBytes, strlen($first));
         $data = substr($first, 0, $take);
@@ -177,25 +187,33 @@ final class Http3BodyStream implements HttpBodyStreamInterface
             $this->chunks[0] = substr($first, $take);
         }
         unset($first);
-        if ($take > 0) ($this->consume)?->__invoke($take);
+        if ($take > 0) {
+            ($this->consume)?->__invoke($take);
+        }
         return $data;
     }
 
     public function onReadable(?\Closure $callback): void
     {
         $this->readable = $callback;
-        if ($callback !== null && ($this->queuedBytes > 0 || $this->complete)) $this->notify();
+        if ($callback !== null && ($this->queuedBytes > 0 || $this->complete)) {
+            $this->notify();
+        }
     }
 
     public function cancel(): void
     {
-        if ($this->cancelled) return;
+        if ($this->cancelled) {
+            return;
+        }
         $this->cancelled = true;
         $remaining = $this->queuedBytes;
         $this->chunks = [];
         $this->queuedBytes = 0;
         $this->complete = true;
-        if ($remaining > 0) ($this->consume)?->__invoke($remaining);
+        if ($remaining > 0) {
+            ($this->consume)?->__invoke($remaining);
+        }
         $this->notify();
     }
 
@@ -221,7 +239,9 @@ final class Http3BodyStream implements HttpBodyStreamInterface
 
     private function notify(): void
     {
-        if ($this->readable !== null) ($this->readable)($this);
+        if ($this->readable !== null) {
+            ($this->readable)($this);
+        }
     }
 }
 
@@ -242,7 +262,9 @@ final class Http3ResponseStream implements HttpResponseStreamInterface
 
     public function write(string $data): int
     {
-        if ($this->finishing || $this->complete) return 0;
+        if ($this->finishing || $this->complete) {
+            return 0;
+        }
         return ($this->write)($data);
     }
 
@@ -253,15 +275,21 @@ final class Http3ResponseStream implements HttpResponseStreamInterface
 
     public function finish(array $trailers = []): bool
     {
-        if ($this->complete || $this->finishing) return $this->finishing;
-        if (!(($this->finishCallback)($trailers))) return false;
+        if ($this->complete || $this->finishing) {
+            return $this->finishing;
+        }
+        if (!(($this->finishCallback)($trailers))) {
+            return false;
+        }
         $this->finishing = true;
         return true;
     }
 
     public function cancel(): void
     {
-        if ($this->complete) return;
+        if ($this->complete) {
+            return;
+        }
         $this->complete = true;
         ($this->cancelCallback)();
     }
@@ -274,7 +302,9 @@ final class Http3ResponseStream implements HttpResponseStreamInterface
     /** @internal */
     public function nativeWritable(): void
     {
-        if (!$this->finishing && !$this->complete && $this->writable !== null) ($this->writable)($this);
+        if (!$this->finishing && !$this->complete && $this->writable !== null) {
+            ($this->writable)($this);
+        }
     }
 
     /** @internal */

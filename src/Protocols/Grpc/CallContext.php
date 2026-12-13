@@ -29,17 +29,27 @@ final class CallContext
         }
     }
 
-    public function isCancelled(): bool { return $this->cancelled; }
-    public function isDeadlineExceeded(): bool { return $this->cancellationStatus === Status::DEADLINE_EXCEEDED; }
+    public function isCancelled(): bool
+    {
+        return $this->cancelled;
+    }
+    public function isDeadlineExceeded(): bool
+    {
+        return $this->cancellationStatus === Status::DEADLINE_EXCEEDED;
+    }
     public function onCancel(Closure $handler): void
     {
         $this->cancelHandler = $handler;
-        if ($this->cancelled) $handler($this->cancellationStatus ?? Status::CANCELLED, $this->cancellationMessage);
+        if ($this->cancelled) {
+            $handler($this->cancellationStatus ?? Status::CANCELLED, $this->cancellationMessage);
+        }
     }
 
     public function cancel(Status $status = Status::CANCELLED, string $message = 'Cancelled'): void
     {
-        if ($this->cancelled) return;
+        if ($this->cancelled) {
+            return;
+        }
         $this->cancelled = true;
         $this->cancellationStatus = $status;
         $this->cancellationMessage = $message;
@@ -47,12 +57,16 @@ final class CallContext
             Timer::del($this->timerId);
             $this->timerId = null;
         }
-        if ($this->cancelHandler !== null) ($this->cancelHandler)($status, $message);
+        if ($this->cancelHandler !== null) {
+            ($this->cancelHandler)($status, $message);
+        }
     }
 
     public function complete(): void
     {
-        if ($this->timerId !== null) Timer::del($this->timerId);
+        if ($this->timerId !== null) {
+            Timer::del($this->timerId);
+        }
         $this->timerId = null;
     }
 }

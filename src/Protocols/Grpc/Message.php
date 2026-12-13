@@ -24,8 +24,12 @@ final class Message
     {
         if (strlen($body) >= 5) {
             $flag = ord($body[0]);
-            if ($flag === 1) throw new RpcException(Status::UNIMPLEMENTED, 'Compressed messages are unsupported');
-            if ($flag !== 0) throw new RpcException(Status::INVALID_ARGUMENT, 'Invalid message flag');
+            if ($flag === 1) {
+                throw new RpcException(Status::UNIMPLEMENTED, 'Compressed messages are unsupported');
+            }
+            if ($flag !== 0) {
+                throw new RpcException(Status::INVALID_ARGUMENT, 'Invalid message flag');
+            }
             $length = unpack('Nlength', substr($body, 1, 4))['length'];
             if ($length > $maxBytes) {
                 throw new RpcException(Status::RESOURCE_EXHAUSTED, 'Request message exceeds limit');

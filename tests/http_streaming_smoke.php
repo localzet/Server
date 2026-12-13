@@ -29,7 +29,8 @@ $cancelStream = null;
 $cancelCount = 0;
 $cancelReadEvents = [];
 $cancelStream = new Http1BodyStream(
-    static function (): void {},
+    static function (): void {
+    },
     static function () use (&$cancelCount, &$cancelStream): void {
         $cancelCount++;
         $cancelStream->cancel();
@@ -181,7 +182,8 @@ while (true) {
 }
 $connection = new TcpConnection(new Select(), $socket);
 $server = new Server();
-$server->onHttpStreamRequest = static function (): void {};
+$server->onHttpStreamRequest = static function (): void {
+};
 $connection->server = $server;
 $connection->protocol = Http::class;
 $head = "POST /out HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n";
@@ -314,7 +316,8 @@ if ($pair === false) {
 [$socket, $peer] = $pair;
 $connection = new TcpConnection(new Select(), $socket);
 $server = new Server();
-$server->onHttpStreamRequest = static function (): void {};
+$server->onHttpStreamRequest = static function (): void {
+};
 $connection->server = $server;
 $connection->protocol = Http::class;
 $head = "POST /large HTTP/1.1\r\nHost: localhost\r\nContent-Length: 300000\r\n\r\n";
@@ -354,7 +357,8 @@ if ($pair === false) {
 [$socket, $peer] = $pair;
 $connection = new TcpConnection(new Select(), $socket);
 $server = new Server();
-$server->onHttpStreamRequest = static function (): void {};
+$server->onHttpStreamRequest = static function (): void {
+};
 $connection->server = $server;
 $connection->protocol = Http::class;
 $head = "POST /disconnect HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\n";

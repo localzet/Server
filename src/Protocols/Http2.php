@@ -256,9 +256,13 @@ final class Http2 implements ProtocolInterface
             $key = (string)$streamId;
             $request = $connection->context->localzetHttp2Requests[$key] ?? null;
             $response = $connection->context->localzetHttp2Responses[$key] ?? null;
-            if ($response !== null) $response->nativeClosed((int)$closed['error_code']);
+            if ($response !== null) {
+                $response->nativeClosed((int)$closed['error_code']);
+            }
             // Mark the response terminal before notifying the request reader; its cancellation hook may finish the RPC.
-            if ($request !== null) $request->nativeClosed((int)$closed['error_code']);
+            if ($request !== null) {
+                $request->nativeClosed((int)$closed['error_code']);
+            }
             unset($connection->context->localzetHttp2Requests[$key], $connection->context->localzetHttp2Responses[$key]);
             $session->releaseRequestStream($streamId);
         }

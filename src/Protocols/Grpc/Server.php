@@ -32,27 +32,47 @@ final class Server
     }
 
     /** @param Closure(string,CallContext):string $handler */
-    public function unary(string $path, Closure $handler): void { $this->register($path, 'unary', $handler); }
+    public function unary(string $path, Closure $handler): void
+    {
+        $this->register($path, 'unary', $handler);
+    }
     /** @param Closure(string,ResponseWriter,CallContext):void $handler */
-    public function serverStreaming(string $path, Closure $handler): void { $this->register($path, 'server', $handler); }
+    public function serverStreaming(string $path, Closure $handler): void
+    {
+        $this->register($path, 'server', $handler);
+    }
     /** @param Closure(RequestStream,ResponseWriter,CallContext):void $handler */
-    public function clientStreaming(string $path, Closure $handler): void { $this->register($path, 'client', $handler); }
+    public function clientStreaming(string $path, Closure $handler): void
+    {
+        $this->register($path, 'client', $handler);
+    }
     /** @param Closure(RequestStream,ResponseWriter,CallContext):void $handler */
-    public function bidiStreaming(string $path, Closure $handler): void { $this->register($path, 'bidi', $handler); }
+    public function bidiStreaming(string $path, Closure $handler): void
+    {
+        $this->register($path, 'bidi', $handler);
+    }
 
     /** null means the request is ordinary HTTP; otherwise it was handled. */
     public function handle(HttpStreamRequestInterface $request): ?bool
     {
-        if ($request->getProtocolVersion() !== '2' || !$request instanceof Http2Request) return null;
+        if ($request->getProtocolVersion() !== '2' || !$request instanceof Http2Request) {
+            return null;
+        }
         $headers = $request->getHeaders();
         $contentTypes = $headers['content-type'] ?? [];
-        if (!is_array($contentTypes)) $contentTypes = [$contentTypes];
+        if (!is_array($contentTypes)) {
+            $contentTypes = [$contentTypes];
+        }
         $contentType = strtolower(trim(explode(';', (string)($contentTypes[0] ?? ''))[0]));
-        if (!str_starts_with($contentType, 'application/grpc')) return null;
+        if (!str_starts_with($contentType, 'application/grpc')) {
+            return null;
+        }
         if (count($contentTypes) !== 1 || !in_array($contentType, ['application/grpc', 'application/grpc+proto'], true)) {
             return $request->respond(415);
         }
-        if ($request->getMethod() !== 'POST') return $request->respond(405, ['allow' => 'POST']);
+        if ($request->getMethod() !== 'POST') {
+            return $request->respond(405, ['allow' => 'POST']);
+        }
 
         $timeout = null;
         $timeoutError = null;
@@ -86,7 +106,9 @@ final class Server
             return true;
         }
         $encodings = $headers['grpc-encoding'] ?? ['identity'];
-        if (!is_array($encodings)) $encodings = [$encodings];
+        if (!is_array($encodings)) {
+            $encodings = [$encodings];
+        }
         if (count($encodings) !== 1 || strtolower((string)$encodings[0]) !== 'identity') {
             $writer->finish(Status::UNIMPLEMENTED, 'Unsupported message encoding');
             $inbound->cancel();
@@ -123,9 +145,14 @@ final class Server
             try {
                 if ($method['mode'] === 'unary') {
                     $result = ($method['handler'])($message, $context);
-                    if (!is_string($result)) throw new RpcException(Status::INTERNAL, 'RPC handler returned an invalid response');
-                    if ($writer->writeMessage($result)) $writer->finish();
-                    else $writer->finish(Status::RESOURCE_EXHAUSTED, 'Response message exceeds limit');
+                    if (!is_string($result)) {
+                        throw new RpcException(Status::INTERNAL, 'RPC handler returned an invalid response');
+                    }
+                    if ($writer->writeMessage($result)) {
+                        $writer->finish();
+                    } else {
+                        $writer->finish(Status::RESOURCE_EXHAUSTED, 'Response message exceeds limit');
+                    }
                     return;
                 }
                 ($method['handler'])($message, $writer, $context);
@@ -152,8 +179,12 @@ final class Server
     private static function timeoutSeconds(array $headers): ?float
     {
         $values = $headers['grpc-timeout'] ?? [];
-        if (!is_array($values)) $values = [$values];
-        if ($values === []) return null;
+        if (!is_array($values)) {
+            $values = [$values];
+        }
+        if ($values === []) {
+            return null;
+        }
         if (count($values) !== 1 || preg_match('/^([0-9]{1,8})([HMSmun])$/D', (string)$values[0], $matches) !== 1) {
             throw new RpcException(Status::INVALID_ARGUMENT, 'Invalid timeout');
         }

@@ -27,7 +27,9 @@ foreach (['', "\x00\xff", str_repeat('x', 1024)] as $payload) {
 }
 $decoder = new StreamDecoder(1024, 1029);
 $wire = Message::encode('first') . Message::encode('') . Message::encode('third');
-foreach (str_split($wire, 2) as $part) $decoder->push($part);
+foreach (str_split($wire, 2) as $part) {
+    $decoder->push($part);
+}
 $decoder->finish();
 if ($decoder->nextMessage() !== 'first' || $decoder->nextMessage() !== '' || $decoder->nextMessage() !== 'third'
     || $decoder->nextMessage() !== null) {
@@ -72,18 +74,35 @@ if ($cancellation !== [Status::DEADLINE_EXCEEDED, 'Deadline exceeded']) {
     throw new RuntimeException('Late cancellation handler lost the original deadline state.');
 }
 $context->complete();
-$cancelledBody = new class implements HttpBodyStreamInterface {
-    public function read(int $maxBytes): ?string { return null; }
-    public function onReadable(?\Closure $callback): void {}
-    public function cancel(): void {}
-    public function isComplete(): bool { return false; }
-    public function isCancelled(): bool { return true; }
+$cancelledBody = new class () implements HttpBodyStreamInterface {
+    public function read(int $maxBytes): ?string
+    {
+        return null;
+    }
+    public function onReadable(?\Closure $callback): void
+    {
+    }
+    public function cancel(): void
+    {
+    }
+    public function isComplete(): bool
+    {
+        return false;
+    }
+    public function isCancelled(): bool
+    {
+        return true;
+    }
 };
 $requestStream = new RequestStream($cancelledBody, 1024, 2048);
 $requestEnded = false;
 $requestCancelled = false;
-$requestStream->onEnd(static function () use (&$requestEnded): void { $requestEnded = true; });
-$requestStream->onCancelled(static function () use (&$requestCancelled): void { $requestCancelled = true; });
+$requestStream->onEnd(static function () use (&$requestEnded): void {
+    $requestEnded = true;
+});
+$requestStream->onCancelled(static function () use (&$requestCancelled): void {
+    $requestCancelled = true;
+});
 $requestStream->start();
 if ($requestEnded || !$requestCancelled || !$requestStream->isCancelled()) {
     throw new RuntimeException('Cancelled gRPC request was dispatched as a clean end.');

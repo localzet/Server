@@ -316,11 +316,20 @@ final class Http3
     {
         $server = $connection->server;
         $id = $server !== null ? spl_object_id($server) : 0;
-        if ($server === null || !isset(self::$states[$id])) throw new RuntimeException('The HTTP/3 endpoint is closed.');
+        if ($server === null || !isset(self::$states[$id])) {
+            throw new RuntimeException('The HTTP/3 endpoint is closed.');
+        }
         $key = $connection->getNativeConnectionId() . ':' . $streamId;
-        if (isset(self::$states[$id]['responses'][$key])) throw new RuntimeException('A streaming response already exists.');
+        if (isset(self::$states[$id]['responses'][$key])) {
+            throw new RuntimeException('A streaming response already exists.');
+        }
         $stoppedRequestBody = self::$states[$id]['endpoint']->submitResponse(
-            $connection->getNativeConnectionId(), $streamId, $status, $headers, '', true,
+            $connection->getNativeConnectionId(),
+            $streamId,
+            $status,
+            $headers,
+            '',
+            true,
         ) === true;
         if ($stoppedRequestBody) {
             (self::$states[$id]['requests'][$key] ?? null)?->getBodyStream()->cancel();
@@ -341,7 +350,9 @@ final class Http3
     private static function consumeRequestBody(Server $server, int $connectionId, int $streamId, int $bytes): void
     {
         $id = spl_object_id($server);
-        if (!isset(self::$states[$id])) return;
+        if (!isset(self::$states[$id])) {
+            return;
+        }
         $state = &self::$states[$id];
         try {
             $state['endpoint']->consumeRequestBody($connectionId, $streamId, $bytes);
@@ -358,7 +369,9 @@ final class Http3
     private static function writeResponseBody(Server $server, int $connectionId, int $streamId, string $data): int
     {
         $id = spl_object_id($server);
-        if (!isset(self::$states[$id])) return 0;
+        if (!isset(self::$states[$id])) {
+            return 0;
+        }
         $accepted = self::$states[$id]['endpoint']->writeResponseBody($connectionId, $streamId, $data);
         self::flushOutput($server);
         self::scheduleTimeout($server);
@@ -368,7 +381,9 @@ final class Http3
     private static function finishResponse(Server $server, int $connectionId, int $streamId, array $trailers): bool
     {
         $id = spl_object_id($server);
-        if (!isset(self::$states[$id])) return false;
+        if (!isset(self::$states[$id])) {
+            return false;
+        }
         $finished = self::$states[$id]['endpoint']->finishResponse($connectionId, $streamId, $trailers);
         self::flushOutput($server);
         self::scheduleTimeout($server);
@@ -378,7 +393,9 @@ final class Http3
     private static function cancelResponse(Server $server, int $connectionId, int $streamId): void
     {
         $id = spl_object_id($server);
-        if (!isset(self::$states[$id])) return;
+        if (!isset(self::$states[$id])) {
+            return;
+        }
         self::$states[$id]['endpoint']->cancelResponse($connectionId, $streamId);
         self::flushOutput($server);
     }
@@ -544,7 +561,9 @@ final class Http3
             $streamId = (int)($event['stream_id'] ?? 0);
             $streamKey = $connectionId . ':' . $streamId;
             if ($type === 'request_headers') {
-                if ($server->onHttpStreamRequest === null) continue;
+                if ($server->onHttpStreamRequest === null) {
+                    continue;
+                }
                 $bodyStream = Http3Request::createBodyStream(static function (int $bytes) use ($server, $connectionId, $streamId): void {
                     self::consumeRequestBody($server, $connectionId, $streamId, $bytes);
                 });
@@ -578,14 +597,18 @@ final class Http3
             }
             if ($type === 'request_reset') {
                 $request = $state['requests'][$streamKey] ?? null;
-                if ($request !== null) $request->getBodyStream()->cancel();
+                if ($request !== null) {
+                    $request->getBodyStream()->cancel();
+                }
                 ($state['responses'][$streamKey] ?? null)?->cancel();
                 unset($state['requests'][$streamKey], $state['responses'][$streamKey]);
                 continue;
             }
             if ($type === 'request_closed') {
                 $request = $state['requests'][$streamKey] ?? null;
-                if ($request !== null) $request->getBodyStream()->cancel();
+                if ($request !== null) {
+                    $request->getBodyStream()->cancel();
+                }
                 ($state['responses'][$streamKey] ?? null)?->nativeClosed();
                 unset($state['requests'][$streamKey], $state['responses'][$streamKey]);
                 continue;

@@ -67,20 +67,28 @@ if ($streamingMode) {
     });
     $streamingGrpc->clientStreaming('/localzet.test.Echo/Collect', static function (RequestStream $request, ResponseWriter $response): void {
         $messages = [];
-        $request->onMessage(static function (string $message) use (&$messages): void { $messages[] = $message; });
+        $request->onMessage(static function (string $message) use (&$messages): void {
+            $messages[] = $message;
+        });
         $request->onEnd(static function () use (&$messages, $response): void {
             $response->writeMessage(implode(',', $messages));
             $response->finish();
         });
     });
     $streamingGrpc->bidiStreaming('/localzet.test.Echo/Chat', static function (RequestStream $request, ResponseWriter $response): void {
-        $request->onMessage(static function (string $message) use ($response): void { $response->writeMessage($message); });
+        $request->onMessage(static function (string $message) use ($response): void {
+            $response->writeMessage($message);
+        });
         $request->onEnd(static fn () => $response->finish());
     });
     $server->onHttpStreamRequest = static function (HttpStreamRequestInterface $request) use ($streamingGrpc): void {
         if ($request->getPath() !== '/stream') {
-            if ($streamingGrpc->handle($request) !== null) return;
-            if ($request instanceof \localzet\Server\Protocols\Http2Request) $request->respond(404);
+            if ($streamingGrpc->handle($request) !== null) {
+                return;
+            }
+            if ($request instanceof \localzet\Server\Protocols\Http2Request) {
+                $request->respond(404);
+            }
             return;
         }
         $response = $request->respondStream(200, ['content-type' => 'text/plain', 'content-length' => '64']);

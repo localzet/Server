@@ -36,31 +36,53 @@ final class RequestStream
     }
 
     /** @param Closure(string):void $handler */
-    public function onMessage(Closure $handler): void { $this->messageHandler = $handler; }
+    public function onMessage(Closure $handler): void
+    {
+        $this->messageHandler = $handler;
+    }
     /** @param Closure():void $handler */
-    public function onEnd(Closure $handler): void { $this->endHandler = $handler; }
+    public function onEnd(Closure $handler): void
+    {
+        $this->endHandler = $handler;
+    }
     /** @param Closure(RpcException):void $handler */
-    public function onError(Closure $handler): void { $this->errorHandler = $handler; }
+    public function onError(Closure $handler): void
+    {
+        $this->errorHandler = $handler;
+    }
     /** @param Closure():void $handler */
-    public function onCancelled(Closure $handler): void { $this->cancelHandler = $handler; }
+    public function onCancelled(Closure $handler): void
+    {
+        $this->cancelHandler = $handler;
+    }
 
     public function start(): void
     {
-        if ($this->started || $this->ended || $this->cancelled) return;
+        if ($this->started || $this->ended || $this->cancelled) {
+            return;
+        }
         $this->started = true;
         $this->pump();
     }
 
     public function cancel(): void
     {
-        if ($this->cancelled || $this->ended) return;
+        if ($this->cancelled || $this->ended) {
+            return;
+        }
         $this->cancelled = true;
         $this->body->onReadable(null);
         $this->body->cancel();
     }
 
-    public function isEnded(): bool { return $this->ended; }
-    public function isCancelled(): bool { return $this->cancelled || $this->body->isCancelled(); }
+    public function isEnded(): bool
+    {
+        return $this->ended;
+    }
+    public function isCancelled(): bool
+    {
+        return $this->cancelled || $this->body->isCancelled();
+    }
 
     private function pump(): void
     {
@@ -68,7 +90,9 @@ final class RequestStream
             $this->pending = true;
             return;
         }
-        if ($this->ended || $this->cancelled) return;
+        if ($this->ended || $this->cancelled) {
+            return;
+        }
         $this->pumping = true;
         try {
             do {
@@ -81,7 +105,9 @@ final class RequestStream
                     if ($this->body->isCancelled()) {
                         $this->cancelled = true;
                         $this->body->onReadable(null);
-                        if ($this->cancelHandler !== null) ($this->cancelHandler)();
+                        if ($this->cancelHandler !== null) {
+                            ($this->cancelHandler)();
+                        }
                         return;
                     }
                     if ($chunk === '') {
@@ -90,7 +116,9 @@ final class RequestStream
                     }
                     $this->decoder->push($chunk);
                     while (($message = $this->decoder->nextMessage()) !== null) {
-                        if ($this->messageHandler !== null) ($this->messageHandler)($message);
+                        if ($this->messageHandler !== null) {
+                            ($this->messageHandler)($message);
+                        }
                     }
                 }
                 if ($chunk === null) {
@@ -101,20 +129,26 @@ final class RequestStream
                     $this->decoder->finish();
                     $this->ended = true;
                     $this->body->onReadable(null);
-                    if ($this->endHandler !== null) ($this->endHandler)();
+                    if ($this->endHandler !== null) {
+                        ($this->endHandler)();
+                    }
                 }
             } while ($this->pending && !$this->ended && !$this->cancelled);
         } catch (RpcException $e) {
             $this->ended = true;
             $this->body->onReadable(null);
             $this->body->cancel();
-            if ($this->errorHandler !== null) ($this->errorHandler)($e);
+            if ($this->errorHandler !== null) {
+                ($this->errorHandler)($e);
+            }
         } catch (Throwable) {
             $error = new RpcException(Status::INTERNAL, 'Internal server error');
             $this->ended = true;
             $this->body->onReadable(null);
             $this->body->cancel();
-            if ($this->errorHandler !== null) ($this->errorHandler)($error);
+            if ($this->errorHandler !== null) {
+                ($this->errorHandler)($error);
+            }
         } finally {
             $this->pumping = false;
         }
@@ -122,9 +156,13 @@ final class RequestStream
 
     private function dispatchCancellation(): void
     {
-        if ($this->cancelled || $this->ended) return;
+        if ($this->cancelled || $this->ended) {
+            return;
+        }
         $this->cancelled = true;
         $this->body->onReadable(null);
-        if ($this->cancelHandler !== null) ($this->cancelHandler)();
+        if ($this->cancelHandler !== null) {
+            ($this->cancelHandler)();
+        }
     }
 }

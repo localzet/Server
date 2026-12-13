@@ -32,13 +32,17 @@ final class ResponseWriter
 
     public function writeMessage(string $message): bool
     {
-        if ($this->finishRequested || $this->finished) return false;
+        if ($this->finishRequested || $this->finished) {
+            return false;
+        }
         if (strlen($message) > $this->maxMessageBytes) {
             $this->finish(Status::RESOURCE_EXHAUSTED, 'Response message exceeds limit');
             return false;
         }
         $frame = Message::encode($message);
-        if (strlen($this->pending) + strlen($frame) > $this->maxQueuedBytes) return false;
+        if (strlen($this->pending) + strlen($frame) > $this->maxQueuedBytes) {
+            return false;
+        }
         $this->pending .= $frame;
         $this->pump();
         return true;
@@ -46,7 +50,9 @@ final class ResponseWriter
 
     public function finish(Status $status = Status::OK, string $message = ''): bool
     {
-        if ($this->finished || $this->finishRequested) return false;
+        if ($this->finished || $this->finishRequested) {
+            return false;
+        }
         $this->finishRequested = true;
         $this->status = $status;
         $this->message = $message;
@@ -54,8 +60,14 @@ final class ResponseWriter
         return true;
     }
 
-    public function isFinished(): bool { return $this->finished; }
-    public function isClosed(): bool { return $this->response->isComplete(); }
+    public function isFinished(): bool
+    {
+        return $this->finished;
+    }
+    public function isClosed(): bool
+    {
+        return $this->response->isComplete();
+    }
     public function onWritable(?\Closure $handler): void
     {
         $this->writableHandler = $handler;
@@ -69,19 +81,29 @@ final class ResponseWriter
         }
         while ($this->pending !== '') {
             $accepted = $this->response->write($this->pending);
-            if ($accepted <= 0) return;
+            if ($accepted <= 0) {
+                return;
+            }
             $this->pending = (string)substr($this->pending, $accepted);
         }
         if (!$this->finishRequested && $this->writableHandler !== null) {
             $handler = $this->writableHandler;
             $this->writableHandler = null;
             $handler($this);
-            if ($this->pending !== '') return;
+            if ($this->pending !== '') {
+                return;
+            }
         }
-        if (!$this->finishRequested) return;
+        if (!$this->finishRequested) {
+            return;
+        }
         $trailers = ['grpc-status' => (string)$this->status->value];
-        if ($this->message !== '') $trailers['grpc-message'] = rawurlencode(substr($this->message, 0, 1024));
+        if ($this->message !== '') {
+            $trailers['grpc-message'] = rawurlencode(substr($this->message, 0, 1024));
+        }
         $this->finished = $this->response->finish($trailers);
-        if ($this->finished) ($this->onComplete)?->__invoke();
+        if ($this->finished) {
+            ($this->onComplete)?->__invoke();
+        }
     }
 }

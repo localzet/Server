@@ -67,7 +67,9 @@ function countHttp2Frames(string $wire, int $type): int
         if ($offset + 9 + $length > $wireLength) {
             throw new RuntimeException('Invalid truncated HTTP/2 fixture wire.');
         }
-        if (ord($wire[$offset + 3]) === $type) $count++;
+        if (ord($wire[$offset + 3]) === $type) {
+            $count++;
+        }
         $offset += 9 + $length;
     }
     return $count;
@@ -247,7 +249,9 @@ try {
     assertSameValue(0, countHttp2Frames($beforeRead, 8), 'slow reader receives no WINDOW_UPDATE before consuming body');
     $body = '';
     while (($part = $streamIngress->readRequestBody($streamId, 8192)) !== null) {
-        if ($part === '') throw new RuntimeException('Completed request body unexpectedly became temporarily empty.');
+        if ($part === '') {
+            throw new RuntimeException('Completed request body unexpectedly became temporarily empty.');
+        }
         assertSameValue(true, strlen($part) <= 8192, 'request body reads are bounded');
         $body .= $part;
     }
@@ -294,7 +298,9 @@ try {
 
     $closeHeadersPath = tempnam(sys_get_temp_dir(), 'h2-close-headers-');
     $closeResetsPath = tempnam(sys_get_temp_dir(), 'h2-close-resets-');
-    if ($closeHeadersPath === false || $closeResetsPath === false) throw new RuntimeException('Unable to create close-event fixtures.');
+    if ($closeHeadersPath === false || $closeResetsPath === false) {
+        throw new RuntimeException('Unable to create close-event fixtures.');
+    }
     try {
         fixture($binary, 'close-requests', $closeHeadersPath, $closeResetsPath, '1');
         $closeQueue = new Http2Session([]);
@@ -323,12 +329,18 @@ try {
     $egressEvents = $streamEgress->receiveStreaming($requestBytes);
     $egressStreamId = null;
     foreach ($egressEvents as $egressEvent) {
-        if ($egressEvent['path'] === '/first') $egressStreamId = $egressEvent['stream_id'];
+        if ($egressEvent['path'] === '/first') {
+            $egressStreamId = $egressEvent['stream_id'];
+        }
     }
-    if ($egressStreamId === null) throw new RuntimeException('Streaming response fixture is missing /first request.');
+    if ($egressStreamId === null) {
+        throw new RuntimeException('Streaming response fixture is missing /first request.');
+    }
     $streamEgress->submitResponseStream($egressStreamId, 206, ['content-length' => '10']);
     $responseWire = '';
-    while (($chunk = $streamEgress->drain(7)) !== '') $responseWire .= $chunk;
+    while (($chunk = $streamEgress->drain(7)) !== '') {
+        $responseWire .= $chunk;
+    }
     assertSameValue(true, $streamEgress->responseWritableBytes($egressStreamId) > 0, 'deferred response provider exposes writable capacity');
     $lengthMismatchRejected = false;
     try {
@@ -340,14 +352,18 @@ try {
     assertSameValue(10, $streamEgress->writeResponseChunk($egressStreamId, 'helloworld-extra'), 'writer accepts only bounded content-length prefix');
     assertSameValue(0, $streamEgress->responseWritableBytes($egressStreamId), 'content-length exhaustion applies backpressure');
     assertSameValue(true, $streamEgress->finishResponseStream($egressStreamId, ['x-stream' => 'done']), 'stream response finishes with trailers');
-    while (($chunk = $streamEgress->drain(7)) !== '') $responseWire .= $chunk;
+    while (($chunk = $streamEgress->drain(7)) !== '') {
+        $responseWire .= $chunk;
+    }
     assertSameValue(true, countHttp2Frames($responseWire, 0) > 0, 'streamed response emits DATA frames');
     $normalNotices = $streamEgress->takeClosedStreams();
     assertSameValue(1, count($normalNotices), 'normal stream close produces one terminal notice');
     assertSameValue(0, $normalNotices[0]['error_code'], 'normal close is reported with error code zero');
     assertSameValue([], $streamEgress->takeClosedStreams(), 'normal close notice is emitted only once');
     $streamResponsePath = tempnam(sys_get_temp_dir(), 'h2-stream-response-');
-    if ($streamResponsePath === false) throw new RuntimeException('Unable to create streaming response fixture.');
+    if ($streamResponsePath === false) {
+        throw new RuntimeException('Unable to create streaming response fixture.');
+    }
     try {
         file_put_contents($streamResponsePath, $responseWire);
         fixture($binary, 'verify-stream', $streamResponsePath, 'helloworld');
@@ -372,9 +388,13 @@ try {
     $boundedEvents = $boundedEgress->receiveStreaming($requestBytes);
     $boundedStreamId = null;
     foreach ($boundedEvents as $boundedEvent) {
-        if ($boundedEvent['path'] === '/first') $boundedStreamId = $boundedEvent['stream_id'];
+        if ($boundedEvent['path'] === '/first') {
+            $boundedStreamId = $boundedEvent['stream_id'];
+        }
     }
-    if ($boundedStreamId === null) throw new RuntimeException('Bounded response fixture is missing /first request.');
+    if ($boundedStreamId === null) {
+        throw new RuntimeException('Bounded response fixture is missing /first request.');
+    }
     $boundedEgress->submitResponseStream($boundedStreamId, 200, []);
     $boundedEgress->drain();
     $capacity = $boundedEgress->responseWritableBytes($boundedStreamId);

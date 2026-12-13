@@ -40,7 +40,9 @@ $server->onHttpStreamRequest = static function (HttpStreamRequestInterface $requ
     if ($path === '/reset') {
         file_put_contents($key, "reset-requested\n", FILE_APPEND | LOCK_EX);
         $body->onReadable(static function () use ($body, $key): void {
-            if ($body->isComplete()) file_put_contents($key, "reset\n", FILE_APPEND | LOCK_EX);
+            if ($body->isComplete()) {
+                file_put_contents($key, "reset\n", FILE_APPEND | LOCK_EX);
+            }
         });
         return;
     }
@@ -73,17 +75,25 @@ $server->onHttpStreamRequest = static function (HttpStreamRequestInterface $requ
         return;
     }
 
-    if ($path !== '/upload') return;
+    if ($path !== '/upload') {
+        return;
+    }
 
     $hash = hash_init('sha256');
     $size = 0;
     $finished = false;
     $start = static function () use ($body, $request, $key, $hash, &$size, &$finished): void {
-        if ($finished) return;
+        if ($finished) {
+            return;
+        }
         while (true) {
             $chunk = $body->read(4096);
-            if ($chunk === '') return;
-            if ($chunk === null) break;
+            if ($chunk === '') {
+                return;
+            }
+            if ($chunk === null) {
+                break;
+            }
             $size += strlen($chunk);
             hash_update($hash, $chunk);
         }
@@ -115,7 +125,9 @@ $server->onHttpStreamRequest = static function (HttpStreamRequestInterface $requ
     };
     // Hold receive credit briefly so the peer must wait for the consumer.
     Timer::delay(0.25, static function () use ($body, $start): void {
-        $body->onReadable(static function () use ($start): void { $start(); });
+        $body->onReadable(static function () use ($start): void {
+            $start();
+        });
     });
 };
 $server->onServerStart = static function (): void {

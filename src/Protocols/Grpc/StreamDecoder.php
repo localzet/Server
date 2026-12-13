@@ -30,22 +30,32 @@ final class StreamDecoder
 
     public function push(string $bytes): void
     {
-        if ($this->finished) throw new RpcException(Status::INVALID_ARGUMENT, 'Bytes received after end of gRPC body');
-        if ($bytes === '') return;
+        if ($this->finished) {
+            throw new RpcException(Status::INVALID_ARGUMENT, 'Bytes received after end of gRPC body');
+        }
+        if ($bytes === '') {
+            return;
+        }
         if ($this->queuedStorageBytes + strlen($this->buffer) + strlen($bytes) > $this->maxBufferedBytes) {
             throw new RpcException(Status::RESOURCE_EXHAUSTED, 'Buffered gRPC data exceeds limit');
         }
         $this->buffer .= $bytes;
         while (strlen($this->buffer) >= 5) {
             $flag = ord($this->buffer[0]);
-            if ($flag === 1) throw new RpcException(Status::UNIMPLEMENTED, 'Compressed messages are unsupported');
-            if ($flag !== 0) throw new RpcException(Status::INVALID_ARGUMENT, 'Invalid message flag');
+            if ($flag === 1) {
+                throw new RpcException(Status::UNIMPLEMENTED, 'Compressed messages are unsupported');
+            }
+            if ($flag !== 0) {
+                throw new RpcException(Status::INVALID_ARGUMENT, 'Invalid message flag');
+            }
             $length = unpack('Nlength', substr($this->buffer, 1, 4))['length'];
             if ($length > $this->maxMessageBytes) {
                 throw new RpcException(Status::RESOURCE_EXHAUSTED, 'Request message exceeds limit');
             }
             $frameLength = 5 + $length;
-            if (strlen($this->buffer) < $frameLength) break;
+            if (strlen($this->buffer) < $frameLength) {
+                break;
+            }
             $this->messages[] = substr($this->buffer, 5, $length);
             $this->queuedBytes += $length;
             $this->queuedStorageBytes += $frameLength;
@@ -58,7 +68,9 @@ final class StreamDecoder
 
     public function nextMessage(): ?string
     {
-        if ($this->messages === []) return null;
+        if ($this->messages === []) {
+            return null;
+        }
         $message = array_shift($this->messages);
         $this->queuedBytes -= strlen($message);
         $this->queuedStorageBytes -= strlen($message) + 5;
@@ -68,6 +80,8 @@ final class StreamDecoder
     public function finish(): void
     {
         $this->finished = true;
-        if ($this->buffer !== '') throw new RpcException(Status::INVALID_ARGUMENT, 'Incomplete gRPC message frame');
+        if ($this->buffer !== '') {
+            throw new RpcException(Status::INVALID_ARGUMENT, 'Incomplete gRPC message frame');
+        }
     }
 }
