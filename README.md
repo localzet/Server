@@ -106,7 +106,7 @@ $server = new Server('http://0.0.0.0:8080');
 $server->name = 'api';
 $server->count = 4;
 
-// Production guardrails are opt-in and can be tuned per endpoint.
+// Optional worker recycling thresholds.
 $server->maxRequests = 10_000;
 $server->maxLifetime = 3600;
 $server->maxMemory = 256 * 1024 * 1024;
@@ -126,6 +126,10 @@ $server->onMessage = static function (TcpConnection $connection, Request $reques
 
 Server::runAll();
 ```
+
+The example is intended for supervised Unix workers. `maxRequests` counts dispatched messages per worker (not only successful HTTP responses); `maxLifetime` is in seconds. `maxMemory` is a PHP allocated-memory threshold in bytes (`memory_get_usage(true)`), not a hard RSS or container limit. Lifetime and memory are checked approximately once per second; reaching an enabled threshold requests graceful worker recycling. Set a worker recycling limit to `0` to disable it.
+
+In single-process mode (Windows or a PHP runtime without `pcntl_fork`), the `count` setting does not create multiple workers and recycling stops the server runtime instead of replacing a worker. For a service that must stay running in this mode, leave these limits disabled or arrange restart through an external supervisor.
 
 HTTP keep-alive and `Connection: close` are handled by the HTTP protocol/transport layer. Application code does not need
 to close every ordinary HTTP connection manually.
